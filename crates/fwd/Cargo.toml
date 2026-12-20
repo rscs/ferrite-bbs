@@ -16,6 +16,7 @@ ferrite-mailbox.workspace = true
 tokio = { version = "1.55.0", features = ["io-util", "time", "sync", "macros", "rt"] }
 tracing = "0.1.45"
 jiff = "1.1.1"
+thiserror = "2.0.21"
 
 [dev-dependencies]
 ferrite-telnet.workspace = true
