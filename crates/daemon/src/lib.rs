@@ -2,6 +2,7 @@
 //! handling. The binary in `main.rs` is a thin command-line front end over this.
 
 pub mod admin;
+pub mod forward;
 pub mod listen;
 pub mod logging;
 pub mod registry;
@@ -65,6 +66,32 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         config.mailbox.clone(),
     ));
 
+    let forwarder = Arc::new(ferrite_fwd::Forwarder {
+        store: mailbox.store.clone(),
+        routes: mailbox.routes.clone(),
+        station: mailbox.station.clone(),
+        hierarchy: config
+            .station
+            .hierarchy
+            .clone()
+            .unwrap_or_else(|| config.station.callsign.base().to_string()),
+        hold_older_than: (config.forward.hold_older_than_days > 0)
+            .then(|| std::time::Duration::from_secs(config.forward.hold_older_than_days * 86_400)),
+    });
+    tokio::spawn(forward::scheduler(
+        forwarder.clone(),
+        mailbox.routes.partner.clone(),
+        loaded.secrets.forward.clone(),
+        std::time::Duration::from_secs(config.forward.interval_minutes.max(1) * 60),
+        stop_rx.clone(),
+    ));
+    tokio::spawn(forward::expiry(
+        mailbox.store.clone(),
+        config.expire.bulletin_days,
+        config.expire.at.clone(),
+        stop_rx.clone(),
+    ));
+
     let hostname = config
         .station
         .hostname
@@ -76,13 +103,14 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
 
     for addr in &config.telnet.listen {
         let cx = mailbox.clone();
+        let fwd = forwarder.clone();
         tokio::spawn(listen::serve(
             "telnet",
             *addr,
             permit_for(&config.telnet.permit),
             registry.clone(),
             stop_rx.clone(),
-            move |stream, peer| telnet::session(stream, peer, cx.clone()),
+            move |stream, peer| telnet::session(stream, peer, cx.clone(), fwd.clone()),
         ));
     }
 

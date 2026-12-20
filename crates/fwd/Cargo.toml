@@ -1,0 +1,22 @@
+[package]
+name = "ferrite-fwd"
+description = "BBS forwarding: SID exchange, MBL/RLI ASCII forwarding, R: lines, BID and loop checks"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ferrite-core.workspace = true
+ferrite-store.workspace = true
+ferrite-routing.workspace = true
+ferrite-mailbox.workspace = true
+tokio = { version = "1.55.0", features = ["io-util", "time", "sync", "macros", "rt"] }
+tracing = "0.1.45"
+jiff = "1.1.1"
+
+[dev-dependencies]
+ferrite-telnet.workspace = true
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros"] }

@@ -1,0 +1,505 @@
+//! MBL/RLI ASCII forwarding, both directions, over any mailbox [`Terminal`].
+//!
+//! The exchange, as this implementation runs it:
+//!
+//! ```text
+//! sender:   SB TECH @ WW < Q2XYZ $1234_Q2XYZ
+//! receiver: OK                        (or "NO ..." if it has it or won't take it)
+//! sender:   <subject line>
+//! sender:   <body lines, starting with the sender's R: line>
+//! sender:   /EX
+//! receiver: >                         (ready for the next proposal)
+//! ...
+//! sender:   F>                        (your turn: the receiver now sends)
+//! ```
+//!
+//! A side whose turn it is, with nothing to send right after receiving nothing,
+//! says `*** Done` and the session ends.
+//!
+//! **Unverified against stock JNOS.** Written from MBL/RLI and F6FBB
+//! conventions. The live-link capture decides the details (prompt placement,
+//! NO wording, turnaround).
+
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ferrite_core::MessageType;
+use ferrite_mailbox::{Post, PostError, Terminal};
+use ferrite_routing::{Input, Outcome, Router, Routes, Station};
+use ferrite_store::{Hold, QueuedMessage, StoreHandle};
+
+use crate::rline;
+use crate::sid::{self, Sid};
+
+const READ_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// What forwarding needs from the station.
+#[derive(Debug, Clone)]
+pub struct Forwarder {
+    pub store: StoreHandle,
+    pub routes: Arc<Routes>,
+    pub station: Station,
+    /// This station's hierarchical address, for R: lines.
+    pub hierarchy: String,
+    /// Hold bulletins older than this on arrival (JNOS `holdold`). `None`
+    /// disables the check, e.g. for a first bulk sync.
+    pub hold_older_than: Option<Duration>,
+}
+
+/// What a session did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub sent: usize,
+    /// Offered, and the partner said it already had it or didn't want it.
+    pub declined_by_partner: usize,
+    pub received: usize,
+    pub declined_by_us: usize,
+    /// Received but held (loop or age).
+    pub held: usize,
+}
+
+/// A proposal: `S<type> <to> [@ <at>] [< <from>] [$<bid>]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proposal {
+    pub kind: MessageType,
+    pub to: String,
+    pub from: Option<String>,
+    pub bid: Option<String>,
+}
+
+impl Proposal {
+    pub fn parse(line: &str) -> Option<Self> {
+        let mut words = line.split_whitespace();
+        let cmd = words.next()?.to_ascii_uppercase();
+        let kind = MessageType::from_letter(cmd.strip_prefix('S')?.chars().next()?)?;
+        if cmd.len() != 2 {
+            return None;
+        }
+        let mut to = words.next()?.to_string();
+        let (mut from, mut bid) = (None, None);
+        while let Some(w) = words.next() {
+            match w {
+                "@" => to = format!("{to}@{}", words.next()?),
+                "<" => from = Some(words.next()?.to_string()),
+                "$" => bid = Some(words.next()?.to_string()),
+                _ if w.starts_with('@') => to = format!("{to}@{}", &w[1..]),
+                _ if w.starts_with('<') => from = Some(w[1..].to_string()),
+                _ if w.starts_with('$') => bid = Some(w[1..].to_string()),
+                _ => return None,
+            }
+        }
+        Some(Self { kind, to: to.to_ascii_lowercase(), from, bid: bid.filter(|b| !b.is_empty()) })
+    }
+
+    pub fn line(&self) -> String {
+        let mut s = format!("S{} ", self.kind.letter());
+        match self.to.split_once('@') {
+            Some((u, at)) => s.push_str(&format!("{} @ {}", u.to_uppercase(), at.to_uppercase())),
+            None => s.push_str(&self.to.to_uppercase()),
+        }
+        if let Some(f) = &self.from {
+            s.push_str(&format!(" < {}", f.to_uppercase()));
+        }
+        if let Some(b) = &self.bid {
+            s.push_str(&format!(" ${b}"));
+        }
+        s
+    }
+}
+
+enum Turn {
+    Ours { received: usize },
+    Done,
+}
+
+impl Forwarder {
+    fn own(&self) -> String {
+        self.station.callsign.base().to_string()
+    }
+
+    /// We were called. The partner logged in and has sent its SID.
+    pub async fn answer<T: Terminal>(
+        &self,
+        t: &mut T,
+        partner: &str,
+        their_sid: &Sid,
+    ) -> io::Result<Summary> {
+        tracing::info!(%partner, sid = %their_sid, "forwarding: answering");
+        let mut summary = Summary::default();
+        t.write_text(">\n").await?;
+        self.exchange(t, partner, false, &mut summary).await?;
+        Ok(summary)
+    }
+
+    /// We called and are logged in. Reads the partner's SID and prompt, sends
+    /// ours, and sends first.
+    pub async fn call<T: Terminal>(&self, t: &mut T, partner: &str) -> io::Result<Summary> {
+        let mut their_sid = None;
+        loop {
+            let Some(line) = read(t).await? else { return Err(closed()) };
+            let line = line.trim();
+            if their_sid.is_none() {
+                their_sid = Sid::parse(line);
+            }
+            if their_sid.is_some() && line.ends_with('>') {
+                break;
+            }
+        }
+        let their_sid = their_sid.ok_or_else(closed)?;
+        tracing::info!(%partner, sid = %their_sid, "forwarding: calling");
+        t.write_text(&format!("{}\n", sid::ours())).await?;
+        // The answering side prompts again once it has our SID.
+        wait_prompt(t).await?;
+        let mut summary = Summary::default();
+        self.exchange(t, partner, true, &mut summary).await?;
+        Ok(summary)
+    }
+
+    async fn exchange<T: Terminal>(
+        &self,
+        t: &mut T,
+        partner: &str,
+        mut our_turn: bool,
+        summary: &mut Summary,
+    ) -> io::Result<()> {
+        // Whether the partner sent anything in its last turn. The caller starts
+        // without having heard from the partner, so it never ends the session
+        // before the partner has had a turn.
+        let mut heard = true;
+        loop {
+            if our_turn {
+                let sent = self.send_phase(t, partner, summary).await?;
+                if sent == 0 && !heard {
+                    t.write_text("*** Done\n").await?;
+                    return Ok(());
+                }
+                t.write_text("F>\n").await?;
+                our_turn = false;
+            } else {
+                match self.receive_phase(t, partner, summary).await? {
+                    Turn::Ours { received } => {
+                        heard = received > 0;
+                        our_turn = true;
+                    }
+                    Turn::Done => return Ok(()),
+                }
+            }
+        }
+    }
+
+    /// Offers every queued message. Returns how many were sent.
+    async fn send_phase<T: Terminal>(
+        &self,
+        t: &mut T,
+        partner: &str,
+        summary: &mut Summary,
+    ) -> io::Result<usize> {
+        let p = partner.to_string();
+        let queue = self
+            .store
+            .call(move |s| s.forward_queue(&p, 500))
+            .await
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)?;
+        let mut sent = 0;
+        for m in queue {
+            let proposal = Proposal {
+                kind: m.kind.and_then(MessageType::from_letter).unwrap_or(MessageType::Personal),
+                to: m.to_addr.clone().unwrap_or_default().to_ascii_lowercase(),
+                from: m.from_addr.as_deref().map(|f| f.split('@').next().unwrap_or(f).to_string()),
+                bid: m.bid.clone(),
+            };
+            t.write_text(&format!("{}\n", proposal.line())).await?;
+            let reply = read_reply(t).await?.ok_or_else(closed)?;
+            let reply_up = reply.trim().to_ascii_uppercase();
+            let state = if reply_up.starts_with("OK") {
+                self.send_message(t, &m).await?;
+                wait_prompt(t).await?;
+                sent += 1;
+                summary.sent += 1;
+                "sent"
+            } else if reply_up.starts_with("NO") || reply_up.starts_with("REJ") {
+                // They have it or don't want it: either way, done with it.
+                wait_prompt(t).await?;
+                summary.declined_by_partner += 1;
+                if reply_up.starts_with("REJ") { "rejected" } else { "sent" }
+            } else {
+                tracing::warn!(%partner, reply = %reply.trim(), "forwarding: unexpected reply; stopping");
+                return Err(io::Error::other(format!("unexpected reply {:?}", reply.trim())));
+            };
+            let (id, p) = (m.message_id, partner.to_string());
+            self.store
+                .call(move |s| s.transaction(|tx| tx.set_forward_state(id, &p, state)))
+                .await
+                .map_err(io::Error::other)?
+                .map_err(io::Error::other)?;
+        }
+        Ok(sent)
+    }
+
+    async fn send_message<T: Terminal>(&self, t: &mut T, m: &QueuedMessage) -> io::Result<()> {
+        let subject =
+            m.subject.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("(no subject)");
+        t.write_text(&format!("{subject}\n")).await?;
+        let mut body =
+            rline::make(&self.hierarchy, m.bid.as_deref(), jiff::Timestamp::now()).into_bytes();
+        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(body_of(&m.raw));
+        for line in body.split(|&b| b == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let mut out = line.to_vec();
+            out.extend_from_slice(b"\r\n");
+            t.write_raw(&out).await?;
+        }
+        t.write_text("/EX\n").await
+    }
+
+    /// Receives proposals until the partner hands the turn back (`F>`) or ends.
+    async fn receive_phase<T: Terminal>(
+        &self,
+        t: &mut T,
+        partner: &str,
+        summary: &mut Summary,
+    ) -> io::Result<Turn> {
+        let mut received = 0;
+        loop {
+            let Some(line) = read(t).await? else { return Ok(Turn::Done) };
+            let trimmed = line.trim();
+            let upper = trimmed.to_ascii_uppercase();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if upper == "F>" {
+                return Ok(Turn::Ours { received });
+            }
+            // A bare prompt (">", or "Area: tech >") isn't a proposal.
+            if trimmed.ends_with('>') {
+                continue;
+            }
+            if upper.starts_with("***") || upper == "B" || upper == "BYE" || upper == "/EX" {
+                return Ok(Turn::Done);
+            }
+            let Some(p) = Proposal::parse(trimmed) else {
+                t.write_text("NO - not understood\n>\n").await?;
+                continue;
+            };
+            if let Some(why) = self.decline(&p, partner).await? {
+                summary.declined_by_us += 1;
+                t.write_text(&format!("NO - {why}\n>\n")).await?;
+                continue;
+            }
+            t.write_text("OK\n").await?;
+            let subject = read(t).await?.ok_or_else(closed)?;
+            let mut body = Vec::new();
+            loop {
+                let line = t.read_line_bytes().await?.ok_or_else(closed)?;
+                if line.eq_ignore_ascii_case(b"/EX") || line.first() == Some(&0x1a) {
+                    break;
+                }
+                // A Ctrl-Z at the end of the last line also ends the message.
+                if let Some(text) = line.strip_suffix(&[0x1a]) {
+                    body.extend_from_slice(text);
+                    body.extend_from_slice(b"\r\n");
+                    break;
+                }
+                body.extend_from_slice(&line);
+                body.extend_from_slice(b"\r\n");
+            }
+            if self.store_received(&p, subject.trim(), &body, partner, summary).await? {
+                received += 1;
+            }
+            t.write_text(">\n").await?;
+        }
+    }
+
+    /// Why a proposal is declined, if it is.
+    async fn decline(&self, p: &Proposal, partner: &str) -> io::Result<Option<String>> {
+        if p.kind == MessageType::Bulletin && p.bid.is_none() {
+            return Ok(Some("bulletin without a BID".into()));
+        }
+        let (bid, routes, station, to, kind, from, partner) = (
+            p.bid.clone(),
+            self.routes.clone(),
+            self.station.clone(),
+            p.to.clone(),
+            p.kind,
+            p.from.clone(),
+            partner.to_string(),
+        );
+        self.store
+            .call(move |s| -> ferrite_store::Result<Option<String>> {
+                if let Some(b) = &bid
+                    && s.bid_seen(&b.to_ascii_uppercase())?
+                {
+                    return Ok(Some("duplicate BID".into()));
+                }
+                let dir = ferrite_mailbox::deliver::directory(s)?;
+                let router = Router::new((*routes).clone(), station, dir);
+                let r = router.route(&Input {
+                    to: &to,
+                    from: from.as_deref(),
+                    kind: Some(kind),
+                    received_from: Some(&partner),
+                });
+                Ok(match r.outcome {
+                    Outcome::Refused { .. } => Some("refused".into()),
+                    Outcome::Failed { reason } => Some(format!("can't route: {reason}")),
+                    Outcome::Delivered { .. } => None,
+                })
+            })
+            .await
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)
+    }
+
+    /// Stores a received message. Returns true if it was stored.
+    async fn store_received(
+        &self,
+        p: &Proposal,
+        subject: &str,
+        body: &[u8],
+        partner: &str,
+        summary: &mut Summary,
+    ) -> io::Result<bool> {
+        let trail = rline::parse(body);
+        let now = jiff::Timestamp::now().as_second();
+        let origin = rline::origin_time(&trail);
+        let force_hold = if rline::has_visited(&trail, &self.own()) {
+            Some(Hold::Loop)
+        } else if let (Some(max), Some(t), MessageType::Bulletin) =
+            (self.hold_older_than, origin, p.kind)
+        {
+            (now - t > max.as_secs() as i64).then_some(Hold::Age)
+        } else {
+            None
+        };
+        if force_hold.is_some() {
+            summary.held += 1;
+        }
+        let from_user = p.from.clone().unwrap_or_else(|| partner.to_string()).to_ascii_lowercase();
+        let from = match trail.last().and_then(|l| l.host.clone()) {
+            Some(h) => format!("{from_user}@{}", h.to_ascii_lowercase()),
+            None => from_user,
+        };
+        let (routes, station, p2, subject, body, partner, origin_s) = (
+            self.routes.clone(),
+            self.station.clone(),
+            p.clone(),
+            subject.to_string(),
+            body.to_vec(),
+            partner.to_string(),
+            format!("fwd:{partner}"),
+        );
+        let result = self
+            .store
+            .call(move |s| {
+                ferrite_mailbox::post(
+                    s,
+                    &routes,
+                    &station,
+                    &Post {
+                        kind: p2.kind,
+                        to: &p2.to,
+                        from: &from,
+                        subject: &subject,
+                        body: &body,
+                        bid: p2.bid.as_deref(),
+                        origin: &origin_s,
+                        received_from: Some(&partner),
+                        raw: None,
+                        received: None,
+                        force_hold,
+                        date_sent: origin,
+                    },
+                )
+            })
+            .await
+            .map_err(io::Error::other)?;
+        match result {
+            Ok(posted) => {
+                summary.received += 1;
+                tracing::info!(bid = %posted.bid, to = %p.to, "forwarding: received");
+                Ok(true)
+            }
+            Err(PostError::DuplicateBid(b)) => {
+                tracing::info!(bid = %b, "forwarding: duplicate on arrival; dropped");
+                Ok(false)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, to = %p.to, "forwarding: received message not stored");
+                Ok(false)
+            }
+        }
+    }
+}
+
+async fn read<T: Terminal>(t: &mut T) -> io::Result<Option<String>> {
+    tokio::time::timeout(READ_TIMEOUT, t.read_line())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "forwarding partner went quiet"))?
+}
+
+/// The reply to a proposal, skipping blank lines and stray prompts.
+async fn read_reply<T: Terminal>(t: &mut T) -> io::Result<Option<String>> {
+    loop {
+        match read(t).await? {
+            Some(l) if l.trim().is_empty() || l.trim_end().ends_with('>') => continue,
+            other => return Ok(other),
+        }
+    }
+}
+
+/// Reads until a prompt (a line ending in `>`).
+async fn wait_prompt<T: Terminal>(t: &mut T) -> io::Result<()> {
+    loop {
+        let line = read(t).await?.ok_or_else(closed)?;
+        if line.trim_end().ends_with('>') {
+            return Ok(());
+        }
+    }
+}
+
+fn closed() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "forwarding partner disconnected")
+}
+
+/// The body: everything after the header block.
+fn body_of(raw: &[u8]) -> &[u8] {
+    match raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(i) => &raw[i + 4..],
+        None => match raw.windows(2).position(|w| w == b"\n\n") {
+            Some(i) => &raw[i + 2..],
+            None => raw,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proposals_round_trip() {
+        let p = Proposal::parse("SB TECH @ WW < Q2XYZ $1234_Q2XYZ").unwrap();
+        assert_eq!(
+            p,
+            Proposal {
+                kind: MessageType::Bulletin,
+                to: "tech@ww".into(),
+                from: Some("Q2XYZ".into()),
+                bid: Some("1234_Q2XYZ".into())
+            }
+        );
+        assert_eq!(p.line(), "SB TECH @ WW < Q2XYZ $1234_Q2XYZ");
+        let p = Proposal::parse("SP q3def@q3def.#nyc.ny.usa.noam <q2xyz").unwrap();
+        assert_eq!((p.to.as_str(), p.bid), ("q3def@q3def.#nyc.ny.usa.noam", None));
+        assert_eq!(
+            Proposal::parse("ST 10591 @ NTSNY < Q2XYZ $T1").unwrap().kind,
+            MessageType::Traffic
+        );
+        assert_eq!(Proposal::parse("SX TECH"), None);
+        assert_eq!(Proposal::parse("SBB TECH"), None);
+        assert_eq!(Proposal::parse("hello there"), None);
+    }
+}

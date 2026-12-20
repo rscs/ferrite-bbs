@@ -11,6 +11,13 @@ pub trait Terminal: Send {
     /// connection has closed. Bytes that aren't UTF-8 are decoded as Latin-1.
     fn read_line(&mut self) -> impl Future<Output = io::Result<Option<String>>> + Send;
 
+    /// The next line as the bytes received, without its line ending. Message
+    /// bodies are read this way so they're stored exactly. Transports that only
+    /// have text fall back to its UTF-8 encoding.
+    fn read_line_bytes(&mut self) -> impl Future<Output = io::Result<Option<Vec<u8>>>> + Send {
+        async { Ok(self.read_line().await?.map(String::into_bytes)) }
+    }
+
     /// Sends text. `\n` becomes the transport's line ending.
     fn write_text(&mut self, text: &str) -> impl Future<Output = io::Result<()>> + Send;
 

@@ -72,3 +72,19 @@ guest_login = true
 
 [pop3]
 # listen = ["0.0.0.0:1100"]
+
+[forward]
+# Call partners with queued mail this often. Partners are in routes.toml, with
+# a connect string such as "telnet bbs.example.org:2300"; their logins go in
+# the secrets file:
+#   [forward.Q2XYZ]
+#   login = "Q1ABC"
+#   password = "..."
+# interval_minutes = 30
+# Hold arriving bulletins older than this (JNOS holdold). 0 accepts all.
+# hold_older_than_days = 30
+
+[expire]
+# Kill bulletins older than this, daily at `at` (UTC). 0 turns expiry off.
+# bulletin_days = 30
+# at = "02:15"

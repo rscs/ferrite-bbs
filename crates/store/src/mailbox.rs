@@ -440,6 +440,19 @@ impl Tx<'_> {
         Ok(self.tx.query_row("SELECT id FROM users WHERE login = ?1", [login], |r| r.get(0))?)
     }
 
+    /// Kills bulletins sent (or, failing that, received) before `cutoff` (epoch
+    /// seconds), in every area. Held messages are left for the sysop. Returns how
+    /// many area entries were killed.
+    pub fn expire_bulletins(&self, cutoff: i64) -> Result<usize> {
+        Ok(self.tx.execute(
+            "UPDATE message_areas SET killed_at = CAST(strftime('%s', 'now') AS INTEGER)
+             WHERE killed_at IS NULL AND hold_reason IS NULL
+               AND message_id IN (SELECT id FROM messages WHERE kind = 'B'
+                                  AND COALESCE(date_sent, received_at, 0) < ?1)",
+            [cutoff],
+        )?)
+    }
+
     /// Queues a message for a partner. Queuing it twice is harmless.
     pub fn queue_forward(&self, message_id: i64, partner: &str) -> Result<()> {
         self.tx.execute(

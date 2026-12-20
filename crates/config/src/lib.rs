@@ -37,6 +37,10 @@ pub struct Config {
     pub smtp: Smtp,
     #[serde(default)]
     pub pop3: Pop3,
+    #[serde(default)]
+    pub forward: Forward,
+    #[serde(default)]
+    pub expire: Expire,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -413,12 +417,81 @@ pub struct Pop3 {
     pub permit: Option<Vec<Cidr>>,
 }
 
+/// Forwarding schedule and checks. Partners themselves are in `routes.toml`;
+/// their logins are in the secrets file.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Forward {
+    /// How often to call partners that have mail queued, in minutes.
+    #[serde(default = "default_forward_interval")]
+    pub interval_minutes: u64,
+    /// Hold arriving bulletins older than this many days (JNOS `holdold`).
+    /// Set to 0 to accept everything, e.g. for a first bulk sync.
+    #[serde(default = "default_hold_days")]
+    pub hold_older_than_days: u64,
+}
+
+impl Default for Forward {
+    fn default() -> Self {
+        Self {
+            interval_minutes: default_forward_interval(),
+            hold_older_than_days: default_hold_days(),
+        }
+    }
+}
+
+fn default_forward_interval() -> u64 {
+    30
+}
+
+fn default_hold_days() -> u64 {
+    30
+}
+
+/// Expiry: the daily job that retires old bulletins (JNOS `expire`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Expire {
+    /// Kill bulletins older than this many days. 0 turns expiry off.
+    #[serde(default = "default_bulletin_days")]
+    pub bulletin_days: u64,
+    /// When to run each day, `HH:MM` UTC.
+    #[serde(default = "default_expire_at")]
+    pub at: String,
+}
+
+impl Default for Expire {
+    fn default() -> Self {
+        Self { bulletin_days: default_bulletin_days(), at: default_expire_at() }
+    }
+}
+
+fn default_bulletin_days() -> u64 {
+    30
+}
+
+fn default_expire_at() -> String {
+    "02:15".into()
+}
+
+/// The login a partner station gave this station, for calling it.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardLogin {
+    pub login: String,
+    pub password: Option<String>,
+}
+
 /// The secrets file.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Secrets {
     /// The APRS-IS passcode for the station's callsign.
     pub aprs_passcode: Option<u16>,
+    /// Logins for calling forwarding partners, by partner callsign:
+    /// `[forward.Q2XYZ]` with `login` and `password`.
+    #[serde(default)]
+    pub forward: BTreeMap<String, ForwardLogin>,
 }
 
 /// A loaded configuration with paths resolved.

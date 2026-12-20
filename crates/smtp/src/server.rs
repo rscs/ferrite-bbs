@@ -322,6 +322,8 @@ impl Server {
                             received_from: None,
                             raw: Some(&body),
                             received: Some(&received),
+                            force_hold: None,
+                            date_sent: None,
                         },
                     )
                 })

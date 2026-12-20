@@ -1,0 +1,180 @@
+//! Two stations forward to each other over the telnet transport. Fake calls.
+
+use std::sync::Arc;
+
+use ferrite_core::MessageType;
+use ferrite_fwd::{Forwarder, Sid, Summary};
+use ferrite_mailbox::{Post, Terminal};
+use ferrite_routing::{Routes, Station};
+use ferrite_store::{AreaKind, Store, StoreHandle, Table};
+use ferrite_telnet::TelnetTerminal;
+
+fn station(call: &str, partner: &str) -> Forwarder {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .transaction(|tx| tx.ensure_area("tech", None, AreaKind::Public, true).map(|_| ()))
+        .unwrap();
+    let routes = format!(
+        "[[partner]]\ncall = \"{partner}\"\nareas = [\"tech\"]\nqueues = [\"{q}\"]\n\n\
+         [[hierarchical]]\nhost = \"*.ny.usa.noam\"\ndeliver = [\"{q}\"]\n",
+        q = partner.to_ascii_lowercase()
+    );
+    Forwarder {
+        store: StoreHandle::spawn(store),
+        routes: Arc::new(Routes::parse("t", &routes).unwrap()),
+        station: Station { callsign: call.parse().unwrap(), hosts: vec![] },
+        hierarchy: format!("{call}.#NYC.NY.USA.NOAM"),
+        hold_older_than: None,
+    }
+}
+
+async fn post(f: &Forwarder, to: &str, kind: MessageType, subject: &str, body: &str) -> String {
+    let (routes, station, to, subject, body) = (
+        f.routes.clone(),
+        f.station.clone(),
+        to.to_string(),
+        subject.to_string(),
+        body.to_string(),
+    );
+    let from = format!(
+        "{}@{}",
+        station.callsign.base().to_ascii_lowercase(),
+        f.hierarchy.to_ascii_lowercase()
+    );
+    f.store
+        .call(move |s| {
+            ferrite_mailbox::post(
+                s,
+                &routes,
+                &station,
+                &Post {
+                    kind,
+                    to: &to,
+                    from: &from,
+                    subject: &subject,
+                    body: body.as_bytes(),
+                    bid: None,
+                    origin: "test",
+                    received_from: None,
+                    raw: None,
+                    received: None,
+                    force_hold: None,
+                    date_sent: None,
+                },
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .bid
+}
+
+/// One session: `caller` calls `answerer`, which has `caller` as its partner.
+async fn session(caller: &Forwarder, answerer: &Forwarder) -> (Summary, Summary) {
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    let mut ta = TelnetTerminal::new(a, "a");
+    let mut tb = TelnetTerminal::new(b, "b");
+    let caller_call = caller.station.callsign.base().to_string();
+    let answerer_call = answerer.station.callsign.base().to_string();
+    let answering = async {
+        // What the mailbox does before handing over: its SID and a prompt, then
+        // the caller's SID arrives.
+        tb.write_text(&format!("{}\n>\n", ferrite_fwd::sid::ours())).await.unwrap();
+        let sid = Sid::parse(&tb.read_line().await.unwrap().unwrap()).unwrap();
+        answerer.answer(&mut tb, &caller_call, &sid).await.unwrap()
+    };
+    let calling = async { caller.call(&mut ta, &answerer_call).await.unwrap() };
+    let (c, a) = tokio::join!(calling, answering);
+    (c, a)
+}
+
+async fn area_bodies(f: &Forwarder, area: &str) -> Vec<String> {
+    let area = area.to_string();
+    f.store
+        .call(move |s| -> ferrite_store::Result<Vec<String>> {
+            let Some(id) = s.area_id(&area)? else { return Ok(vec![]) };
+            let mut out = Vec::new();
+            for e in s.list_area(id, 0)? {
+                let (_, raw) = s.read_message(id, e.uid, 0)?.unwrap();
+                out.push(
+                    String::from_utf8_lossy(&raw.raw).to_string() + &format!("\nHELD={:?}", e.held),
+                );
+            }
+            Ok(out)
+        })
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_way_exchange() {
+    let a = station("Q1ABC", "Q2XYZ");
+    let b = station("Q2XYZ", "Q1ABC");
+    let bid_a =
+        post(&a, "tech@ww", MessageType::Bulletin, "From A", "Hello from A.\r\nCafé\r\n").await;
+    post(
+        &b,
+        "q3def@q3def.#nyc.ny.usa.noam",
+        MessageType::Personal,
+        "For Q3DEF",
+        "Personal from B.",
+    )
+    .await;
+
+    let (caller, answerer) = session(&a, &b).await;
+    assert_eq!((caller.sent, caller.received), (1, 1), "{caller:?}");
+    assert_eq!((answerer.sent, answerer.received), (1, 1), "{answerer:?}");
+
+    // B filed A's bulletin, with A's R: line first in the body, and didn't queue
+    // it back to A.
+    let tech = area_bodies(&b, "tech").await;
+    assert_eq!(tech.len(), 1);
+    assert!(tech[0].contains("@:Q1ABC.#NYC.NY.USA.NOAM"), "{}", tech[0]);
+    assert!(tech[0].contains("Hello from A.\r\nCafé\r\n"), "8-bit text intact:\n{}", tech[0]);
+    assert!(tech[0].contains(&format!("Message-Id: <{bid_a}@")), "BID kept:\n{}", tech[0]);
+    let b_queue = b.store.call(|s| s.forward_queue("Q1ABC", 10)).await.unwrap().unwrap();
+    assert!(b_queue.is_empty(), "nothing goes back to its sender");
+
+    // A got B's personal message; routing sent it to the Q2XYZ queue, but it came
+    // from Q2XYZ, so it's held as a loop rather than bounced.
+    let held = area_bodies(&a, "hold").await;
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0].contains("Personal from B."));
+
+    // A second session has nothing to do and ends cleanly.
+    let (caller, answerer) = session(&a, &b).await;
+    assert_eq!((caller.sent, caller.received, answerer.sent, answerer.received), (0, 0, 0, 0));
+
+    // Offering B a message it already has gets NO.
+    let id = a.store.call(|s| s.corpus().map(|c| c[0].id)).await.unwrap().unwrap();
+    a.store
+        .call(move |s| s.transaction(|tx| tx.queue_forward(id, "Q2XYZ")))
+        .await
+        .unwrap()
+        .unwrap();
+    a.store
+        .call(move |s| s.transaction(|tx| tx.set_forward_state(id, "Q2XYZ", "pending")))
+        .await
+        .unwrap()
+        .unwrap();
+    let (caller, answerer) = session(&a, &b).await;
+    assert_eq!((caller.declined_by_partner, answerer.declined_by_us), (1, 1));
+    assert_eq!(b.store.call(|s| s.count(Table::Messages)).await.unwrap().unwrap(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_has_been_here_is_held_as_a_loop() {
+    let a = station("Q1ABC", "Q2XYZ");
+    let b = station("Q2XYZ", "Q1ABC");
+    // B has a bulletin whose trail already includes A.
+    let body = "R:261219/1451z @:Q1ABC.#NYC.NY.USA.NOAM $:LOOP_Q4GHI\r\n\r\nGoing around.\r\n";
+    post(&b, "tech@ww", MessageType::Bulletin, "Looping", body).await;
+    let (_, answerer) = session(&a, &b).await;
+    assert_eq!(answerer.sent, 1);
+    let tech = area_bodies(&a, "tech").await;
+    assert_eq!(tech.len(), 1);
+    assert!(tech[0].contains("HELD=Some(\"loop\")"), "{}", tech[0]);
+    // Held, so A doesn't forward it on.
+    assert!(a.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap().is_empty());
+}

@@ -399,6 +399,7 @@ dependencies = [
  "clap",
  "ferrite-config",
  "ferrite-core",
+ "ferrite-fwd",
  "ferrite-import",
  "ferrite-mailbox",
  "ferrite-pop3",
@@ -414,6 +415,20 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "ferrite-fwd"
+version = "0.1.0"
+dependencies = [
+ "ferrite-core",
+ "ferrite-mailbox",
+ "ferrite-routing",
+ "ferrite-store",
+ "ferrite-telnet",
+ "jiff",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

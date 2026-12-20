@@ -646,6 +646,8 @@ impl<'a> Session<'a> {
                         received_from: None,
                         raw: None,
                         received: None,
+                        force_hold: None,
+                        date_sent: None,
                     },
                 )
             })

@@ -58,6 +58,50 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TelnetTerminal<S> {
         }
     }
 
+    /// Reads until one of `needles` appears (compared without regard to ASCII
+    /// case), for prompts that don't end in a newline, such as `login: `.
+    /// Returns which needle, or `None` if the connection closed first. Telnet
+    /// commands are handled as usual meanwhile.
+    pub async fn expect(&mut self, needles: &[&str]) -> io::Result<Option<usize>> {
+        let needles: Vec<Vec<u8>> =
+            needles.iter().map(|n| n.to_ascii_lowercase().into_bytes()).collect();
+        let mut seen: Vec<u8> = Vec::new();
+        loop {
+            let buf = self.stream.fill_buf().await?;
+            let Some(&b) = buf.first() else { return Ok(None) };
+            self.stream.consume(1);
+            match self.state {
+                State::Data if b == IAC => self.state = State::Iac,
+                State::Data => {
+                    seen.push(b.to_ascii_lowercase());
+                    if seen.len() > 1024 {
+                        seen.drain(..512);
+                    }
+                    if let Some(i) = needles.iter().position(|n| seen.ends_with(n)) {
+                        return Ok(Some(i));
+                    }
+                }
+                State::Iac => {
+                    self.state = match b {
+                        WILL | WONT | DO | DONT => State::Option(b),
+                        SB => State::Sub,
+                        _ => State::Data,
+                    }
+                }
+                State::Option(verb) => {
+                    self.state = State::Data;
+                    self.negotiate(verb, b).await?;
+                }
+                State::Sub => {
+                    if b == IAC {
+                        self.state = State::SubIac;
+                    }
+                }
+                State::SubIac => self.state = if b == SE { State::Data } else { State::Sub },
+            }
+        }
+    }
+
     /// Offers suppress-go-ahead, which most clients expect from a BBS.
     pub async fn start(&mut self) -> io::Result<()> {
         self.will_sga = true;
@@ -119,12 +163,16 @@ fn escape(bytes: &[u8], text: bool) -> Vec<u8> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
     async fn read_line(&mut self) -> io::Result<Option<String>> {
+        Ok(self.read_line_bytes().await?.map(|l| decode(&l)))
+    }
+
+    async fn read_line_bytes(&mut self) -> io::Result<Option<Vec<u8>>> {
         let mut line: Vec<u8> = Vec::new();
         loop {
             let buf = self.stream.fill_buf().await?;
             if buf.is_empty() {
                 // Connection closed. A partial last line still counts.
-                return Ok((!line.is_empty()).then(|| decode(&line)));
+                return Ok((!line.is_empty()).then_some(line));
             }
             let buf = buf.to_vec();
             let mut used = 0;
@@ -180,7 +228,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
             }
             self.stream.consume(used);
             if done {
-                return Ok(Some(decode(&line)));
+                return Ok(Some(line));
             }
         }
     }

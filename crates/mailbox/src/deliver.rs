@@ -29,6 +29,12 @@ pub struct Post<'a> {
     pub raw: Option<&'a [u8]>,
     /// A trace line to put first, e.g. an SMTP `Received:` header (no CRLF).
     pub received: Option<&'a str>,
+    /// Hold every filing for this reason and forward nothing, e.g. a message
+    /// that has looped or is too old. A sysop release forwards it later.
+    pub force_hold: Option<Hold>,
+    /// When it was originally sent (epoch seconds), if known, e.g. from the
+    /// originating station's R: line. Defaults to now.
+    pub date_sent: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,11 +96,27 @@ pub fn post(
         kind: Some(p.kind),
         received_from: p.received_from,
     });
-    let (filings, forward) = match routed.outcome {
+    let (mut filings, mut forward) = match routed.outcome {
         Outcome::Delivered { filings, forward } => (filings, forward),
         Outcome::Refused { by } => return Err(PostError::Refused(by)),
         Outcome::Failed { reason } => return Err(PostError::Unroutable(reason)),
     };
+
+    if let Some(h) = &p.force_hold {
+        let reason = match h {
+            Hold::Loop => "loop".to_string(),
+            Hold::Age => "age".to_string(),
+            Hold::Manual => "manual".to_string(),
+            Hold::Rule(r) | Hold::Other(r) => r.clone(),
+        };
+        if filings.is_empty() {
+            filings.push(Filing { area: "hold".into(), hold: Some(reason.clone()) });
+        }
+        for f in &mut filings {
+            f.hold = Some(reason.clone());
+        }
+        forward.clear();
+    }
 
     let now = jiff::Timestamp::now();
     let own = station.callsign.base().to_string();
@@ -118,7 +140,7 @@ pub fn post(
             to_addr: Some(p.to.to_string()),
             from_addr: Some(p.from.to_string()),
             subject: Some(p.subject.to_string()),
-            date_sent: Some(now.as_second()),
+            date_sent: Some(p.date_sent.unwrap_or(now.as_second())),
             date_sent_raw: None,
             received_at: Some(now.as_second()),
             envelope: Some(envelope),
@@ -134,12 +156,10 @@ pub fn post(
                 AreaKind::Public
             };
             let area = tx.ensure_area(&f.area, None, kind, kind == AreaKind::Public)?;
-            let hold = f.hold.as_ref().map(|reason| {
-                if reason.starts_with("route leads back") {
-                    Hold::Loop
-                } else {
-                    Hold::Rule(reason.clone())
-                }
+            let hold = f.hold.as_ref().map(|reason| match (reason.as_str(), &p.force_hold) {
+                (_, Some(h)) => h.clone(),
+                (r, None) if r.starts_with("route leads back") => Hold::Loop,
+                (r, None) => Hold::Rule(r.to_string()),
             });
             tx.add_to_area(id, area, hold.as_ref())?;
         }
