@@ -27,6 +27,8 @@ ferrite-import.workspace = true
 ferrite-store.workspace = true
 tempfile = "3.27.0"
 ferrite-routing.workspace = true
+ferrite-mailbox.workspace = true
+ferrite-telnet.workspace = true
 
 [dev-dependencies]
 tempfile = "3.27.0"

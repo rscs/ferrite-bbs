@@ -1,0 +1,191 @@
+//! Posting a message: the one path every way in (BBS, SMTP, forwarding) uses.
+//!
+//! In one transaction: check or assign the BID, route, build the stored message,
+//! file it in each area, queue it for each partner, and record the BID.
+
+use ferrite_core::{Bid, Callsign, MessageType};
+use ferrite_routing::{Directory, Filing, Input, Outcome, Router, Routes, Station};
+use ferrite_store::{AreaKind, Hold, NewMessage, Store, StoreError};
+
+/// A message to post.
+#[derive(Debug, Clone)]
+pub struct Post<'a> {
+    pub kind: MessageType,
+    pub to: &'a str,
+    /// The full sender address, e.g. `q3def@q1abc.#nyc.ny.usa.noam`.
+    pub from: &'a str,
+    pub subject: &'a str,
+    /// The text, with CRLF line endings.
+    pub body: &'a [u8],
+    /// A BID given by the sender. `None` assigns one.
+    pub bid: Option<&'a str>,
+    /// Where it came from, e.g. `telnet:Q3DEF`.
+    pub origin: &'a str,
+    /// The partner it arrived from, which never gets it back.
+    pub received_from: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Posted {
+    pub message_id: i64,
+    pub bid: String,
+    pub filings: Vec<Filing>,
+    pub forward: Vec<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PostError {
+    #[error("BID {0} has already been seen")]
+    DuplicateBid(String),
+    #[error("invalid BID: {0}")]
+    BadBid(String),
+    #[error("refused by {0}")]
+    Refused(String),
+    #[error("can't route: {0}")]
+    Unroutable(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+/// The directory routing needs, from the store.
+pub fn directory(store: &Store) -> Result<Directory, StoreError> {
+    let d = store.directory()?;
+    Ok(Directory {
+        areas: d.areas.into_iter().collect(),
+        users: d.users.into_iter().collect(),
+        wp_users: d.wp_users.into_iter().collect(),
+        wp_bbs: d.wp_bbs.into_iter().collect(),
+    })
+}
+
+/// Routes and stores `p`. Runs on the store thread.
+pub fn post(
+    store: &mut Store,
+    routes: &Routes,
+    station: &Station,
+    p: &Post<'_>,
+) -> Result<Posted, PostError> {
+    let given_bid = match p.bid {
+        Some(b) => {
+            Some(b.parse::<Bid>().map_err(|e| PostError::BadBid(e.to_string()))?.to_string())
+        }
+        None => None,
+    };
+    if let Some(b) = &given_bid
+        && store.bid_seen(b)?
+    {
+        return Err(PostError::DuplicateBid(b.clone()));
+    }
+
+    let router = Router::new(routes.clone(), station.clone(), directory(store)?);
+    let routed = router.route(&Input {
+        to: p.to,
+        from: Some(p.from),
+        kind: Some(p.kind),
+        received_from: p.received_from,
+    });
+    let (filings, forward) = match routed.outcome {
+        Outcome::Delivered { filings, forward } => (filings, forward),
+        Outcome::Refused { by } => return Err(PostError::Refused(by)),
+        Outcome::Failed { reason } => return Err(PostError::Unroutable(reason)),
+    };
+
+    let now = jiff::Timestamp::now();
+    let own = station.callsign.base().to_string();
+    let posted = store.transaction(|tx| {
+        let bid = match &given_bid {
+            Some(b) => b.clone(),
+            None => {
+                let n = tx.next_counter("bid")?;
+                format!("{}_{own}", base36(n))
+            }
+        };
+        let raw = build_raw(p, &bid, &own, now);
+        let envelope =
+            format!("From {} {}\r\n", p.from, now.strftime("%a %b %e %H:%M:%S %Y")).into_bytes();
+        let id = tx.insert_message(&NewMessage {
+            bid: Some(bid.clone()),
+            kind: Some(p.kind.letter()),
+            to_addr: Some(p.to.to_string()),
+            from_addr: Some(p.from.to_string()),
+            subject: Some(p.subject.to_string()),
+            date_sent: Some(now.as_second()),
+            date_sent_raw: None,
+            received_at: Some(now.as_second()),
+            envelope: Some(envelope),
+            raw,
+            origin: p.origin.to_string(),
+        })?;
+        for f in &filings {
+            let kind = if f.area == "hold" {
+                AreaKind::Hold
+            } else if Callsign::looks_like(&f.area) {
+                AreaKind::Private
+            } else {
+                AreaKind::Public
+            };
+            let area = tx.ensure_area(&f.area, None, kind, kind == AreaKind::Public)?;
+            let hold = f.hold.as_ref().map(|reason| {
+                if reason.starts_with("route leads back") {
+                    Hold::Loop
+                } else {
+                    Hold::Rule(reason.clone())
+                }
+            });
+            tx.add_to_area(id, area, hold.as_ref())?;
+        }
+        for partner in &forward {
+            tx.queue_forward(id, partner)?;
+        }
+        tx.record_bid(&bid, now.as_second(), p.origin)?;
+        Ok(Posted { message_id: id, bid, filings: filings.clone(), forward: forward.clone() })
+    })?;
+    Ok(posted)
+}
+
+/// The stored form: RFC 822-style headers as JNOS writes them, then the body.
+fn build_raw(p: &Post<'_>, bid: &str, own: &str, now: jiff::Timestamp) -> Vec<u8> {
+    let mut raw = format!(
+        "Date: {}\r\nMessage-Id: <{bid}@{}.bbs>\r\nFrom: {}\r\nTo: {}\r\nSubject: {}\r\nX-BBS-Msg-Type: {}\r\n\r\n",
+        now.strftime("%a, %d %b %Y %H:%M:%S +0000"),
+        own.to_ascii_lowercase(),
+        p.from,
+        p.to,
+        p.subject,
+        p.kind.letter()
+    )
+    .into_bytes();
+    raw.extend_from_slice(p.body);
+    if !p.body.is_empty() && !p.body.ends_with(b"\r\n") {
+        raw.extend_from_slice(b"\r\n");
+    }
+    raw
+}
+
+/// Upper-case base 36, so a counter stays short inside a 12-character BID.
+fn base36(mut n: i64) -> String {
+    const DIGITS: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    if n <= 0 {
+        return "0".into();
+    }
+    let mut out = Vec::new();
+    while n > 0 {
+        out.push(DIGITS[(n % 36) as usize]);
+        n /= 36;
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base36_values() {
+        assert_eq!(base36(1), "1");
+        assert_eq!(base36(35), "Z");
+        assert_eq!(base36(36), "10");
+        assert_eq!(base36(36 * 36 * 36 * 36 * 36 - 1), "ZZZZZ");
+    }
+}

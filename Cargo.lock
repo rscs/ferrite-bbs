@@ -282,8 +282,10 @@ dependencies = [
  "ferrite-config",
  "ferrite-core",
  "ferrite-import",
+ "ferrite-mailbox",
  "ferrite-routing",
  "ferrite-store",
+ "ferrite-telnet",
  "jiff",
  "serde",
  "serde_json",
@@ -306,6 +308,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrite-mailbox"
+version = "0.1.0"
+dependencies = [
+ "ferrite-config",
+ "ferrite-core",
+ "ferrite-routing",
+ "ferrite-store",
+ "jiff",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ferrite-routing"
 version = "0.1.0"
 dependencies = [
@@ -324,6 +340,15 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "ferrite-telnet"
+version = "0.1.0"
+dependencies = [
+ "ferrite-mailbox",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

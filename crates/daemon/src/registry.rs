@@ -42,8 +42,18 @@ pub struct StatusReport {
     pub listeners: Vec<ListenerInfo>,
     /// Forwarding and network links. None exist until milestone M6.
     pub links: Vec<serde_json::Value>,
-    /// User sessions. None exist until milestone M4.
-    pub sessions: Vec<serde_json::Value>,
+    /// Connections in progress.
+    pub sessions: Vec<SessionInfo>,
+}
+
+/// A connection in progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: u64,
+    /// The service, for example `telnet`.
+    pub service: String,
+    pub peer: String,
+    pub since: jiff::Timestamp,
 }
 
 #[derive(Debug)]
@@ -53,6 +63,8 @@ pub struct Registry {
     config_path: String,
     config: serde_json::Value,
     listeners: RwLock<Vec<ListenerInfo>>,
+    sessions: RwLock<std::collections::BTreeMap<u64, SessionInfo>>,
+    next_session: std::sync::atomic::AtomicU64,
 }
 
 impl Registry {
@@ -63,6 +75,8 @@ impl Registry {
             config_path,
             config: serde_json::to_value(config).unwrap_or(serde_json::Value::Null),
             listeners: RwLock::new(Vec::new()),
+            sessions: RwLock::new(std::collections::BTreeMap::new()),
+            next_session: std::sync::atomic::AtomicU64::new(1),
         }
     }
 
@@ -76,6 +90,19 @@ impl Registry {
         }
     }
 
+    /// Records a new connection and returns a guard that removes it when dropped.
+    pub fn session(self: &std::sync::Arc<Self>, service: &str, peer: &str) -> SessionGuard {
+        let id = self.next_session.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let info = SessionInfo {
+            id,
+            service: service.to_string(),
+            peer: peer.to_string(),
+            since: jiff::Timestamp::now(),
+        };
+        self.sessions.write().unwrap_or_else(|e| e.into_inner()).insert(id, info);
+        SessionGuard { registry: self.clone(), id }
+    }
+
     pub fn status(&self) -> StatusReport {
         let listeners = self.listeners.read().unwrap_or_else(|e| e.into_inner()).clone();
         StatusReport {
@@ -87,7 +114,26 @@ impl Registry {
             config: self.config.clone(),
             listeners,
             links: Vec::new(),
-            sessions: Vec::new(),
+            sessions: self
+                .sessions
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .cloned()
+                .collect(),
         }
+    }
+}
+
+/// Removes its session from the registry when dropped.
+#[derive(Debug)]
+pub struct SessionGuard {
+    registry: std::sync::Arc<Registry>,
+    id: u64,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.registry.sessions.write().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
     }
 }

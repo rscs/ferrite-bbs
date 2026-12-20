@@ -5,6 +5,8 @@ pub mod admin;
 pub mod logging;
 pub mod registry;
 pub mod route_cmd;
+pub mod telnet;
+pub mod user_cmd;
 
 use std::sync::Arc;
 
@@ -32,6 +34,46 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
 
     let registry = Arc::new(Registry::new(loaded.path.display().to_string(), config));
     let (stop_tx, stop_rx) = watch::channel(false);
+
+    // The store, on its own thread.
+    let db = config.paths.database();
+    let store =
+        ferrite_store::Store::open(&db).with_context(|| format!("opening {}", db.display()))?;
+    tracing::info!(database = %db.display(), "store open");
+    let store = ferrite_store::StoreHandle::spawn(store);
+
+    // Routing rules.
+    let routes_path = &config.paths.routes_file;
+    let routes = if routes_path.exists() {
+        let r = ferrite_routing::Routes::load(routes_path)?;
+        tracing::info!(routes = %routes_path.display(), partners = r.partner.len(), "routing rules loaded");
+        r
+    } else {
+        tracing::warn!(routes = %routes_path.display(), "no routing rules file; using built-in defaults");
+        ferrite_routing::Routes::default()
+    };
+    let station = ferrite_routing::Station {
+        callsign: config.station.callsign.clone(),
+        hosts: config.station.hostname.iter().map(|h| h.to_lowercase()).collect(),
+    };
+    let mailbox = Arc::new(ferrite_mailbox::Context::new(
+        store,
+        Arc::new(routes),
+        station,
+        config.station.hierarchy.clone(),
+        config.mailbox.clone(),
+    ));
+
+    for addr in &config.telnet.listen {
+        let permit = config.telnet.permit.clone().unwrap_or_else(|| config.access.permit.clone());
+        tokio::spawn(telnet::serve(
+            *addr,
+            permit,
+            mailbox.clone(),
+            registry.clone(),
+            stop_rx.clone(),
+        ));
+    }
 
     let endpoint = loaded.admin_socket();
     let mut admin = tokio::spawn({

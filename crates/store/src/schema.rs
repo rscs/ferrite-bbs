@@ -119,4 +119,18 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE users ADD COLUMN expert INTEGER NOT NULL DEFAULT 0;
     CREATE INDEX message_areas_message ON message_areas (message_id);
     "#,
+    // 3: forwarding queue.
+    r#"
+    -- One row per message per partner it must reach.
+    CREATE TABLE forward_queue (
+        message_id INTEGER NOT NULL REFERENCES messages (id),
+        partner    TEXT NOT NULL,
+        state      TEXT NOT NULL DEFAULT 'pending'
+                   CHECK (state IN ('pending', 'offered', 'sent', 'rejected', 'deferred')),
+        attempts   INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (message_id, partner)
+    );
+    CREATE INDEX forward_queue_partner ON forward_queue (partner, state);
+    "#,
 ];

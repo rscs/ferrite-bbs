@@ -1,0 +1,23 @@
+[package]
+name = "ferrite-mailbox"
+description = "The BBS mailbox: command interpreter, login, and message delivery, independent of transport"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ferrite-core.workspace = true
+ferrite-config.workspace = true
+ferrite-store.workspace = true
+ferrite-routing.workspace = true
+tokio = { version = "1.55.0", features = ["io-util", "net", "time", "sync", "macros", "rt"] }
+thiserror = "2.0.21"
+tracing = "0.1.45"
+jiff = "1.1.1"
+
+[dev-dependencies]
+ferrite-config.workspace = true
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "test-util"] }

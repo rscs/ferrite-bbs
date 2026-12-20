@@ -22,3 +22,5 @@ ferrite-config = { path = "crates/config" }
 ferrite-store = { path = "crates/store" }
 ferrite-import = { path = "crates/import" }
 ferrite-routing = { path = "crates/routing" }
+ferrite-mailbox = { path = "crates/mailbox" }
+ferrite-telnet = { path = "crates/telnet" }

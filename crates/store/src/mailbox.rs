@@ -76,8 +76,9 @@ impl AreaKind {
 const LIST_COLUMNS: &str = "ma.uid, m.id, m.bid, m.kind, length(m.raw), m.to_addr, m.from_addr,
     m.subject, m.date_sent, m.received_at,
     CASE WHEN ma.hold_reason IS NULL THEN NULL
-         WHEN ma.hold_reason = 'other' THEN COALESCE(ma.hold_detail, 'other')
-         ELSE ma.hold_reason END";
+         WHEN ma.hold_detail IS NULL THEN ma.hold_reason
+         WHEN ma.hold_reason = 'other' THEN ma.hold_detail
+         ELSE ma.hold_reason || ': ' || ma.hold_detail END";
 
 /// SQL for "user ?1 has read the row in area ?2 with uid `ma.uid`".
 const IS_READ: &str = "(COALESCE((SELECT e.is_read FROM read_exceptions e
@@ -323,7 +324,7 @@ impl Tx<'_> {
             None => None,
             Some("age") => Some(Hold::Age),
             Some("loop") => Some(Hold::Loop),
-            Some("rule") => Some(Hold::Rule),
+            Some("rule") => Some(Hold::Rule(detail.unwrap_or_default())),
             Some("manual") => Some(Hold::Manual),
             Some(_) => Some(Hold::Other(detail.unwrap_or_default())),
         };
@@ -392,6 +393,17 @@ impl Tx<'_> {
             params![login, callsign],
         )?;
         Ok(self.tx.query_row("SELECT id FROM users WHERE login = ?1", [login], |r| r.get(0))?)
+    }
+
+    /// Queues a message for a partner. Queuing it twice is harmless.
+    pub fn queue_forward(&self, message_id: i64, partner: &str) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO forward_queue (message_id, partner, updated_at)
+             VALUES (?1, ?2, CAST(strftime('%s', 'now') AS INTEGER))
+             ON CONFLICT (message_id, partner) DO NOTHING",
+            params![message_id, partner],
+        )?;
+        Ok(())
     }
 
     /// The id of the named area, if it exists.

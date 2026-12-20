@@ -1,0 +1,1166 @@
+//! A mailbox session: login, then MBL/JNOS-style commands until the user leaves.
+//!
+//! Command names follow the classic packet BBS conventions (`L`, `R`, `S`, `K`,
+//! `A`, ...). The exact wording of prompts and listings is this project's own and
+//! hasn't been compared with JNOS output yet.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ferrite_config::{Gateway, GatewayKind};
+use ferrite_core::{Callsign, MessageType};
+use ferrite_routing::{Routes, Station};
+use ferrite_store::{AreaKind, Hold, ListEntry, StoreHandle, User, UserRecord};
+
+use crate::deliver::{self, Post, PostError};
+use crate::terminal::Terminal;
+
+/// The mailbox's SID. It advertises hierarchical addresses (H), message IDs (M),
+/// and BIDs ($); the forwarding milestone extends it.
+pub const SID: &str = "[FERRITE-0.1-HM$]";
+
+/// Everything a session needs, shared by all sessions.
+#[derive(Debug)]
+pub struct Context {
+    pub store: StoreHandle,
+    pub routes: Arc<Routes>,
+    pub station: Station,
+    /// This station's hierarchical address, for From lines.
+    pub hierarchy: Option<String>,
+    pub config: ferrite_config::Mailbox,
+    /// Sessions in progress: id -> login.
+    pub online: Mutex<BTreeMap<u64, String>>,
+    pub idle_timeout: Duration,
+    next_id: AtomicU64,
+}
+
+impl Context {
+    pub fn new(
+        store: StoreHandle,
+        routes: Arc<Routes>,
+        station: Station,
+        hierarchy: Option<String>,
+        config: ferrite_config::Mailbox,
+    ) -> Self {
+        Self {
+            store,
+            routes,
+            station,
+            hierarchy,
+            config,
+            online: Mutex::new(BTreeMap::new()),
+            idle_timeout: Duration::from_secs(30 * 60),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    fn own(&self) -> String {
+        self.station.callsign.base().to_string()
+    }
+}
+
+/// How the user is identified.
+#[derive(Debug, Clone)]
+pub enum Identity {
+    /// Ask for login and password (telnet).
+    Password,
+    /// The link layer already says who it is (an AX.25 or NET/ROM connect).
+    Callsign(Callsign),
+}
+
+/// How a session ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ended {
+    Bye,
+    Disconnected,
+    LoginFailed,
+    IdleTimeout,
+    /// The far end sent a forwarding SID: hand the connection to the forwarder.
+    Forwarding {
+        login: String,
+        sid: String,
+    },
+}
+
+/// Runs one session to the end.
+pub async fn run<T: Terminal>(t: &mut T, cx: &Context, identity: Identity) -> io::Result<Ended> {
+    t.write_text(&format!("{} mailbox (ferrite-bbs {})\n", cx.own(), env!("CARGO_PKG_VERSION")))
+        .await?;
+    let user = match login(t, cx, identity).await? {
+        Ok(u) => u,
+        Err(ended) => return Ok(ended),
+    };
+    let id = cx.next_id.fetch_add(1, Ordering::Relaxed);
+    lock(&cx.online).insert(id, user.login.clone());
+    tracing::info!(user = %user.login, peer = %t.peer(), "mailbox login");
+    let result = Session::new(cx, user).run(t).await;
+    lock(&cx.online).remove(&id);
+    result
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+async fn read<T: Terminal>(t: &mut T, cx: &Context) -> io::Result<Result<String, Ended>> {
+    match tokio::time::timeout(cx.idle_timeout, t.read_line()).await {
+        Err(_) => Ok(Err(Ended::IdleTimeout)),
+        Ok(Ok(None)) => Ok(Err(Ended::Disconnected)),
+        Ok(Ok(Some(line))) => Ok(Ok(line)),
+        Ok(Err(e)) => Err(e),
+    }
+}
+
+macro_rules! line_or_end {
+    ($t:expr, $cx:expr) => {
+        match read($t, $cx).await? {
+            Ok(l) => l,
+            Err(ended) => return Ok(Err(ended)),
+        }
+    };
+}
+
+async fn login<T: Terminal>(
+    t: &mut T,
+    cx: &Context,
+    identity: Identity,
+) -> io::Result<Result<User, Ended>> {
+    if let Identity::Callsign(call) = identity {
+        let login = call.without_ssid().to_string();
+        return Ok(match find_or_guest(cx, &login, &call.to_string()).await? {
+            Some(u) => Ok(u),
+            None => {
+                t.write_text("Not permitted.\n").await?;
+                Err(Ended::LoginFailed)
+            }
+        });
+    }
+    for _ in 0..3 {
+        t.write_text("login: ").await?;
+        let name = line_or_end!(t, cx).trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let login =
+            name.parse::<Callsign>().map(|c| c.without_ssid().to_string()).unwrap_or(name.clone());
+        let user = {
+            let l = login.clone();
+            cx.store.call(move |s| s.user_by_login(&l)).await.map_err(gone)?.map_err(store_err)?
+        };
+        if user.is_none() && cx.config.guest_login && name.parse::<Callsign>().is_ok() {
+            if let Some(u) = find_or_guest(cx, &login, &name).await? {
+                t.write_text("Welcome! You're logged in as a guest: you can read but not send.\n")
+                    .await?;
+                return Ok(Ok(u));
+            }
+        } else {
+            // Always ask for a password, even for an unknown, disabled, or
+            // password-less account, so a login can't be probed for which of
+            // those it is. Accounts without a password can't log in by telnet;
+            // a link-layer connect (AX.25) still can.
+            t.write_text("Password: ").await?;
+            t.set_echo(false).await?;
+            let pw = read(t, cx).await?;
+            t.set_echo(true).await?;
+            t.write_text("\n").await?;
+            let pw = match pw {
+                Ok(p) => p,
+                Err(e) => return Ok(Err(e)),
+            };
+            let hash = user
+                .as_ref()
+                .filter(|u| !u.has_role("disabled"))
+                .and_then(|u| u.password_hash.clone());
+            let ok = match hash {
+                Some(hash) => tokio::task::spawn_blocking(move || {
+                    ferrite_store::auth::verify_password(&hash, &pw)
+                })
+                .await
+                .unwrap_or(false),
+                None => false,
+            };
+            if let (true, Some(u)) = (ok, user) {
+                touch(cx, u.id).await?;
+                return Ok(Ok(u));
+            }
+        }
+        t.write_text("Login incorrect.\n").await?;
+    }
+    Ok(Err(Ended::LoginFailed))
+}
+
+/// An existing account, or a new guest account if guests are allowed.
+async fn find_or_guest(cx: &Context, login: &str, callsign: &str) -> io::Result<Option<User>> {
+    let (login, callsign, guests) =
+        (login.to_string(), callsign.to_string(), cx.config.guest_login);
+    cx.store
+        .call(move |s| -> ferrite_store::Result<Option<User>> {
+            if let Some(u) = s.user_by_login(&login)? {
+                return Ok((!u.has_role("disabled")).then_some(u));
+            }
+            if !guests {
+                return Ok(None);
+            }
+            s.transaction(|tx| {
+                let id = tx.upsert_user(&UserRecord {
+                    login: login.clone(),
+                    callsign: Some(callsign.to_uppercase()),
+                    ..Default::default()
+                })?;
+                tx.set_roles(id, "user,no-send")
+            })?;
+            s.user_by_login(&login)
+        })
+        .await
+        .map_err(gone)?
+        .map_err(store_err)
+}
+
+async fn touch(cx: &Context, id: i64) -> io::Result<()> {
+    let now = jiff::Timestamp::now().as_second();
+    cx.store
+        .call(move |s| s.transaction(|tx| tx.touch_login(id, now)))
+        .await
+        .map_err(gone)?
+        .map_err(store_err)
+}
+
+fn gone(e: ferrite_store::StoreGone) -> io::Error {
+    io::Error::other(e)
+}
+
+fn store_err(e: ferrite_store::StoreError) -> io::Error {
+    io::Error::other(e)
+}
+
+struct Session<'a> {
+    cx: &'a Context,
+    user: User,
+    /// Current area name and id (the id is `None` if the area doesn't exist yet,
+    /// e.g. an empty personal mailbox).
+    area: String,
+    area_id: Option<i64>,
+    last_read: Option<i64>,
+}
+
+impl<'a> Session<'a> {
+    fn new(cx: &'a Context, user: User) -> Self {
+        let area = user.login.to_ascii_lowercase();
+        Self { cx, user, area, area_id: None, last_read: None }
+    }
+
+    async fn store<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut ferrite_store::Store) -> ferrite_store::Result<R> + Send + 'static,
+    ) -> io::Result<R> {
+        self.cx.store.call(f).await.map_err(gone)?.map_err(store_err)
+    }
+
+    async fn run<T: Terminal>(mut self, t: &mut T) -> io::Result<Ended> {
+        t.write_text(&format!("{SID}\n")).await?;
+        self.select_area(&self.area.clone()).await?;
+        let mine = self.unread_in_mailbox().await?;
+        let mut hello = format!("Hello {}", self.user.name.as_deref().unwrap_or(&self.user.login));
+        if mine > 0 {
+            let _ =
+                write!(hello, ", you have {mine} new message{}", if mine == 1 { "" } else { "s" });
+        }
+        t.write_text(&format!("{hello}.\n")).await?;
+        if self.user.name.is_none() || self.user.home_bbs.is_none() {
+            t.write_text("Please register: N <your name>, then NH <your home BBS>.\n").await?;
+        }
+
+        loop {
+            self.prompt(t).await?;
+            let line = match read(t, self.cx).await? {
+                Ok(l) => l,
+                Err(ended) => return Ok(ended),
+            };
+            let line = line.trim();
+            if line.starts_with('[') && line.ends_with(']') && line.contains('-') {
+                return Ok(Ended::Forwarding {
+                    login: self.user.login.clone(),
+                    sid: line.to_string(),
+                });
+            }
+            if line.is_empty() {
+                continue;
+            }
+            match self.command(t, line).await? {
+                Flow::Continue => {}
+                Flow::End(e) => return Ok(e),
+            }
+        }
+    }
+
+    async fn prompt<T: Terminal>(&self, t: &mut T) -> io::Result<()> {
+        if self.user.expert {
+            t.write_text(&format!("{}> ", self.area)).await
+        } else {
+            t.write_text(&format!(
+                "Area: {}\n?,A,B,H,I,K,L,N,R,S,U,X{} >\n",
+                self.area,
+                if self.user.is_sysop() { ",@" } else { "" }
+            ))
+            .await
+        }
+    }
+
+    async fn command<T: Terminal>(&mut self, t: &mut T, line: &str) -> io::Result<Flow> {
+        let (cmd, rest) = match line.split_once(char::is_whitespace) {
+            Some((c, r)) => (c.to_ascii_uppercase(), r.trim()),
+            None => (line.to_ascii_uppercase(), ""),
+        };
+        if let Some(g) =
+            self.cx.config.gateway.iter().find(|g| g.name.eq_ignore_ascii_case(&cmd)).cloned()
+        {
+            self.gateway(t, &g).await?;
+            return Ok(Flow::Continue);
+        }
+        let sysop = self.user.is_sysop();
+        match cmd.as_str() {
+            "B" | "BYE" | "Q" | "QUIT" => {
+                t.write_text(&format!("73! Thank you for using {}.\n", self.cx.own())).await?;
+                return Ok(Flow::End(Ended::Bye));
+            }
+            "?" | "H" | "HELP" => self.help(t).await?,
+            "A" | "AREA" => self.area_cmd(t, rest).await?,
+            "L" | "LIST" => self.list(t, ListWhat::All, rest).await?,
+            "LM" => self.list(t, ListWhat::Mine, rest).await?,
+            "LB" => self.list(t, ListWhat::Bulletins, rest).await?,
+            "LL" => self.list(t, ListWhat::Last, rest).await?,
+            "LH" if sysop => self.list(t, ListWhat::Held, rest).await?,
+            "R" | "READ" => self.read_cmd(t, rest, false).await?,
+            "RH" | "V" => self.read_cmd(t, rest, true).await?,
+            "RM" => self.read_mine(t).await?,
+            "S" | "SP" | "SB" | "ST" => self.send(t, &cmd, rest, None).await?,
+            "SR" => self.reply(t, rest).await?,
+            "K" | "KILL" => self.kill(t, rest).await?,
+            "KM" => self.kill_mine(t).await?,
+            "N" => self.register(t, Some(rest), None, None).await?,
+            "NH" => self.register(t, None, Some(rest), None).await?,
+            "NE" => self.register(t, None, None, Some(rest)).await?,
+            "X" => {
+                self.user.expert = !self.user.expert;
+                let (id, e) = (self.user.id, self.user.expert);
+                self.store(move |s| {
+                    s.transaction(|tx| tx.update_profile(id, None, None, None, Some(e)))
+                })
+                .await?;
+                t.write_text(if e { "Expert mode on.\n" } else { "Expert mode off.\n" }).await?;
+            }
+            "I" | "INFO" => {
+                let text = self.cx.config.info.clone().unwrap_or_else(|| {
+                    format!("{} running ferrite-bbs {}.", self.cx.own(), env!("CARGO_PKG_VERSION"))
+                });
+                t.write_text(&format!("{text}\n")).await?;
+            }
+            "U" => {
+                let online: Vec<String> = lock(&self.cx.online).values().cloned().collect();
+                t.write_text(&format!("Online: {}\n", online.join(", "))).await?;
+            }
+            // Sysop commands.
+            "MM" | "MC" if sysop => self.move_copy(t, rest, cmd == "MC").await?,
+            "HOLD" if sysop => self.hold(t, rest).await?,
+            "REL" | "RELEASE" if sysop => self.release(t, rest).await?,
+            "USERS" if sysop => self.users(t).await?,
+            "SETROLE" if sysop => self.set_role(t, rest).await?,
+            "PASSWD" => self.passwd(t, rest).await?,
+            _ => t.write_text(&format!("Unknown command {cmd}. Type ? for help.\n")).await?,
+        }
+        Ok(Flow::Continue)
+    }
+
+    async fn help<T: Terminal>(&self, t: &mut T) -> io::Result<()> {
+        let mut h = String::from(
+            "A [area]        list areas, or change to one\n\
+             L [n]           list messages (from number n)\n\
+             LM LB LL n      list mine / bulletins / the last n\n\
+             R n...  RH n    read (RH: with full headers)\n\
+             RM              read your unread personal mail\n\
+             SP call[@bbs]   send personal mail; SB cat@dist a bulletin; ST zip@ntsXX traffic\n\
+             SR [n]          reply to a message\n\
+             K n...  KM      kill messages / kill your read mail\n\
+             N name  NH bbs  NE email   register your name, home BBS, email\n\
+             X               expert mode on/off\n\
+             I  U  B         info, who's online, bye\n\
+             PASSWD          change your password\n",
+        );
+        for g in &self.cx.config.gateway {
+            let _ = writeln!(h, "{:<15} {}", g.name, g.description.as_deref().unwrap_or(&g.target));
+        }
+        if self.user.is_sysop() {
+            h.push_str(
+                "Sysop: LH (held), HOLD n [reason], REL n|ALL [reason], MM/MC n area,\n\
+                 \x20      USERS, SETROLE call roles, PASSWD call\n",
+            );
+        }
+        t.write_text(&h).await
+    }
+
+    // ---- areas ----
+
+    fn can_read_area(&self, name: &str, kind: AreaKind) -> bool {
+        self.user.is_sysop()
+            || (!self.user.has_role("no-read") && kind == AreaKind::Public)
+            || name.eq_ignore_ascii_case(&self.user.login)
+    }
+
+    async fn select_area(&mut self, name: &str) -> io::Result<bool> {
+        let n = name.to_ascii_lowercase();
+        let id = self.store(move |s| s.area_id(&n)).await?;
+        self.area = name.to_ascii_lowercase();
+        self.area_id = id;
+        Ok(id.is_some())
+    }
+
+    async fn area_cmd<T: Terminal>(&mut self, t: &mut T, rest: &str) -> io::Result<()> {
+        let uid = self.user.id;
+        let areas = self.store(move |s| s.areas(uid)).await?;
+        if rest.is_empty() {
+            let mut out = String::from("Area         Msgs   New  Description\n");
+            for a in areas.iter().filter(|a| self.can_read_area(&a.name, a.kind)) {
+                if !a.listed && a.messages == 0 && !self.user.is_sysop() {
+                    continue;
+                }
+                let _ = writeln!(
+                    out,
+                    "{:<12} {:>4}  {:>4}  {}",
+                    a.name,
+                    a.messages,
+                    a.unread,
+                    a.description.as_deref().unwrap_or("")
+                );
+            }
+            return t.write_text(&out).await;
+        }
+        let want = rest.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+        let known = areas.iter().find(|a| a.name.eq_ignore_ascii_case(&want));
+        let ok = match known {
+            Some(a) => self.can_read_area(&a.name, a.kind),
+            None => want == self.user.login.to_ascii_lowercase(),
+        };
+        if !ok {
+            return t.write_text(&format!("No such area: {want}\n")).await;
+        }
+        self.select_area(&want).await?;
+        self.last_read = None;
+        let (count, unread) = known.map_or((0, 0), |a| (a.messages, a.unread));
+        t.write_text(&format!("{want}: {count} messages, {unread} new.\n")).await
+    }
+
+    async fn current_list(&self) -> io::Result<Vec<ListEntry>> {
+        let Some(area) = self.area_id else { return Ok(Vec::new()) };
+        let uid = self.user.id;
+        let mut list = self.store(move |s| s.list_area(area, uid)).await?;
+        if !self.user.is_sysop() {
+            list.retain(|e| e.held.is_none());
+        }
+        Ok(list)
+    }
+
+    async fn unread_in_mailbox(&self) -> io::Result<i64> {
+        let (uid, login) = (self.user.id, self.user.login.to_ascii_lowercase());
+        let areas = self.store(move |s| s.areas(uid)).await?;
+        Ok(areas.iter().find(|a| a.name == login).map_or(0, |a| a.unread))
+    }
+
+    // ---- listing and reading ----
+
+    async fn list<T: Terminal>(&self, t: &mut T, what: ListWhat, rest: &str) -> io::Result<()> {
+        let mut list = self.current_list().await?;
+        let n: Option<i64> = rest.split_whitespace().next().and_then(|n| n.parse().ok());
+        let me = self.user.login.to_ascii_lowercase();
+        match what {
+            ListWhat::All => {
+                if let Some(from) = n {
+                    list.retain(|e| e.uid >= from);
+                }
+            }
+            ListWhat::Mine => list.retain(|e| {
+                user_part(e.to_addr.as_deref()) == me || user_part(e.from_addr.as_deref()) == me
+            }),
+            ListWhat::Bulletins => list.retain(|e| e.kind == Some('B')),
+            ListWhat::Last => {
+                let keep = n.unwrap_or(10).max(0) as usize;
+                let skip = list.len().saturating_sub(keep);
+                list.drain(..skip);
+            }
+            ListWhat::Held => list.retain(|e| e.held.is_some()),
+        }
+        if list.is_empty() {
+            return t.write_text("No messages.\n").await;
+        }
+        let mut out = String::from("Msg#  Stat  Size To           From       Date/Time  Subject\n");
+        // Newest first, as packet BBSs list.
+        for e in list.iter().rev() {
+            out.push_str(&list_line(e));
+            out.push('\n');
+            if let Some(h) = &e.held {
+                let _ = writeln!(out, "      held: {h}");
+            }
+        }
+        t.write_text(&out).await
+    }
+
+    async fn read_cmd<T: Terminal>(&mut self, t: &mut T, rest: &str, full: bool) -> io::Result<()> {
+        let nums = numbers(rest);
+        if nums.is_empty() {
+            return t.write_text("Read which message? (R n)\n").await;
+        }
+        for n in nums {
+            self.read_one(t, n, full).await?;
+        }
+        Ok(())
+    }
+
+    async fn read_one<T: Terminal>(&mut self, t: &mut T, n: i64, full: bool) -> io::Result<()> {
+        let Some(area) = self.area_id else {
+            return t.write_text(&format!("No message {n}.\n")).await;
+        };
+        let uid = self.user.id;
+        let got = self.store(move |s| s.read_message(area, n, uid)).await?;
+        let Some((entry, raw)) = got.filter(|(e, _)| e.held.is_none() || self.user.is_sysop())
+        else {
+            return t.write_text(&format!("No message {n}.\n")).await;
+        };
+        let mut head = format!("Message #{n}\n");
+        if full {
+            t.write_text(&head).await?;
+            t.write_raw(&raw.raw).await?;
+        } else {
+            for (label, v) in [
+                ("Date", fmt_date(entry.date_sent)),
+                ("From", entry.from_addr.clone().unwrap_or_default()),
+                ("To", entry.to_addr.clone().unwrap_or_default()),
+                ("Subject", entry.subject.clone().unwrap_or_default()),
+                ("BID", entry.bid.clone().unwrap_or_default()),
+            ] {
+                let _ = writeln!(head, "{label}: {v}");
+            }
+            if let Some(h) = &entry.held {
+                let _ = writeln!(head, "Held: {h}");
+            }
+            head.push('\n');
+            t.write_text(&head).await?;
+            t.write_raw(body_of(&raw.raw)).await?;
+        }
+        t.write_text("\n").await?;
+        self.store(move |s| s.transaction(|tx| tx.mark_read(uid, area, n))).await?;
+        self.last_read = Some(n);
+        Ok(())
+    }
+
+    async fn read_mine<T: Terminal>(&mut self, t: &mut T) -> io::Result<()> {
+        let login = self.user.login.clone();
+        self.select_area(&login).await?;
+        let unread: Vec<i64> =
+            self.current_list().await?.iter().filter(|e| !e.read).map(|e| e.uid).collect();
+        if unread.is_empty() {
+            return t.write_text("No new personal mail.\n").await;
+        }
+        for n in unread {
+            self.read_one(t, n, false).await?;
+        }
+        Ok(())
+    }
+
+    // ---- sending ----
+
+    async fn send<T: Terminal>(
+        &mut self,
+        t: &mut T,
+        cmd: &str,
+        rest: &str,
+        subject: Option<String>,
+    ) -> io::Result<()> {
+        if self.user.has_role("no-send") {
+            return t.write_text("Sorry, this account can't send messages. Ask the sysop.\n").await;
+        }
+        let kind = match cmd {
+            "SB" => MessageType::Bulletin,
+            "ST" => MessageType::Traffic,
+            _ => MessageType::Personal,
+        };
+        let Some(args) = SendArgs::parse(rest) else {
+            return t.write_text("Usage: SP call[@bbs] [< from] [$bid]\n").await;
+        };
+        if args.from.is_some() && !(self.user.is_sysop() || self.user.has_role("bbs")) {
+            return t.write_text("Only the sysop can send as someone else.\n").await;
+        }
+        let subject = match subject {
+            Some(s) => s,
+            None => {
+                t.write_text("Subject: ").await?;
+                match read(t, self.cx).await? {
+                    Ok(s) => s.trim().to_string(),
+                    Err(_) => return Ok(()),
+                }
+            }
+        };
+        t.write_text(
+            "Enter message. End with /EX or Ctrl-Z on a line of its own. /ABORT cancels.\n",
+        )
+        .await?;
+        let mut body = Vec::new();
+        loop {
+            let line = match read(t, self.cx).await? {
+                Ok(l) => l,
+                Err(_) => return Ok(()),
+            };
+            let trimmed = line.trim_end();
+            if trimmed.eq_ignore_ascii_case("/EX") || trimmed.starts_with('\u{1a}') {
+                break;
+            }
+            if trimmed.eq_ignore_ascii_case("/ABORT") {
+                return t.write_text("Message canceled.\n").await;
+            }
+            body.extend_from_slice(line.as_bytes());
+            body.extend_from_slice(b"\r\n");
+        }
+
+        let from = args.from.clone().unwrap_or_else(|| self.sender_address());
+        let origin = format!("mailbox:{}", self.user.login);
+        let (routes, station, to, bid) =
+            (self.cx.routes.clone(), self.cx.station.clone(), args.to.clone(), args.bid.clone());
+        let result = self
+            .cx
+            .store
+            .call(move |s| {
+                deliver::post(
+                    s,
+                    &routes,
+                    &station,
+                    &Post {
+                        kind,
+                        to: &to,
+                        from: &from,
+                        subject: &subject,
+                        body: &body,
+                        bid: bid.as_deref(),
+                        origin: &origin,
+                        received_from: None,
+                    },
+                )
+            })
+            .await
+            .map_err(gone)?;
+        match result {
+            Ok(p) => {
+                let mut msg = format!("Message queued, BID {}.", p.bid);
+                if let Some(h) = p.filings.iter().find_map(|f| f.hold.as_ref()) {
+                    let _ = write!(msg, " It's held for the sysop: {h}.");
+                }
+                t.write_text(&format!("{msg}\n")).await
+            }
+            Err(PostError::Store(e)) => Err(store_err(e)),
+            Err(e) => t.write_text(&format!("Not sent: {e}\n")).await,
+        }
+    }
+
+    async fn reply<T: Terminal>(&mut self, t: &mut T, rest: &str) -> io::Result<()> {
+        let Some(n) = numbers(rest).first().copied().or(self.last_read) else {
+            return t.write_text("Reply to which message? (SR n)\n").await;
+        };
+        let Some(area) = self.area_id else {
+            return t.write_text(&format!("No message {n}.\n")).await;
+        };
+        let uid = self.user.id;
+        let Some((e, _)) = self.store(move |s| s.read_message(area, n, uid)).await? else {
+            return t.write_text(&format!("No message {n}.\n")).await;
+        };
+        let to = e.from_addr.clone().unwrap_or_default();
+        let subject = e.subject.clone().unwrap_or_default();
+        let subject = if subject.to_ascii_lowercase().starts_with("re:") {
+            subject
+        } else {
+            format!("Re: {subject}")
+        };
+        t.write_text(&format!("Replying to {to}, subject {subject}\n")).await?;
+        self.send(t, "SP", &to, Some(subject)).await
+    }
+
+    fn sender_address(&self) -> String {
+        let login = self.user.login.to_ascii_lowercase();
+        match &self.cx.hierarchy {
+            Some(h) => format!("{login}@{}", h.to_ascii_lowercase()),
+            None => format!("{login}@{}", self.cx.own().to_ascii_lowercase()),
+        }
+    }
+
+    // ---- killing ----
+
+    async fn kill<T: Terminal>(&mut self, t: &mut T, rest: &str) -> io::Result<()> {
+        let Some(area) = self.area_id else { return t.write_text("Nothing to kill here.\n").await };
+        let list = self.current_list().await?;
+        let me = self.user.login.to_ascii_lowercase();
+        let own_box = self.area == me;
+        let mut out = String::new();
+        for n in numbers(rest) {
+            let Some(e) = list.iter().find(|e| e.uid == n) else {
+                let _ = writeln!(out, "No message {n}.");
+                continue;
+            };
+            let mine = own_box || user_part(e.from_addr.as_deref()) == me;
+            if !(mine || self.user.is_sysop()) {
+                let _ = writeln!(out, "Message {n} isn't yours to kill.");
+                continue;
+            }
+            let killed = self.store(move |s| s.transaction(|tx| tx.kill(area, n))).await?;
+            let _ = writeln!(
+                out,
+                "{}",
+                if killed { format!("Message {n} killed.") } else { format!("No message {n}.") }
+            );
+        }
+        t.write_text(&out).await
+    }
+
+    async fn kill_mine<T: Terminal>(&mut self, t: &mut T) -> io::Result<()> {
+        let login = self.user.login.clone();
+        self.select_area(&login).await?;
+        let Some(area) = self.area_id else { return t.write_text("No personal mail.\n").await };
+        let read: Vec<i64> =
+            self.current_list().await?.iter().filter(|e| e.read).map(|e| e.uid).collect();
+        let n = read.len();
+        self.store(move |s| {
+            s.transaction(|tx| {
+                for uid in &read {
+                    tx.kill(area, *uid)?;
+                }
+                Ok(())
+            })
+        })
+        .await?;
+        t.write_text(&format!("{n} read message{} killed.\n", if n == 1 { "" } else { "s" })).await
+    }
+
+    // ---- registration ----
+
+    async fn register<T: Terminal>(
+        &mut self,
+        t: &mut T,
+        name: Option<&str>,
+        home: Option<&str>,
+        email: Option<&str>,
+    ) -> io::Result<()> {
+        let clean = |v: Option<&str>| v.map(str::trim).filter(|v| !v.is_empty()).map(String::from);
+        let (name, home, email) =
+            (clean(name), clean(home).map(|h| h.to_ascii_uppercase()), clean(email));
+        if name.is_none() && home.is_none() && email.is_none() {
+            return t
+                .write_text(&format!(
+                    "Name: {}\nHome BBS: {}\nEmail: {}\n",
+                    self.user.name.as_deref().unwrap_or("-"),
+                    self.user.home_bbs.as_deref().unwrap_or("-"),
+                    self.user.email.as_deref().unwrap_or("-")
+                ))
+                .await;
+        }
+        let id = self.user.id;
+        let (n, h, e) = (name.clone(), home.clone(), email.clone());
+        self.store(move |s| {
+            s.transaction(|tx| {
+                tx.update_profile(id, n.as_deref(), h.as_deref(), e.as_deref(), None)
+            })
+        })
+        .await?;
+        if let Some(n) = name {
+            self.user.name = Some(n);
+        }
+        if let Some(h) = home {
+            self.user.home_bbs = Some(h);
+        }
+        if let Some(e) = email {
+            self.user.email = Some(e);
+        }
+        t.write_text("Saved.\n").await
+    }
+
+    async fn passwd<T: Terminal>(&mut self, t: &mut T, rest: &str) -> io::Result<()> {
+        let target = rest.trim();
+        let login = if target.is_empty() {
+            self.user.login.clone()
+        } else if self.user.is_sysop() {
+            target.to_uppercase()
+        } else {
+            return t.write_text("Only the sysop can set another user's password.\n").await;
+        };
+        t.write_text("New password: ").await?;
+        t.set_echo(false).await?;
+        let pw = read(t, self.cx).await?;
+        t.set_echo(true).await?;
+        t.write_text("\n").await?;
+        let Ok(pw) = pw else { return Ok(()) };
+        if pw.chars().count() < 6 {
+            return t.write_text("Too short: use at least 6 characters.\n").await;
+        }
+        let hash = tokio::task::spawn_blocking(move || ferrite_store::auth::hash_password(&pw))
+            .await
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)?;
+        let l = login.clone();
+        let done = self
+            .store(move |s| {
+                let Some(u) = s.user_by_login(&l)? else { return Ok(false) };
+                s.transaction(|tx| tx.set_password_hash(u.id, &hash))?;
+                Ok(true)
+            })
+            .await?;
+        t.write_text(if done { "Password changed.\n" } else { "No such user.\n" }).await
+    }
+
+    // ---- sysop ----
+
+    async fn move_copy<T: Terminal>(
+        &mut self,
+        t: &mut T,
+        rest: &str,
+        copy: bool,
+    ) -> io::Result<()> {
+        let mut parts = rest.split_whitespace().collect::<Vec<_>>();
+        let Some(target) = parts.pop().map(str::to_ascii_lowercase) else {
+            return t.write_text("Usage: MM n... area (MC to copy)\n").await;
+        };
+        let Some(from) = self.area_id else { return t.write_text("No messages here.\n").await };
+        let nums = numbers(&parts.join(" "));
+        let tgt = target.clone();
+        let results = self
+            .store(move |s| {
+                s.transaction(|tx| {
+                    let kind = if tgt == "hold" { AreaKind::Hold } else { AreaKind::Public };
+                    let to = tx.ensure_area(&tgt, None, kind, kind == AreaKind::Public)?;
+                    nums.iter()
+                        .map(|n| Ok((*n, tx.copy_or_move(from, *n, to, copy)?)))
+                        .collect::<ferrite_store::Result<Vec<_>>>()
+                })
+            })
+            .await?;
+        let mut out = String::new();
+        for (n, r) in results {
+            let _ = match r {
+                Some(new) => writeln!(
+                    out,
+                    "Message {n} {} {target} as #{new}.",
+                    if copy { "copied to" } else { "moved to" }
+                ),
+                None => writeln!(out, "Message {n}: not found, or already in {target}."),
+            };
+        }
+        t.write_text(&out).await
+    }
+
+    async fn hold<T: Terminal>(&mut self, t: &mut T, rest: &str) -> io::Result<()> {
+        let Some(area) = self.area_id else { return t.write_text("No messages here.\n").await };
+        let (nums, reason) = split_numbers(rest);
+        let reason = if reason.is_empty() { format!("by {}", self.user.login) } else { reason };
+        let hold = Hold::Other(format!("manual: {reason}"));
+        let n = nums.len();
+        let done = self
+            .store(move |s| {
+                s.transaction(|tx| {
+                    let mut done = 0;
+                    for uid in &nums {
+                        if tx.set_hold(area, *uid, Some(&hold))? {
+                            done += 1;
+                        }
+                    }
+                    Ok(done)
+                })
+            })
+            .await?;
+        t.write_text(&format!("{done} of {n} held.\n")).await
+    }
+
+    async fn release<T: Terminal>(&mut self, t: &mut T, rest: &str) -> io::Result<()> {
+        let Some(area) = self.area_id else { return t.write_text("No messages here.\n").await };
+        let mut words = rest.split_whitespace();
+        if words.clone().next().is_some_and(|w| w.eq_ignore_ascii_case("all")) {
+            words.next();
+            let reason = words.next().map(str::to_ascii_lowercase);
+            let n = self
+                .store(move |s| s.transaction(|tx| tx.release_all(area, reason.as_deref())))
+                .await?;
+            return t.write_text(&format!("{n} released.\n")).await;
+        }
+        let nums = numbers(rest);
+        let n = nums.len();
+        let done = self
+            .store(move |s| {
+                s.transaction(|tx| {
+                    let mut done = 0;
+                    for uid in &nums {
+                        if tx.set_hold(area, *uid, None)? {
+                            done += 1;
+                        }
+                    }
+                    Ok(done)
+                })
+            })
+            .await?;
+        t.write_text(&format!("{done} of {n} released.\n")).await
+    }
+
+    async fn users<T: Terminal>(&self, t: &mut T) -> io::Result<()> {
+        let users = self.store(|s| s.users()).await?;
+        let mut out = String::from("Login      Roles                 Name / home BBS\n");
+        for u in users {
+            let _ = writeln!(
+                out,
+                "{:<10} {:<21} {} {}",
+                u.login,
+                u.roles,
+                u.name.as_deref().unwrap_or("-"),
+                u.home_bbs.as_deref().unwrap_or("")
+            );
+        }
+        t.write_text(&out).await
+    }
+
+    async fn set_role<T: Terminal>(&self, t: &mut T, rest: &str) -> io::Result<()> {
+        let mut parts = rest.split_whitespace();
+        let (Some(login), Some(roles)) = (parts.next(), parts.next()) else {
+            return t
+                .write_text("Usage: SETROLE call user,sysop,bbs,no-send,no-read,disabled\n")
+                .await;
+        };
+        const KNOWN: &[&str] = &["user", "sysop", "bbs", "no-send", "no-read", "disabled"];
+        if let Some(bad) = roles.split(',').find(|r| !KNOWN.contains(r)) {
+            return t.write_text(&format!("Unknown role {bad}.\n")).await;
+        }
+        let (l, r) = (login.to_uppercase(), roles.to_string());
+        let done = self
+            .store(move |s| {
+                let Some(u) = s.user_by_login(&l)? else { return Ok(false) };
+                s.transaction(|tx| tx.set_roles(u.id, &r))?;
+                Ok(true)
+            })
+            .await?;
+        t.write_text(if done { "Roles set.\n" } else { "No such user.\n" }).await
+    }
+
+    // ---- gateways ----
+
+    async fn gateway<T: Terminal>(&self, t: &mut T, g: &Gateway) -> io::Result<()> {
+        match g.kind {
+            GatewayKind::Finger => {
+                let (user, host) = g.target.split_once('@').unwrap_or(("", g.target.as_str()));
+                let addr = if host.contains(':') { host.to_string() } else { format!("{host}:79") };
+                t.write_text(&format!("Trying {addr}...\n")).await?;
+                match finger(&addr, user).await {
+                    Ok(text) => t.write_raw(&text).await?,
+                    Err(e) => t.write_text(&format!("{}: {e}\n", g.name)).await?,
+                }
+                t.write_text("\n").await
+            }
+            GatewayKind::Telnet => {
+                let addr = if g.target.contains(':') {
+                    g.target.clone()
+                } else {
+                    format!("{}:23", g.target)
+                };
+                t.write_text(&format!("Trying {addr}...\n")).await?;
+                let connect = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    tokio::net::TcpStream::connect(&addr),
+                )
+                .await;
+                match connect {
+                    Ok(Ok(stream)) => {
+                        t.write_text("Connected. Disconnect from the far end to come back.\n")
+                            .await?;
+                        match t.bridge(stream).await {
+                            Ok(()) => {
+                                t.write_text(&format!("\nBack at {}.\n", self.cx.own())).await
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                                t.write_text("That gateway isn't available on this connection.\n")
+                                    .await
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Ok(Err(e)) => t.write_text(&format!("{}: {e}\n", g.name)).await,
+                    Err(_) => t.write_text(&format!("{}: timed out\n", g.name)).await,
+                }
+            }
+        }
+    }
+}
+
+enum Flow {
+    Continue,
+    End(Ended),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ListWhat {
+    All,
+    Mine,
+    Bulletins,
+    Last,
+    Held,
+}
+
+/// RFC 1288 query: send `user`, read the reply (at most 64 KiB, 30 s).
+async fn finger(addr: &str, user: &str) -> io::Result<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let work = async {
+        let mut s = tokio::net::TcpStream::connect(addr).await?;
+        s.write_all(format!("{user}\r\n").as_bytes()).await?;
+        let mut out = Vec::new();
+        s.take(64 * 1024).read_to_end(&mut out).await?;
+        Ok::<_, io::Error>(out)
+    };
+    tokio::time::timeout(Duration::from_secs(30), work)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out"))?
+}
+
+/// The arguments of `SP to [@ bbs] [< from] [$bid]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SendArgs {
+    to: String,
+    from: Option<String>,
+    bid: Option<String>,
+}
+
+impl SendArgs {
+    fn parse(rest: &str) -> Option<Self> {
+        let mut words = rest.split_whitespace().peekable();
+        let mut to = words.next()?.to_string();
+        let (mut from, mut bid) = (None, None);
+        while let Some(w) = words.next() {
+            if w == "@" {
+                to = format!("{to}@{}", words.next()?);
+            } else if let Some(at) = w.strip_prefix('@') {
+                to = format!("{to}@{at}");
+            } else if w == "<" {
+                from = Some(words.next()?.to_string());
+            } else if let Some(f) = w.strip_prefix('<') {
+                from = Some(f.to_string());
+            } else if w == "$" {
+                bid = Some(words.next()?.to_string());
+            } else {
+                // Anything else must be `$bid`.
+                bid = Some(w.strip_prefix('$')?.to_string());
+            }
+        }
+        if to.starts_with(['@', '<', '$']) {
+            return None;
+        }
+        Some(Self { to: to.to_ascii_lowercase(), from, bid })
+    }
+}
+
+/// `1 3-5 9` -> `[1, 3, 4, 5, 9]`. Ranges are capped at 1000 numbers.
+fn numbers(s: &str) -> Vec<i64> {
+    split_numbers(s).0
+}
+
+/// Leading numbers and ranges, and the text after them (e.g. a hold reason).
+fn split_numbers(s: &str) -> (Vec<i64>, String) {
+    let mut out = Vec::new();
+    let mut words = s.split_whitespace().peekable();
+    while let Some(w) = words.peek() {
+        let parsed = match w.split_once('-') {
+            Some((a, b)) => match (a.parse::<i64>(), b.parse::<i64>()) {
+                (Ok(a), Ok(b)) if a <= b && b - a < 1000 => Some((a..=b).collect::<Vec<_>>()),
+                _ => None,
+            },
+            None => w.parse::<i64>().ok().map(|n| vec![n]),
+        };
+        match parsed {
+            Some(ns) => {
+                out.extend(ns);
+                words.next();
+            }
+            None => break,
+        }
+    }
+    (out, words.collect::<Vec<_>>().join(" "))
+}
+
+fn user_part(addr: Option<&str>) -> String {
+    addr.unwrap_or_default().split('@').next().unwrap_or_default().trim().to_ascii_lowercase()
+}
+
+fn fmt_date(t: Option<i64>) -> String {
+    t.and_then(|s| jiff::Timestamp::from_second(s).ok())
+        .map(|t| t.strftime("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_default()
+}
+
+fn list_line(e: &ListEntry) -> String {
+    let stat = format!(
+        "{}{}{}",
+        e.kind.unwrap_or('?'),
+        if e.read { ' ' } else { 'N' },
+        if e.held.is_some() { 'H' } else { ' ' }
+    );
+    let date = e
+        .date_sent
+        .or(e.received_at)
+        .and_then(|s| jiff::Timestamp::from_second(s).ok())
+        .map(|t| t.strftime("%m%d/%H%M").to_string())
+        .unwrap_or_else(|| "    /    ".into());
+    let short = |s: Option<&str>, n: usize| {
+        let s = s.unwrap_or_default();
+        let s = s.split('@').next().unwrap_or(s);
+        s.chars().take(n).collect::<String>()
+    };
+    let to = e.to_addr.as_deref().unwrap_or_default();
+    let to: String = to.chars().take(12).collect();
+    let subject: String = e.subject.as_deref().unwrap_or_default().chars().take(30).collect();
+    format!(
+        "{:>4}  {stat}  {:>5} {to:<12} {:<10} {date}  {subject}",
+        e.uid,
+        e.size,
+        short(e.from_addr.as_deref(), 10)
+    )
+}
+
+/// The body: everything after the header block.
+fn body_of(raw: &[u8]) -> &[u8] {
+    for (sep, len) in [(&b"\r\n\r\n"[..], 4), (&b"\n\n"[..], 2)] {
+        if let Some(i) = raw.windows(sep.len()).position(|w| w == sep) {
+            return &raw[i + len..];
+        }
+    }
+    raw
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_args() {
+        let a = SendArgs::parse("Q3DEF @ Q2XYZ $1234_Q1ABC").unwrap();
+        assert_eq!(
+            a,
+            SendArgs { to: "q3def@q2xyz".into(), from: None, bid: Some("1234_Q1ABC".into()) }
+        );
+        let a = SendArgs::parse("tech@ww < q5jkl").unwrap();
+        assert_eq!((a.to.as_str(), a.from.as_deref()), ("tech@ww", Some("q5jkl")));
+        assert_eq!(SendArgs::parse("").map(|a| a.to), None);
+        assert_eq!(SendArgs::parse("q3def extra"), None);
+    }
+
+    #[test]
+    fn number_ranges() {
+        assert_eq!(numbers("1 3-5 9"), vec![1, 3, 4, 5, 9]);
+        assert_eq!(split_numbers("4 7 spam from q5jkl"), (vec![4, 7], "spam from q5jkl".into()));
+        assert!(numbers("1-100000").is_empty(), "absurd ranges are refused");
+    }
+
+    #[test]
+    fn body_after_headers() {
+        assert_eq!(body_of(b"Subject: x\r\n\r\nhello\r\n"), b"hello\r\n");
+        assert_eq!(body_of(b"no headers at all"), b"no headers at all");
+    }
+}

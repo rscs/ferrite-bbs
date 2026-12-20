@@ -1,0 +1,17 @@
+[package]
+name = "ferrite-telnet"
+description = "Telnet (RFC 854) transport for the mailbox"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ferrite-mailbox.workspace = true
+tokio = { version = "1.55.0", features = ["io-util", "net", "time"] }
+tracing = "0.1.45"
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros"] }

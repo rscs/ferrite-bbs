@@ -55,7 +55,8 @@ impl AreaKind {
 pub enum Hold {
     Age,
     Loop,
-    Rule,
+    /// A routing rule held it; the text says which.
+    Rule(String),
     Manual,
     /// A reason this version doesn't recognize, in the source's words.
     Other(String),
@@ -66,7 +67,7 @@ impl Hold {
         match self {
             Self::Age => ("age", None),
             Self::Loop => ("loop", None),
-            Self::Rule => ("rule", None),
+            Self::Rule(detail) => ("rule", Some(detail)),
             Self::Manual => ("manual", None),
             Self::Other(detail) => ("other", Some(detail)),
         }
@@ -260,6 +261,16 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// True if this BID is in the history or on a stored message.
+    pub fn bid_seen(&self, bid: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM bid_history WHERE bid = ?1)
+                 OR EXISTS (SELECT 1 FROM messages WHERE bid = ?1)",
+            [bid],
+            |r| r.get(0),
+        )?)
+    }
+
     /// A single count, for tests and reports: `SELECT COUNT(*) FROM <table>`.
     pub fn count(&self, table: Table) -> Result<i64> {
         let sql = format!("SELECT COUNT(*) FROM {}", table.name());
@@ -275,6 +286,7 @@ pub enum Table {
     Messages,
     MessageAreas,
     BidHistory,
+    ForwardQueue,
     WpUsers,
     WpBbs,
 }
@@ -287,6 +299,7 @@ impl Table {
             Self::Messages => "messages",
             Self::MessageAreas => "message_areas",
             Self::BidHistory => "bid_history",
+            Self::ForwardQueue => "forward_queue",
             Self::WpUsers => "wp_users",
             Self::WpBbs => "wp_bbs",
         }

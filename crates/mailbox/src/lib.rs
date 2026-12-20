@@ -1,0 +1,13 @@
+//! The BBS mailbox, independent of how the user is connected.
+//!
+//! - [`session`]: login and the command interpreter
+//! - [`deliver`]: posting a message (routing, filing, forward queue, BID)
+//! - [`terminal`]: the line connection a session runs over
+
+pub mod deliver;
+pub mod session;
+pub mod terminal;
+
+pub use deliver::{Post, PostError, Posted, post};
+pub use session::{Context, Ended, Identity, SID, run};
+pub use terminal::Terminal;

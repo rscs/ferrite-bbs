@@ -1,0 +1,38 @@
+//! The line-oriented connection a mailbox session runs over. Telnet implements it
+//! now; AX.25 and NET/ROM circuits will too, so the mailbox never knows how the
+//! user arrived.
+
+use std::future::Future;
+use std::io;
+
+/// A user's connection, one line at a time.
+pub trait Terminal: Send {
+    /// The next line from the user without its line ending, or `None` when the
+    /// connection has closed. Bytes that aren't UTF-8 are decoded as Latin-1.
+    fn read_line(&mut self) -> impl Future<Output = io::Result<Option<String>>> + Send;
+
+    /// Sends text. `\n` becomes the transport's line ending.
+    fn write_text(&mut self, text: &str) -> impl Future<Output = io::Result<()>> + Send;
+
+    /// Sends stored message bytes as they are. Their line endings are already
+    /// CRLF.
+    fn write_raw(&mut self, bytes: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
+
+    /// Asks the far end to stop (or resume) echoing what the user types, for
+    /// password entry. Transports without echo control ignore it.
+    fn set_echo(&mut self, _echo: bool) -> impl Future<Output = io::Result<()>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Joins this connection to a TCP stream until either side closes, for
+    /// gateway commands. Transports that can't do this return `Unsupported`.
+    fn bridge(
+        &mut self,
+        _remote: tokio::net::TcpStream,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        async { Err(io::Error::new(io::ErrorKind::Unsupported, "not on this connection")) }
+    }
+
+    /// Where the user is connected from, for logs, e.g. `telnet 44.68.41.2:51000`.
+    fn peer(&self) -> String;
+}

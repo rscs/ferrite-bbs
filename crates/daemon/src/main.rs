@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use ferrite_daemon::admin::{self, Request, Response};
 use ferrite_daemon::registry::{ListenerState, StatusReport};
-use ferrite_daemon::route_cmd;
+use ferrite_daemon::{route_cmd, user_cmd};
 
 #[derive(Debug, Parser)]
 #[command(name = "ferrite-bbs", version, about = "Packet BBS and node")]
@@ -66,6 +66,31 @@ enum Command {
         #[command(subcommand)]
         command: RouteCommand,
     },
+    /// Account administration, directly on the database.
+    User {
+        #[command(subcommand)]
+        command: UserCommand,
+        /// The database. Defaults to the one in the config's data directory.
+        #[arg(long, global = true)]
+        db: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum UserCommand {
+    /// Create an account.
+    Add {
+        call: String,
+        /// Comma-separated: user, sysop, bbs, no-send, no-read, disabled.
+        #[arg(long, default_value = "user")]
+        roles: String,
+    },
+    /// Set a password, read from the first line of standard input.
+    Passwd { call: String },
+    /// Replace an account's roles.
+    Roles { call: String, roles: String },
+    /// List accounts.
+    List,
 }
 
 #[derive(Debug, Subcommand)]
@@ -118,6 +143,7 @@ fn main() -> ExitCode {
                 .map(|()| ExitCode::SUCCESS)
         }
         Command::Route { command } => route(&config_path, command),
+        Command::User { command, db } => user(&config_path, db, command),
     };
     match result {
         Ok(code) => code,
@@ -207,6 +233,28 @@ fn status(config_path: PathBuf, socket: Option<PathBuf>, json: bool) -> anyhow::
     }
 }
 
+fn user(
+    config_path: &std::path::Path,
+    db: Option<PathBuf>,
+    command: UserCommand,
+) -> anyhow::Result<ExitCode> {
+    let db = match db {
+        Some(d) => d,
+        None => {
+            let loaded = ferrite_config::load(config_path)?;
+            std::fs::create_dir_all(&loaded.config.paths.data_dir)?;
+            loaded.config.paths.database()
+        }
+    };
+    match command {
+        UserCommand::Add { call, roles } => user_cmd::add(&db, &call, &roles)?,
+        UserCommand::Passwd { call } => user_cmd::passwd(&db, &call)?,
+        UserCommand::Roles { call, roles } => user_cmd::set_roles(&db, &call, &roles)?,
+        UserCommand::List => user_cmd::list(&db)?,
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn route(config_path: &std::path::Path, command: RouteCommand) -> anyhow::Result<ExitCode> {
     let RouteCommand::Simulate {
         to,
@@ -286,7 +334,14 @@ fn print_status(r: &StatusReport) {
         println!("  {:<8} {:<5} {:<40} {state}", l.name, l.transport, l.address);
     }
     println!("links      {}", if r.links.is_empty() { "none" } else { "see --json" });
-    println!("sessions   {}", if r.sessions.is_empty() { "none" } else { "see --json" });
+    if r.sessions.is_empty() {
+        println!("sessions   none");
+    } else {
+        println!("sessions");
+        for x in &r.sessions {
+            println!("  {:<8} {:<40} since {}", x.service, x.peer, x.since);
+        }
+    }
 }
 
 fn uptime(secs: u64) -> String {

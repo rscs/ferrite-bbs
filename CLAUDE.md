@@ -14,10 +14,12 @@ Cargo workspace; crates live in `crates/`:
 | `config` | `ferrite-config` | TOML schema, strict parsing with file:line:column errors, secrets file. |
 | `store` | `ferrite-store` | SQLite schema and migrations. Messages are stored byte for byte; per-area UIDs, holds, and kills; read marks; BID history; White Pages. Synchronous API. |
 | `routing` | `ferrite-routing` | Routing engine (classify, then per-class rule sections; aliases; partner queues; forward sets; trace), `routes.toml` schema, JNOS `rewrite`/`alias`/`forward.bbs` translator. |
+| `mailbox` | `ferrite-mailbox` | BBS session (login, MBL/JNOS-style commands, sysop commands, gateways) over a transport-neutral `Terminal`; `deliver::post`, the one path for posting (route, file, forward queue, BID). |
+| `telnet` | `ferrite-telnet` | RFC 854 transport implementing `Terminal`. |
 | `import` | `ferrite-import` | JNOS importer (areas, history, users.dat, WP) with a byte-for-byte check of every area file. |
-| `daemon` | `ferrite-daemon` | Binary `ferrite-bbs`: `run`, `check-config`, `status`, `import-jnos`, `translate-jnos`, `route simulate`; logging; admin socket or pipe; listener registry. |
+| `daemon` | `ferrite-daemon` | Binary `ferrite-bbs`: `run`, `check-config`, `status`, `import-jnos`, `translate-jnos`, `route simulate`, `user`; the telnet listener; logging; admin socket or pipe; listener registry. |
 
-Later milestones add `bbs`, `fwd`, `ax25`, `axip`, `netrom`, `smtp`, `pop3`,
+Later milestones add `fwd`, `ax25`, `axip`, `netrom`, `smtp`, `pop3`,
 `convers`, `aprs`, and `web`.
 
 `packaging/` holds the example config and the systemd unit. The production target is
@@ -76,4 +78,9 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
   replays exactly as JNOS filed it. `tests/routing_corpus.rs` has the public
   synthetic version, plus a private one gated on `FERRITE_PRIVATE_JNOS` and
   `FERRITE_PRIVATE_CALL`.
-- **Next: M4.** Telnet BBS and accounts.
+- **M4 (telnet BBS and accounts): done.** `ftpusers` accounts import with
+  Argon2id passwords and roles. `ferrite-bbs user add|passwd|roles|list`
+  bootstraps accounts. The mailbox runs over telnet, with access control by
+  source network. Forwarding SIDs are detected and handed off (not yet
+  served: M6).
+- **Next: M5.** SMTP and POP3.

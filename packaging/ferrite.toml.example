@@ -7,6 +7,8 @@
 
 [station]
 callsign = "Q1ABC"
+# Full hierarchical address, used in the From line of mail posted here.
+# hierarchy = "Q1ABC.#NYC.NY.USA.NOAM"
 # hostname = "bbs.example.org"
 
 [paths]
@@ -30,3 +32,29 @@ format = "text"       # text or json
 # The local endpoint for `ferrite-bbs status`. Defaults to
 # /run/ferrite-bbs/admin.sock on Linux and a named pipe on Windows.
 # socket = "/run/ferrite-bbs/admin.sock"
+
+[access]
+# Source networks allowed to connect. The default is 44net and the local host.
+# permit = ["44.0.0.0/9", "44.128.0.0/10", "127.0.0.0/8", "::1/128"]
+
+[telnet]
+# The mailbox over telnet. Leave empty for none.
+listen = ["0.0.0.0:2300"]
+# permit = [...]   # overrides [access] for this listener
+
+[mailbox]
+# Unknown callsigns may log in as guests who can read but not send.
+guest_login = true
+# info = "Q1ABC packet BBS. Sysop: Q1ABC."
+
+# Gateway commands, like JNOS's `mbox alias`.
+# [[mailbox.gateway]]
+# name = "WX"
+# kind = "finger"
+# target = "nyc@weather.example.org"
+# description = "local weather"
+#
+# [[mailbox.gateway]]
+# name = "DX"
+# kind = "telnet"
+# target = "dxcluster.example.org:7300"

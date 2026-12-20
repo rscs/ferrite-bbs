@@ -27,6 +27,12 @@ pub struct Config {
     pub log: Log,
     #[serde(default)]
     pub admin: Admin,
+    #[serde(default)]
+    pub access: Access,
+    #[serde(default)]
+    pub mailbox: Mailbox,
+    #[serde(default)]
+    pub telnet: Telnet,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -36,6 +42,9 @@ pub struct Station {
     pub callsign: Callsign,
     /// The station's DNS name, if it has one (for SMTP and the web UI).
     pub hostname: Option<String>,
+    /// The station's full hierarchical address, e.g. `Q1ABC.#NYC.NY.USA.NOAM`,
+    /// used in the From line of mail posted here and in forwarding.
+    pub hierarchy: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -164,6 +173,176 @@ pub struct Admin {
     /// The local admin endpoint used by `status` and the other CLI commands. A
     /// Unix domain socket path, or a named pipe (`\\.\pipe\name`) on Windows.
     pub socket: Option<PathBuf>,
+}
+
+/// Who may connect, by source network. Each listener uses this unless it has
+/// its own `permit` list.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Access {
+    #[serde(default = "default_permit")]
+    pub permit: Vec<Cidr>,
+}
+
+impl Default for Access {
+    fn default() -> Self {
+        Self { permit: default_permit() }
+    }
+}
+
+/// 44net (44.0.0.0/9 and 44.128.0.0/10) and the local host.
+fn default_permit() -> Vec<Cidr> {
+    ["44.0.0.0/9", "44.128.0.0/10", "127.0.0.0/8", "::1/128"]
+        .iter()
+        .map(|s| s.parse().expect("built-in network"))
+        .collect()
+}
+
+impl Access {
+    pub fn permits(&self, addr: std::net::IpAddr) -> bool {
+        permits(&self.permit, addr)
+    }
+}
+
+/// True if any network in `list` contains `addr`. An IPv4-mapped IPv6 address
+/// is checked as IPv4.
+pub fn permits(list: &[Cidr], addr: std::net::IpAddr) -> bool {
+    let addr = match addr {
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(addr, std::net::IpAddr::V4),
+        v4 => v4,
+    };
+    list.iter().any(|c| c.contains(addr))
+}
+
+/// A network in CIDR form: `44.0.0.0/9`, `::1/128`. A bare address means a
+/// single host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cidr {
+    pub addr: std::net::IpAddr,
+    pub prefix: u8,
+}
+
+impl Cidr {
+    pub fn contains(&self, ip: std::net::IpAddr) -> bool {
+        use std::net::IpAddr::{V4, V6};
+        match (self.addr, ip) {
+            (V4(net), V4(ip)) => {
+                let mask =
+                    if self.prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(self.prefix)) };
+                u32::from(net) & mask == u32::from(ip) & mask
+            }
+            (V6(net), V6(ip)) => {
+                let mask =
+                    if self.prefix == 0 { 0 } else { u128::MAX << (128 - u32::from(self.prefix)) };
+                u128::from(net) & mask == u128::from(ip) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+impl std::str::FromStr for Cidr {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let (addr, prefix) = match s.split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (s, None),
+        };
+        let addr: std::net::IpAddr =
+            addr.trim().parse().map_err(|_| format!("{s:?} isn't an IP network"))?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            Some(p) => p
+                .trim()
+                .parse::<u8>()
+                .ok()
+                .filter(|p| *p <= max)
+                .ok_or_else(|| format!("{s:?}: bad prefix length"))?,
+            None => max,
+        };
+        Ok(Self { addr, prefix })
+    }
+}
+
+impl fmt::Display for Cidr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
+impl Serialize for Cidr {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Cidr {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d)?.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// The mailbox (BBS) shared by every transport.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mailbox {
+    /// Let callsigns without an account log in as guests, who can read but not
+    /// send until a sysop grants more. Like JNOS's `univperm` with
+    /// `mbox register on`.
+    #[serde(default = "yes")]
+    pub guest_login: bool,
+    /// Text for the `I` (info) command.
+    #[serde(default)]
+    pub info: Option<String>,
+    /// Commands that connect the user elsewhere, like JNOS's `mbox alias`.
+    #[serde(default)]
+    pub gateway: Vec<Gateway>,
+}
+
+impl Default for Mailbox {
+    fn default() -> Self {
+        Self { guest_login: true, info: None, gateway: Vec::new() }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A gateway command: for example `WX` runs a finger query and `DX` opens a
+/// telnet session.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Gateway {
+    /// The command the user types, compared without regard to case.
+    pub name: String,
+    pub kind: GatewayKind,
+    /// For finger, `user@host`; for telnet, `host` or `host:port`.
+    pub target: String,
+    /// Shown in help.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GatewayKind {
+    Finger,
+    Telnet,
+}
+
+/// The telnet listener for the mailbox.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Telnet {
+    /// Addresses to listen on, e.g. `["0.0.0.0:2300", "[::]:2300"]`. Empty means
+    /// no telnet listener.
+    #[serde(default)]
+    pub listen: Vec<std::net::SocketAddr>,
+    /// Overrides `[access] permit` for this listener.
+    #[serde(default)]
+    pub permit: Option<Vec<Cidr>>,
 }
 
 /// The secrets file.
@@ -429,5 +608,57 @@ mod tests {
         let text = "[station]\ncallsign = \"Q1ABC\"\n[paths]\nsecrets_file = \"secrets.toml\"\n";
         let loaded = load(&write(dir.path(), "ferrite.toml", text)).unwrap();
         assert_eq!(loaded.warnings.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn default_permit_is_44net_and_localhost() {
+        let a = Access::default();
+        assert!(a.permits(ip("44.68.41.2")));
+        assert!(a.permits(ip("44.127.255.255")));
+        assert!(a.permits(ip("44.128.0.1")));
+        assert!(!a.permits(ip("44.192.0.1")), "44.192/10 isn't in the default list");
+        assert!(!a.permits(ip("8.8.8.8")));
+        assert!(a.permits(ip("127.0.0.1")));
+        assert!(a.permits(ip("::1")));
+        assert!(a.permits(ip("::ffff:44.68.41.2")), "IPv4-mapped IPv6 is checked as IPv4");
+    }
+
+    #[test]
+    fn cidr_parsing() {
+        assert_eq!("10.1.2.3".parse::<Cidr>().unwrap().prefix, 32);
+        assert!("10.0.0.0/33".parse::<Cidr>().is_err());
+        assert!("nonsense/8".parse::<Cidr>().is_err());
+        assert!("0.0.0.0/0".parse::<Cidr>().unwrap().contains(ip("203.0.113.9")));
+        assert!("2001:db8::/32".parse::<Cidr>().unwrap().contains(ip("2001:db8:1::5")));
+    }
+
+    #[test]
+    fn sections_parse() {
+        let c: Config = toml::from_str(
+            "[station]\ncallsign = \"Q1ABC\"\nhierarchy = \"Q1ABC.#NYC.NY.USA.NOAM\"\n\
+             [telnet]\nlisten = [\"0.0.0.0:2300\"]\n\
+             [access]\npermit = [\"44.0.0.0/9\"]\n\
+             [[mailbox.gateway]]\nname = \"WX\"\nkind = \"finger\"\n\
+             target = \"nyc@weather.example.org\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.telnet.listen.len(), 1);
+        assert_eq!(c.mailbox.gateway[0].kind, GatewayKind::Finger);
+        assert!(c.mailbox.guest_login);
+        let err = toml::from_str::<Config>(
+            "[station]\ncallsign = \"Q1ABC\"\n[access]\npermit = [\"44.0.0.0/99\"]\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("bad prefix"), "{err}");
     }
 }
