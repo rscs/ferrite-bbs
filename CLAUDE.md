@@ -17,6 +17,8 @@ Cargo workspace; crates live in `crates/`:
 | `mailbox` | `ferrite-mailbox` | BBS session (login, MBL/JNOS-style commands, sysop commands, gateways) over a transport-neutral `Terminal`; `deliver::post`, the one path for posting (route, file, forward queue, BID). |
 | `telnet` | `ferrite-telnet` | RFC 854 transport implementing `Terminal`. |
 | `smtp` | `ferrite-smtp` | SMTP server (local delivery, `%` source routes, relay list, per-RCPT routing) and the client that drains the `SMTP` forward queue (MX via hickory-resolver, or a smarthost). |
+| `imap` | `ferrite-imap` | IMAP4rev1: INBOX is the personal mailbox, areas are folders; `\Seen` is BBS read state, EXPUNGE kills; IDLE, STARTTLS. |
+| `tls` | `ferrite-tls` | rustls (ring) with certificate files reloaded on change; the type-erased stream used for STARTTLS. |
 | `pop3` | `ferrite-pop3` | POP3 for a user's personal mailbox; deletions kill in the BBS. |
 | `aprs` | `ferrite-aprs` | APRS-IS client: login with filter, position (with ambiguity) and status beacons, rotated packet log, reconnect backoff. |
 | `web` | `ferrite-web` | axum web UI: login (BBS accounts, cookie sessions), areas, read, send, sysop hold queue (release/kill), `/health`. |

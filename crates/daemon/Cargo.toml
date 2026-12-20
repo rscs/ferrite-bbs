@@ -38,6 +38,7 @@ ferrite-ax25.workspace = true
 ferrite-axip = { version = "0.1.0", path = "../axip" }
 ferrite-netrom = { version = "0.1.0", path = "../netrom" }
 ferrite-tls = { version = "0.1.0", path = "../tls" }
+ferrite-imap = { version = "0.1.0", path = "../imap" }
 
 [dev-dependencies]
 rcgen = "0.14.12"

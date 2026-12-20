@@ -76,6 +76,13 @@ guest_login = true
 [pop3]
 # listen = ["0.0.0.0:1100"]
 
+[imap]
+# IMAP for mail apps: INBOX is the user's mailbox, and the bulletin areas are
+# folders beside it. Read state is shared with the BBS. With [tls], `listen`
+# offers STARTTLS and logins wait for it; `listen_tls` is TLS from the start.
+# listen = ["0.0.0.0:143"]
+# listen_tls = ["0.0.0.0:993"]
+
 [forward]
 # Call partners with queued mail this often. Partners are in routes.toml, with
 # a connect string such as "telnet bbs.example.org:2300"; their logins go in

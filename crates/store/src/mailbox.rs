@@ -35,6 +35,10 @@ pub struct AreaSummary {
     pub listed: bool,
     pub messages: i64,
     pub unread: i64,
+    /// IMAP UIDVALIDITY: fixed for the area's life.
+    pub uid_validity: i64,
+    /// The UID the next message filed here will get.
+    pub next_uid: i64,
 }
 
 /// A user account.
@@ -190,7 +194,8 @@ impl Store {
         let sql = format!(
             "SELECT a.id, a.name, a.description, a.kind, a.listed,
                     COUNT(ma.uid),
-                    COALESCE(SUM(CASE WHEN ma.uid IS NOT NULL AND NOT {IS_READ} THEN 1 ELSE 0 END), 0)
+                    COALESCE(SUM(CASE WHEN ma.uid IS NOT NULL AND NOT {IS_READ} THEN 1 ELSE 0 END), 0),
+                    a.uid_validity, a.next_uid
              FROM areas a LEFT JOIN message_areas ma ON ma.area_id = a.id AND ma.killed_at IS NULL
              GROUP BY a.id ORDER BY a.name"
         );
@@ -204,6 +209,8 @@ impl Store {
                 listed: r.get(4)?,
                 messages: r.get(5)?,
                 unread: r.get(6)?,
+                uid_validity: r.get(7)?,
+                next_uid: r.get(8)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -308,8 +315,11 @@ impl Tx<'_> {
                 new_hw += 1;
             }
             self.tx.execute(
-                "DELETE FROM read_exceptions WHERE user_id = ?1 AND area_id = ?2 AND uid <= ?3",
-                params![user_id, area_id, new_hw],
+                // Only the read exceptions just absorbed: unread ones below the
+                // old mark stay.
+                "DELETE FROM read_exceptions
+                 WHERE user_id = ?1 AND area_id = ?2 AND uid > ?3 AND uid <= ?4",
+                params![user_id, area_id, hw, new_hw],
             )?;
             self.tx.execute(
                 "INSERT INTO read_marks (user_id, area_id, high_water_uid) VALUES (?1, ?2, ?3)
@@ -323,6 +333,32 @@ impl Tx<'_> {
              ON CONFLICT (user_id, area_id, uid) DO UPDATE SET is_read = 1",
             params![user_id, area_id, uid],
         )?;
+        Ok(())
+    }
+
+    /// Marks one message unread for a user (IMAP's `-FLAGS \Seen`).
+    pub fn mark_unread(&self, user_id: i64, area_id: i64, uid: i64) -> Result<()> {
+        let hw: i64 = self
+            .tx
+            .query_row(
+                "SELECT high_water_uid FROM read_marks WHERE user_id = ?1 AND area_id = ?2",
+                params![user_id, area_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        if uid <= hw {
+            self.tx.execute(
+                "INSERT INTO read_exceptions (user_id, area_id, uid, is_read) VALUES (?1, ?2, ?3, 0)
+                 ON CONFLICT (user_id, area_id, uid) DO UPDATE SET is_read = 0",
+                params![user_id, area_id, uid],
+            )?;
+        } else {
+            self.tx.execute(
+                "DELETE FROM read_exceptions WHERE user_id = ?1 AND area_id = ?2 AND uid = ?3",
+                params![user_id, area_id, uid],
+            )?;
+        }
         Ok(())
     }
 
@@ -556,6 +592,17 @@ mod tests {
         assert_eq!(read_uids(&s, u, a), vec![1, 2, 3]);
         let summary = s.areas(u).unwrap();
         assert_eq!((summary[0].messages, summary[0].unread), (5, 2));
+
+        // Unread below the mark is an exception, and survives the mark moving.
+        s.transaction(|tx| tx.mark_unread(u, a, 2)).unwrap();
+        assert_eq!(read_uids(&s, u, a), vec![1, 3]);
+        s.transaction(|tx| tx.mark_read(u, a, 4)).unwrap();
+        assert_eq!(read_uids(&s, u, a), vec![1, 3, 4]);
+        // Unread above the mark just drops the read exception.
+        s.transaction(|tx| tx.mark_read(u, a, 5)).unwrap();
+        s.transaction(|tx| tx.mark_unread(u, a, 5)).unwrap();
+        s.transaction(|tx| tx.mark_read(u, a, 2)).unwrap();
+        assert_eq!(read_uids(&s, u, a), vec![1, 2, 3, 4]);
     }
 
     #[test]

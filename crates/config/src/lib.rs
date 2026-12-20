@@ -46,6 +46,9 @@ pub struct Config {
     pub aprs: ferrite_aprs::Config,
     #[serde(default)]
     pub web: Listener,
+    /// IMAP: `listen` (143, STARTTLS with [tls]) and `listen_tls` (993).
+    #[serde(default)]
+    pub imap: Listener,
     #[serde(default)]
     pub finger: Listener,
     #[serde(default)]
@@ -784,9 +787,10 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
     if !config.finger.listen_tls.is_empty() {
         return Err(invalid("finger has no TLS form; remove finger.listen_tls"));
     }
-    if config.tls.is_none()
-        && (!config.smtp.listen_tls.is_empty() || !config.web.listen_tls.is_empty())
-    {
+    let wants_tls = !config.smtp.listen_tls.is_empty()
+        || !config.web.listen_tls.is_empty()
+        || !config.imap.listen_tls.is_empty();
+    if config.tls.is_none() && wants_tls {
         return Err(invalid("listen_tls is set, but there's no [tls] cert and key"));
     }
 
