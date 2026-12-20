@@ -42,10 +42,16 @@ pub enum Received {
 }
 
 impl Transport {
-    /// Opens a raw protocol-93 socket for the given peers.
-    pub fn raw_ip(peers: Vec<IpAddr>) -> io::Result<Self> {
+    /// Opens a raw protocol-93 socket for the given peers. With `source`, the
+    /// socket is bound to that address: packets go out from it (so source-based
+    /// policy routing picks the right path, e.g. into a WireGuard tunnel) and
+    /// only packets addressed to it are received.
+    pub fn raw_ip(peers: Vec<IpAddr>, source: Option<IpAddr>) -> io::Result<Self> {
         use socket2::{Domain, Protocol, Socket, Type};
         let s = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::from(IPPROTO_AX25)))?;
+        if let Some(ip) = source {
+            s.bind(&SocketAddr::new(ip, 0).into())?;
+        }
         s.set_nonblocking(true)?;
         let std: std::net::UdpSocket = s.into();
         Ok(Self::RawIp { socket: UdpSocket::from_std(std)?, peers })
@@ -160,7 +166,7 @@ mod tests {
     #[ignore]
     async fn raw_ip_loopback() {
         let lo: IpAddr = "127.0.0.1".parse().unwrap();
-        let t = Transport::raw_ip(vec![lo]).expect("raw socket (needs CAP_NET_RAW)");
+        let t = Transport::raw_ip(vec![lo], Some(lo)).expect("raw socket (needs CAP_NET_RAW)");
         let f = Frame {
             dest: Address::parse("Q2XYZ-7").unwrap(),
             source: Address::parse("Q1ABC-7").unwrap(),

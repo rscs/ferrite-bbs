@@ -254,7 +254,7 @@ async fn open(p: &Axip) -> io::Result<Transport> {
                 .peer
                 .parse()
                 .map_err(|_| io::Error::other(format!("bad peer address {}", p.peer)))?;
-            Transport::raw_ip(vec![ip])
+            Transport::raw_ip(vec![ip], p.source)
         }
         AxipKind::Udp => {
             let peer = tokio::net::lookup_host(&p.peer)

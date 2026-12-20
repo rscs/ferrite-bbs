@@ -555,6 +555,11 @@ pub struct Axip {
     /// For `udp`: the local address to bind.
     #[serde(default)]
     pub bind: Option<std::net::SocketAddr>,
+    /// For `ip`: the local address AXIP is sent from and received on. Set it
+    /// to the address the partner's AXIP port points at; with source-based
+    /// policy routing, it also selects the path (e.g. a WireGuard tunnel).
+    #[serde(default)]
+    pub source: Option<std::net::IpAddr>,
     /// The neighbor node's callsign with SSID.
     pub neighbor: String,
     #[serde(default)]

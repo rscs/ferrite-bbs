@@ -135,6 +135,7 @@ guest_login = true
 # name = "TO-Q2XYZ"
 # kind = "ip"
 # peer = "44.0.0.1"
+# source = "44.0.0.2"          # the address the partner's AXIP points at
 # neighbor = "Q2XYZ-7"
 # neighbor_alias = "QXYZ"
 # maxframe = 4
