@@ -9,5 +9,5 @@ pub mod session;
 pub mod terminal;
 
 pub use deliver::{Post, PostError, Posted, post};
-pub use session::{Context, Ended, Identity, SID, run};
+pub use session::{Context, Ended, Identity, NodeInfo, SID, run};
 pub use terminal::Terminal;

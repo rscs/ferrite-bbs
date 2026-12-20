@@ -310,12 +310,32 @@ impl Driver {
         }
     }
 
+    /// Shows the current table to mailbox users (`NODES`).
+    fn publish(&self) {
+        let snapshot = self
+            .node
+            .table()
+            .iter()
+            .map(|(call, d)| ferrite_mailbox::NodeInfo {
+                alias: d.alias.clone(),
+                call: call.to_string(),
+                routes: d
+                    .routes
+                    .iter()
+                    .map(|r| (r.neighbor.to_string(), r.quality, r.obsolescence))
+                    .collect(),
+            })
+            .collect();
+        *self.mailbox.nodes.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+    }
+
     async fn broadcast(&mut self) {
         // Keep configured neighbors in the table, then age the rest.
         self.node.obsolesce();
         for (n, alias) in self.neighbors.clone() {
             self.node.add_neighbor(&n, &alias);
         }
+        self.publish();
         for info in self.node.nodes_broadcast() {
             let frame = Frame {
                 dest: Address::parse("NODES").expect("literal"),
@@ -341,6 +361,7 @@ impl Driver {
                 tracing::debug!(from = %f.source, entries = nodes.entries.len(), "netrom: NODES received");
                 self.port_of.entry(f.source.clone()).or_insert(port);
                 self.node.receive_nodes(&f.source, &nodes);
+                self.publish();
             }
             return;
         }

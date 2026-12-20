@@ -34,6 +34,9 @@ pub struct Context {
     pub config: ferrite_config::Mailbox,
     /// Sessions in progress: id -> login.
     pub online: Mutex<BTreeMap<u64, String>>,
+    /// The NET/ROM node table, as last published by the node (empty without
+    /// one). Shown by the `NODES` command.
+    pub nodes: Mutex<Vec<NodeInfo>>,
     pub idle_timeout: Duration,
     next_id: AtomicU64,
 }
@@ -53,6 +56,7 @@ impl Context {
             hierarchy,
             config,
             online: Mutex::new(BTreeMap::new()),
+            nodes: Mutex::new(Vec::new()),
             idle_timeout: Duration::from_secs(30 * 60),
             next_id: AtomicU64::new(1),
         }
@@ -61,6 +65,15 @@ impl Context {
     fn own(&self) -> String {
         self.station.callsign.base().to_string()
     }
+}
+
+/// A NET/ROM destination for the `NODES` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeInfo {
+    pub alias: String,
+    pub call: String,
+    /// (neighbor, quality, obsolescence), best first.
+    pub routes: Vec<(String, u8, u8)>,
 }
 
 /// How the user is identified.
@@ -359,6 +372,7 @@ impl<'a> Session<'a> {
                 });
                 t.write_text(&format!("{text}\n")).await?;
             }
+            "NODES" => self.nodes(t, rest).await?,
             "U" => {
                 let online: Vec<String> = lock(&self.cx.online).values().cloned().collect();
                 t.write_text(&format!("Online: {}\n", online.join(", "))).await?;
@@ -387,6 +401,7 @@ impl<'a> Session<'a> {
              K n...  KM      kill messages / kill your read mail\n\
              N name  NH bbs  NE email   register your name, home BBS, email\n\
              X               expert mode on/off\n\
+             NODES [node]    the NET/ROM node table, or the routes to one node\n\
              I  U  B         info, who's online, bye\n\
              PASSWD          change your password\n",
         );
@@ -816,6 +831,60 @@ impl<'a> Session<'a> {
             })
             .await?;
         t.write_text(if done { "Password changed.\n" } else { "No such user.\n" }).await
+    }
+
+    // ---- NET/ROM ----
+
+    async fn nodes<T: Terminal>(&self, t: &mut T, rest: &str) -> io::Result<()> {
+        let mut table = lock(&self.cx.nodes).clone();
+        if table.is_empty() {
+            return t.write_text("No NET/ROM nodes known.\n").await;
+        }
+        let want = rest.split_whitespace().next().unwrap_or_default().to_ascii_uppercase();
+
+        // An exact alias or call: every route to that node.
+        if let Some(n) =
+            table.iter().find(|n| !want.is_empty() && (n.alias == want || n.call == want))
+        {
+            let name = if n.alias.is_empty() {
+                n.call.clone()
+            } else {
+                format!("{} ({})", n.alias, n.call)
+            };
+            let mut out = format!(
+                "{name}: {} route{}\n",
+                n.routes.len(),
+                if n.routes.len() == 1 { "" } else { "s" }
+            );
+            for (i, (neighbor, quality, obs)) in n.routes.iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "  {}. via {neighbor:<10} quality {quality:>3}   lapses after {obs} more broadcast{} unheard",
+                    i + 1,
+                    if *obs == 1 { "" } else { "s" }
+                );
+            }
+            return t.write_text(&out).await;
+        }
+
+        // Otherwise a list, narrowed to names containing the text if any.
+        table.retain(|n| want.is_empty() || n.alias.contains(&want) || n.call.contains(&want));
+        if table.is_empty() {
+            return t.write_text(&format!("No nodes match {want}.\n")).await;
+        }
+        table.sort_by(|a, b| a.alias.cmp(&b.alias).then_with(|| a.call.cmp(&b.call)));
+        let mut out = String::from("Alias   Call        Quality  Via\n");
+        for n in &table {
+            let (via, q) = n.routes.first().map_or(("-", 0), |(v, q, _)| (v.as_str(), *q));
+            let _ = writeln!(out, "{:<7} {:<11} {q:>7}  {via}", n.alias, n.call);
+        }
+        let _ = writeln!(
+            out,
+            "{} node{}. NODES <alias> shows its routes; NODES <text> narrows the list.",
+            table.len(),
+            if table.len() == 1 { "" } else { "s" }
+        );
+        t.write_text(&out).await
     }
 
     // ---- sysop ----

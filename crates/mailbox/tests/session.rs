@@ -252,3 +252,41 @@ async fn finger_gateway() {
     let (_, out) = session(&cx, &["q3def", "secret-3", "wx", "B"]).await;
     assert!(out.contains("Sunny, 20 C"), "{out}");
 }
+
+#[tokio::test]
+async fn nodes_command() {
+    let (cx, _) = context(vec![]);
+    let (_, out) = session(&cx, &["q3def", "secret-3", "NODES", "B"]).await;
+    assert!(out.contains("No NET/ROM nodes known."), "{out}");
+
+    *cx.nodes.lock().unwrap() = vec![
+        ferrite_mailbox::NodeInfo {
+            alias: "QXYZ".into(),
+            call: "Q2XYZ-7".into(),
+            routes: vec![("Q2XYZ-7".into(), 203, 6)],
+        },
+        ferrite_mailbox::NodeInfo {
+            alias: "BBSDEF".into(),
+            call: "Q3DEF-4".into(),
+            routes: vec![("Q2XYZ-7".into(), 161, 5), ("Q4GHI-7".into(), 160, 1)],
+        },
+    ];
+    let (_, out) = session(
+        &cx,
+        &["q3def", "secret-3", "NODES", "NODES bbsdef", "NODES BBS", "NODES zzz", "B"],
+    )
+    .await;
+    // The list, by alias, with the best route.
+    let list = out.find("BBSDEF  Q3DEF-4").expect("list row");
+    assert!(list < out.find("QXYZ    Q2XYZ-7").expect("second row"), "{out}");
+    assert!(out.contains("2 nodes."), "{out}");
+    // One node's routes.
+    assert!(out.contains("BBSDEF (Q3DEF-4): 2 routes"), "{out}");
+    assert!(
+        out.contains("2. via Q4GHI-7    quality 160   lapses after 1 more broadcast unheard"),
+        "{out}"
+    );
+    // A filter.
+    assert!(out.contains("1 node. NODES <alias>"), "{out}");
+    assert!(out.contains("No nodes match ZZZ."), "{out}");
+}
