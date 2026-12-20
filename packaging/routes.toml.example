@@ -69,3 +69,7 @@ queues = ["q2xyz"]
 flood = { deliver = ["$category"] }
 # Unmatched personal mail is held rather than lost.
 hierarchical = { deliver = ["hold"], hold = "no route" }
+
+[[internet]]
+# Internet mail (user@some.domain) goes out by SMTP.
+deliver = ["!smtp"]

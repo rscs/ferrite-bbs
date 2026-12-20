@@ -121,7 +121,52 @@ fn user_row(r: &Row<'_>) -> rusqlite::Result<User> {
 const USER_COLUMNS: &str =
     "id, login, callsign, name, home_bbs, email, password_hash, roles, expert, last_login_at";
 
+/// A message waiting in the forward queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedMessage {
+    pub message_id: i64,
+    pub partner: String,
+    pub attempts: i64,
+    pub updated_at: i64,
+    pub bid: Option<String>,
+    pub kind: Option<char>,
+    pub to_addr: Option<String>,
+    pub from_addr: Option<String>,
+    pub subject: Option<String>,
+    /// When the message arrived here: the start of any retry deadline.
+    pub received_at: Option<i64>,
+    pub raw: Vec<u8>,
+}
+
 impl Store {
+    /// Messages queued for `partner` that are pending or deferred, oldest
+    /// first, at most `limit`.
+    pub fn forward_queue(&self, partner: &str, limit: i64) -> Result<Vec<QueuedMessage>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT q.message_id, q.partner, q.attempts, q.updated_at, m.bid, m.kind,
+                    m.to_addr, m.from_addr, m.subject, m.raw, m.received_at
+             FROM forward_queue q JOIN messages m ON m.id = q.message_id
+             WHERE q.partner = ?1 AND q.state IN ('pending', 'deferred')
+             ORDER BY q.message_id LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![partner, limit], |r| {
+            Ok(QueuedMessage {
+                message_id: r.get(0)?,
+                partner: r.get(1)?,
+                attempts: r.get(2)?,
+                updated_at: r.get(3)?,
+                bid: r.get(4)?,
+                kind: r.get::<_, Option<String>>(5)?.and_then(|k| k.chars().next()),
+                to_addr: r.get(6)?,
+                from_addr: r.get(7)?,
+                subject: r.get(8)?,
+                raw: r.get(9)?,
+                received_at: r.get(10)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The id of the area named `name` (without regard to case).
     pub fn area_id(&self, name: &str) -> Result<Option<i64>> {
         Ok(self
@@ -402,6 +447,19 @@ impl Tx<'_> {
              VALUES (?1, ?2, CAST(strftime('%s', 'now') AS INTEGER))
              ON CONFLICT (message_id, partner) DO NOTHING",
             params![message_id, partner],
+        )?;
+        Ok(())
+    }
+
+    /// Records the outcome of a delivery attempt: `sent`, `rejected` (final), or
+    /// `deferred` (try again later; counts an attempt).
+    pub fn set_forward_state(&self, message_id: i64, partner: &str, state: &str) -> Result<()> {
+        self.tx.execute(
+            "UPDATE forward_queue SET state = ?3,
+                    attempts = attempts + CASE WHEN ?3 = 'deferred' THEN 1 ELSE 0 END,
+                    updated_at = CAST(strftime('%s', 'now') AS INTEGER)
+             WHERE message_id = ?1 AND partner = ?2",
+            params![message_id, partner, state],
         )?;
         Ok(())
     }

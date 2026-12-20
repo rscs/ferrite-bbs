@@ -24,3 +24,5 @@ ferrite-import = { path = "crates/import" }
 ferrite-routing = { path = "crates/routing" }
 ferrite-mailbox = { path = "crates/mailbox" }
 ferrite-telnet = { path = "crates/telnet" }
+ferrite-smtp = { path = "crates/smtp" }
+ferrite-pop3 = { path = "crates/pop3" }

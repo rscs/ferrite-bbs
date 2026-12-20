@@ -11,7 +11,9 @@ pub mod glob;
 pub mod rules;
 pub mod translate;
 
-pub use engine::{Class, Directory, Filing, Input, Outcome, Routed, Router, Station};
+pub use engine::{
+    Class, Directory, Filing, Input, Outcome, Routed, Router, SMTP_QUEUE, SMTP_TARGET, Station,
+};
 pub use rules::{Partner, Routes, Rule, RulesError};
 
 #[cfg(test)]

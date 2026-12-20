@@ -23,6 +23,12 @@ pub struct Post<'a> {
     pub origin: &'a str,
     /// The partner it arrived from, which never gets it back.
     pub received_from: Option<&'a str>,
+    /// A complete message to store as received (headers and body), as from
+    /// SMTP or forwarding. `body` is then ignored, and only headers the message
+    /// lacks are added.
+    pub raw: Option<&'a [u8]>,
+    /// A trace line to put first, e.g. an SMTP `Received:` header (no CRLF).
+    pub received: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,7 +106,10 @@ pub fn post(
                 format!("{}_{own}", base36(n))
             }
         };
-        let raw = build_raw(p, &bid, &own, now);
+        let raw = match p.raw {
+            Some(r) => wrap_raw(p, r, &bid, &own),
+            None => build_raw(p, &bid, &own, now),
+        };
         let envelope =
             format!("From {} {}\r\n", p.from, now.strftime("%a %b %e %H:%M:%S %Y")).into_bytes();
         let id = tx.insert_message(&NewMessage {
@@ -160,6 +169,33 @@ fn build_raw(p: &Post<'_>, bid: &str, own: &str, now: jiff::Timestamp) -> Vec<u8
         raw.extend_from_slice(b"\r\n");
     }
     raw
+}
+
+/// A received message stored as is, after a trace line and any of the headers
+/// a BBS needs that it doesn't have: `Message-Id` carrying the BID, and
+/// `X-BBS-Msg-Type`.
+fn wrap_raw(p: &Post<'_>, raw: &[u8], bid: &str, own: &str) -> Vec<u8> {
+    let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(raw.len());
+    let head = String::from_utf8_lossy(&raw[..head_end]).to_ascii_lowercase();
+    let has = |name: &str| head.starts_with(name) || head.contains(&format!("\n{name}"));
+    let mut out = Vec::with_capacity(raw.len() + 200);
+    if let Some(r) = p.received {
+        out.extend_from_slice(r.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    if !has("message-id:") {
+        out.extend_from_slice(
+            format!("Message-Id: <{bid}@{}.bbs>\r\n", own.to_ascii_lowercase()).as_bytes(),
+        );
+    }
+    if !has("x-bbs-msg-type:") {
+        out.extend_from_slice(format!("X-BBS-Msg-Type: {}\r\n", p.kind.letter()).as_bytes());
+    }
+    out.extend_from_slice(raw);
+    if !raw.ends_with(b"\r\n") {
+        out.extend_from_slice(b"\r\n");
+    }
+    out
 }
 
 /// Upper-case base 36, so a counter stays short inside a 12-character BID.

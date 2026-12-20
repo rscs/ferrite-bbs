@@ -644,6 +644,8 @@ impl<'a> Session<'a> {
                         bid: bid.as_deref(),
                         origin: &origin,
                         received_from: None,
+                        raw: None,
+                        received: None,
                     },
                 )
             })

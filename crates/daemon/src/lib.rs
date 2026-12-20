@@ -2,6 +2,7 @@
 //! handling. The binary in `main.rs` is a thin command-line front end over this.
 
 pub mod admin;
+pub mod listen;
 pub mod logging;
 pub mod registry;
 pub mod route_cmd;
@@ -64,14 +65,77 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         config.mailbox.clone(),
     ));
 
+    let hostname = config
+        .station
+        .hostname
+        .clone()
+        .unwrap_or_else(|| config.station.callsign.base().to_ascii_lowercase());
+    let permit_for = |own: &Option<Vec<ferrite_config::Cidr>>| {
+        own.clone().unwrap_or_else(|| config.access.permit.clone())
+    };
+
     for addr in &config.telnet.listen {
-        let permit = config.telnet.permit.clone().unwrap_or_else(|| config.access.permit.clone());
-        tokio::spawn(telnet::serve(
+        let cx = mailbox.clone();
+        tokio::spawn(listen::serve(
+            "telnet",
             *addr,
-            permit,
-            mailbox.clone(),
+            permit_for(&config.telnet.permit),
             registry.clone(),
             stop_rx.clone(),
+            move |stream, peer| telnet::session(stream, peer, cx.clone()),
+        ));
+    }
+
+    let smtp = Arc::new(ferrite_smtp::Server {
+        mailbox: mailbox.clone(),
+        hostname: hostname.clone(),
+        relay: config.smtp.relay.clone(),
+        max_size: config.smtp.max_size,
+    });
+    for addr in &config.smtp.listen {
+        let server = smtp.clone();
+        tokio::spawn(listen::serve(
+            "smtp",
+            *addr,
+            permit_for(&config.smtp.permit),
+            registry.clone(),
+            stop_rx.clone(),
+            move |stream, peer| {
+                let server = server.clone();
+                async move {
+                    if let Err(e) = server.session(stream, peer).await {
+                        tracing::debug!(%peer, error = %e, "smtp session ended with an error");
+                    }
+                }
+            },
+        ));
+    }
+    // Outgoing internet mail, every minute.
+    let client = ferrite_smtp::Client {
+        store: mailbox.store.clone(),
+        hostname: hostname.clone(),
+        smarthost: config.smtp.smarthost.clone(),
+        give_up: std::time::Duration::from_secs(config.smtp.give_up_hours * 3600),
+    };
+    tokio::spawn(client.run(std::time::Duration::from_secs(60), stop_rx.clone()));
+
+    let pop3 = Arc::new(ferrite_pop3::Server { store: mailbox.store.clone(), hostname });
+    for addr in &config.pop3.listen {
+        let server = pop3.clone();
+        tokio::spawn(listen::serve(
+            "pop3",
+            *addr,
+            permit_for(&config.pop3.permit),
+            registry.clone(),
+            stop_rx.clone(),
+            move |stream, peer| {
+                let server = server.clone();
+                async move {
+                    if let Err(e) = server.session(stream).await {
+                        tracing::debug!(%peer, error = %e, "pop3 session ended with an error");
+                    }
+                }
+            },
         ));
     }
 

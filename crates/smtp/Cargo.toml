@@ -1,0 +1,25 @@
+[package]
+name = "ferrite-smtp"
+description = "SMTP server (RFC 5321) and outbound delivery"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ferrite-core.workspace = true
+ferrite-config.workspace = true
+ferrite-store.workspace = true
+ferrite-routing.workspace = true
+ferrite-mailbox.workspace = true
+tokio = { version = "1.55.0", features = ["io-util", "net", "time", "sync", "macros", "rt"] }
+tracing = "0.1.45"
+jiff = "1.1.1"
+hickory-resolver = "0.26.4"
+# hickory-proto enables once_cell's critical-section feature; this provides the std implementation it links against.
+critical-section = { version = "1.2.0", features = ["std"] }
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros"] }

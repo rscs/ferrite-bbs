@@ -16,10 +16,12 @@ Cargo workspace; crates live in `crates/`:
 | `routing` | `ferrite-routing` | Routing engine (classify, then per-class rule sections; aliases; partner queues; forward sets; trace), `routes.toml` schema, JNOS `rewrite`/`alias`/`forward.bbs` translator. |
 | `mailbox` | `ferrite-mailbox` | BBS session (login, MBL/JNOS-style commands, sysop commands, gateways) over a transport-neutral `Terminal`; `deliver::post`, the one path for posting (route, file, forward queue, BID). |
 | `telnet` | `ferrite-telnet` | RFC 854 transport implementing `Terminal`. |
+| `smtp` | `ferrite-smtp` | SMTP server (local delivery, `%` source routes, relay list, per-RCPT routing) and the client that drains the `SMTP` forward queue (MX via hickory-resolver, or a smarthost). |
+| `pop3` | `ferrite-pop3` | POP3 for a user's personal mailbox; deletions kill in the BBS. |
 | `import` | `ferrite-import` | JNOS importer (areas, history, users.dat, WP) with a byte-for-byte check of every area file. |
 | `daemon` | `ferrite-daemon` | Binary `ferrite-bbs`: `run`, `check-config`, `status`, `import-jnos`, `translate-jnos`, `route simulate`, `user`; the telnet listener; logging; admin socket or pipe; listener registry. |
 
-Later milestones add `fwd`, `ax25`, `axip`, `netrom`, `smtp`, `pop3`,
+Later milestones add `fwd`, `ax25`, `axip`, `netrom`,
 `convers`, `aprs`, and `web`.
 
 `packaging/` holds the example config and the systemd unit. The production target is
@@ -83,4 +85,8 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
   bootstraps accounts. The mailbox runs over telnet, with access control by
   source network. Forwarding SIDs are detected and handed off (not yet
   served: M6).
-- **Next: M5.** SMTP and POP3.
+- **M5 (SMTP and POP3): done.** The SMTP server, outbound delivery through
+  the forward queue (`!smtp` routing target), and POP3, all on the shared
+  listener (`listen.rs`).
+- **Next: M6.** BBS forwarding protocol (SID, MBL/RLI, FBB B1/B2, LZHUF), over
+  TCP first.

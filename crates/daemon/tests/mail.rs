@@ -1,0 +1,208 @@
+//! SMTP in, SMTP out, and POP3, over real TCP on localhost. All calls are fake.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ferrite_mailbox::Context;
+use ferrite_routing::{Routes, Station};
+use ferrite_store::{AreaKind, Store, StoreHandle, Table, UserRecord};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+
+const ROUTES: &str = r#"
+[local]
+hosts = ["q1abc.example.org"]
+
+[[internet]]
+deliver = ["!smtp"]
+"#;
+
+fn mailbox(call: &str, host: &str, routes: &str) -> (Arc<Context>, StoreHandle) {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .transaction(|tx| {
+            tx.ensure_area("tech", None, AreaKind::Public, true)?;
+            let id = tx.upsert_user(&UserRecord { login: "Q3DEF".into(), ..Default::default() })?;
+            tx.set_password_hash(id, &ferrite_store::auth::hash_password("pop-pass").unwrap())
+        })
+        .unwrap();
+    let handle = StoreHandle::spawn(store);
+    let station = Station { callsign: call.parse().unwrap(), hosts: vec![host.into()] };
+    let cx = Context::new(
+        handle.clone(),
+        Arc::new(Routes::parse("t", routes).unwrap()),
+        station,
+        None,
+        Default::default(),
+    );
+    (Arc::new(cx), handle)
+}
+
+async fn smtp_server(cx: Arc<Context>, host: &str, relay: &[&str]) -> SocketAddr {
+    let server = Arc::new(ferrite_smtp::Server {
+        mailbox: cx,
+        hostname: host.into(),
+        relay: relay.iter().map(|r| r.parse().unwrap()).collect(),
+        max_size: 100_000,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (s, peer) = listener.accept().await.unwrap();
+            let server = server.clone();
+            tokio::spawn(async move { server.session(s, peer).await });
+        }
+    });
+    addr
+}
+
+/// A minimal line client: send a line, read the reply's last line.
+struct Line {
+    r: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    w: tokio::net::tcp::OwnedWriteHalf,
+}
+
+impl Line {
+    async fn connect(addr: SocketAddr) -> Self {
+        let (r, w) = TcpStream::connect(addr).await.unwrap().into_split();
+        Self { r: BufReader::new(r), w }
+    }
+    async fn reply(&mut self) -> String {
+        loop {
+            let mut l = String::new();
+            self.r.read_line(&mut l).await.unwrap();
+            // SMTP multi-line replies continue with "NNN-".
+            if l.as_bytes().get(3) != Some(&b'-') {
+                return l.trim_end().to_string();
+            }
+        }
+    }
+    async fn line(&mut self) -> String {
+        let mut l = String::new();
+        self.r.read_line(&mut l).await.unwrap();
+        l.trim_end().to_string()
+    }
+    async fn send(&mut self, s: &str) {
+        self.w.write_all(format!("{s}\r\n").as_bytes()).await.unwrap();
+    }
+    async fn cmd(&mut self, s: &str) -> String {
+        self.send(s).await;
+        self.reply().await
+    }
+}
+
+async fn send_mail(addr: SocketAddr, from: &str, to: &str, body: &str) -> Vec<String> {
+    let mut c = Line::connect(addr).await;
+    let mut out = vec![c.reply().await];
+    out.push(c.cmd("EHLO client.example.org").await);
+    out.push(c.cmd(&format!("MAIL FROM:<{from}>")).await);
+    out.push(c.cmd(&format!("RCPT TO:<{to}>")).await);
+    if out.last().unwrap().starts_with("250") {
+        out.push(c.cmd("DATA").await);
+        c.send(&format!("From: {from}\r\nTo: {to}\r\nSubject: test\r\n\r\n{body}\r\n.")).await;
+        out.push(c.reply().await);
+    }
+    out.push(c.cmd("QUIT").await);
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn smtp_in_out_and_pop3() {
+    let (cx, store) = mailbox("Q1ABC", "q1abc.example.org", ROUTES);
+    let addr = smtp_server(cx.clone(), "q1abc.example.org", &["127.0.0.0/8"]).await;
+
+    // Local delivery, a bulletin by the % form, and relay to another domain.
+    let r = send_mail(addr, "pat@client.example.org", "q3def@q1abc.example.org", "personal").await;
+    assert!(r.iter().any(|l| l.starts_with("250 2.0.0 OK queued")), "{r:?}");
+    let r =
+        send_mail(addr, "pat@client.example.org", "tech%ww@q1abc.example.org", "bulletin").await;
+    assert!(r.iter().any(|l| l.starts_with("250 2.0.0 OK queued")), "{r:?}");
+    // The body line ".dotted", dot-stuffed on the wire as an SMTP client must.
+    let r =
+        send_mail(addr, "q3def@q1abc.example.org", "pat@elsewhere.example.org", "out\r\n..dotted")
+            .await;
+    assert!(r.iter().any(|l| l.starts_with("250 2.0.0 OK queued")), "{r:?}");
+
+    let (tech, mine, smtp_q) = store
+        .call(|s| {
+            let tech = s.list_area(s.area_id("tech")?.unwrap(), 0)?;
+            let mine = s.list_area(s.area_id("q3def")?.unwrap(), 0)?;
+            Ok::<_, ferrite_store::StoreError>((tech, mine, s.forward_queue("SMTP", 10)?))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((tech.len(), mine.len(), smtp_q.len()), (1, 1, 1));
+    assert_eq!(tech[0].kind, Some('B'));
+    assert!(
+        String::from_utf8_lossy(&smtp_q[0].raw).starts_with("Received: from client.example.org")
+    );
+
+    // Relaying is refused for clients not on the relay list.
+    let (cx2, _) = mailbox("Q1ABC", "q1abc.example.org", ROUTES);
+    let strict = smtp_server(cx2, "q1abc.example.org", &[]).await;
+    let r = send_mail(strict, "x@client.example.org", "pat@elsewhere.example.org", "no").await;
+    assert!(r.iter().any(|l| l.starts_with("550 5.7.1 relaying denied")), "{r:?}");
+
+    // Outbound: deliver the queued message to a second station acting as the
+    // smarthost, which treats elsewhere.example.org as itself.
+    let (far_cx, far_store) =
+        mailbox("Q2XYZ", "elsewhere.example.org", "[local]\nhosts = [\"elsewhere.example.org\"]\n");
+    let far = smtp_server(far_cx, "elsewhere.example.org", &[]).await;
+    let client = ferrite_smtp::Client {
+        store: store.clone(),
+        hostname: "q1abc.example.org".into(),
+        smarthost: Some(far.to_string()),
+        give_up: Duration::from_secs(3600),
+    };
+    assert_eq!(client.run_once().await, 1);
+    assert_eq!(client.run_once().await, 0, "sent; nothing left");
+    let got = far_store
+        .call(|s| {
+            let a = s.area_id("pat")?.expect("delivered to pat");
+            Ok::<_, ferrite_store::StoreError>(s.read_message(a, 1, 0)?.unwrap().1.raw)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&got);
+    assert!(text.contains("\r\n.dotted\r\n"), "dot-stuffing round trip:\n{text}");
+    assert_eq!(text.matches("Received:").count(), 2, "both stations added a trace line");
+
+    // POP3: fetch the personal message, delete it, and it's gone from the BBS.
+    let pop = Arc::new(ferrite_pop3::Server {
+        store: store.clone(),
+        hostname: "q1abc.example.org".into(),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pop_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (s, _) = listener.accept().await.unwrap();
+        pop.session(s).await
+    });
+    let mut p = Line::connect(pop_addr).await;
+    assert!(p.line().await.starts_with("+OK"));
+    assert!(p.cmd("USER q3def").await.starts_with("+OK"));
+    assert!(p.cmd("PASS wrong-pass").await.starts_with("-ERR"));
+    assert!(p.cmd("USER q3def").await.starts_with("+OK"));
+    assert!(p.cmd("PASS pop-pass").await.starts_with("+OK 1 messages"));
+    p.send("RETR 1").await;
+    let mut retr = Vec::new();
+    loop {
+        let l = p.line().await;
+        if l == "." {
+            break;
+        }
+        retr.push(l);
+    }
+    assert!(retr[0].starts_with("+OK"));
+    assert!(retr.iter().any(|l| l == "personal"), "{retr:?}");
+    assert!(p.cmd("DELE 1").await.starts_with("+OK"));
+    assert!(p.cmd("STAT").await.starts_with("+OK 0 0"));
+    assert!(p.cmd("QUIT").await.contains("1 deleted"));
+    let left = store.call(|s| s.list_area(s.area_id("q3def")?.unwrap(), 0)).await.unwrap().unwrap();
+    assert!(left.is_empty(), "killed in the BBS too");
+    assert_eq!(store.call(|s| s.count(Table::ForwardQueue)).await.unwrap().unwrap(), 1);
+}

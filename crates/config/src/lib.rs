@@ -33,6 +33,10 @@ pub struct Config {
     pub mailbox: Mailbox,
     #[serde(default)]
     pub telnet: Telnet,
+    #[serde(default)]
+    pub smtp: Smtp,
+    #[serde(default)]
+    pub pop3: Pop3,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -338,6 +342,70 @@ pub enum GatewayKind {
 pub struct Telnet {
     /// Addresses to listen on, e.g. `["0.0.0.0:2300", "[::]:2300"]`. Empty means
     /// no telnet listener.
+    #[serde(default)]
+    pub listen: Vec<std::net::SocketAddr>,
+    /// Overrides `[access] permit` for this listener.
+    #[serde(default)]
+    pub permit: Option<Vec<Cidr>>,
+}
+
+/// The SMTP server and client.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Smtp {
+    /// Addresses to listen on, e.g. `["0.0.0.0:25", "0.0.0.0:2525"]`.
+    #[serde(default)]
+    pub listen: Vec<std::net::SocketAddr>,
+    /// Overrides `[access] permit` for connecting at all.
+    #[serde(default)]
+    pub permit: Option<Vec<Cidr>>,
+    /// Clients allowed to relay to other domains. Everyone else may only send
+    /// to this station.
+    #[serde(default = "default_relay")]
+    pub relay: Vec<Cidr>,
+    /// The largest message accepted, in bytes.
+    #[serde(default = "default_max_size")]
+    pub max_size: usize,
+    /// Send all outgoing mail through this host (`host:port`) instead of
+    /// looking up MX records.
+    #[serde(default)]
+    pub smarthost: Option<String>,
+    /// How long to keep retrying a message before returning it, in hours.
+    #[serde(default = "default_give_up_hours")]
+    pub give_up_hours: u64,
+}
+
+impl Default for Smtp {
+    fn default() -> Self {
+        Self {
+            listen: Vec::new(),
+            permit: None,
+            relay: default_relay(),
+            max_size: default_max_size(),
+            smarthost: None,
+            give_up_hours: default_give_up_hours(),
+        }
+    }
+}
+
+/// 44net only, as at the author's station.
+fn default_relay() -> Vec<Cidr> {
+    ["44.0.0.0/9", "44.128.0.0/10"].iter().map(|s| s.parse().expect("built-in network")).collect()
+}
+
+fn default_max_size() -> usize {
+    2 * 1024 * 1024
+}
+
+fn default_give_up_hours() -> u64 {
+    5 * 24
+}
+
+/// The POP3 server.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pop3 {
+    /// Addresses to listen on, e.g. `["0.0.0.0:1100"]`.
     #[serde(default)]
     pub listen: Vec<std::net::SocketAddr>,
     /// Overrides `[access] permit` for this listener.

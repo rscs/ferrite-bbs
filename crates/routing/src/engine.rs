@@ -21,6 +21,11 @@ use ferrite_core::{Address, Callsign, Classifier, MessageType};
 use crate::glob;
 use crate::rules::{Routes, Rule};
 
+/// A delivery target meaning "send by SMTP to the destination's domain".
+pub const SMTP_TARGET: &str = "!smtp";
+/// The forward-queue name for internet delivery.
+pub const SMTP_QUEUE: &str = "SMTP";
+
 /// The most rewrites and alias hops one message may take.
 const MAX_DEPTH: usize = 8;
 
@@ -362,6 +367,11 @@ impl Router {
         if name.contains('@') {
             ctx.trace.push(format!("resolve: {name} is an address; routing it"));
             return self.route_address(&name, input, true, ctx, depth + 1);
+        }
+        if name == SMTP_TARGET {
+            ctx.trace.push("resolve: !smtp: queued for internet delivery".into());
+            ctx.queued.insert(SMTP_QUEUE.into());
+            return;
         }
         if let Some(target) = name.strip_prefix("!ng!") {
             ctx.trace

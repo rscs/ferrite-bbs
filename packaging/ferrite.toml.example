@@ -58,3 +58,17 @@ guest_login = true
 # name = "DX"
 # kind = "telnet"
 # target = "dxcluster.example.org:7300"
+
+[smtp]
+# Mail in. Mail for this station is delivered locally (`tech%ww@host` posts a
+# bulletin to tech@ww); other domains are relayed only for the relay list.
+# listen = ["0.0.0.0:25", "0.0.0.0:2525"]
+# relay = ["44.0.0.0/9", "44.128.0.0/10"]
+# max_size = 2097152
+# Mail out: routing rules that deliver to "!smtp" queue internet mail, sent by
+# MX lookup, or through a smarthost if set.
+# smarthost = "mail.example.org:25"
+# give_up_hours = 120
+
+[pop3]
+# listen = ["0.0.0.0:1100"]
