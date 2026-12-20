@@ -1,0 +1,18 @@
+[package]
+name = "ferrite-axip"
+description = "AX.25 over IP (RFC 1226, IP protocol 93) and over UDP, and the axip-bridge relay"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "axip-bridge"
+path = "src/bin/axip-bridge.rs"
+
+[dependencies]
+ferrite-ax25.workspace = true
+socket2 = { version = "0.6.7", features = ["all"] }
+tokio = { version = "1.55.0", features = ["net", "rt", "macros", "rt-multi-thread", "signal", "time"] }

@@ -449,6 +449,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrite-axip"
+version = "0.1.0"
+dependencies = [
+ "ferrite-ax25",
+ "socket2",
+ "tokio",
+]
+
+[[package]]
 name = "ferrite-config"
 version = "0.1.0"
 dependencies = [
