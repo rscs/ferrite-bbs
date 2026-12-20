@@ -44,6 +44,21 @@ pub struct Config {
     /// The APRS-IS client. The passcode goes in the secrets file.
     #[serde(default)]
     pub aprs: ferrite_aprs::Config,
+    #[serde(default)]
+    pub web: Listener,
+    #[serde(default)]
+    pub finger: Listener,
+}
+
+/// A plain listener: addresses, and an optional access list overriding
+/// `[access] permit`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Listener {
+    #[serde(default)]
+    pub listen: Vec<std::net::SocketAddr>,
+    #[serde(default)]
+    pub permit: Option<Vec<Cidr>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

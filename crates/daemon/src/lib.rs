@@ -2,6 +2,7 @@
 //! handling. The binary in `main.rs` is a thin command-line front end over this.
 
 pub mod admin;
+pub mod finger;
 pub mod forward;
 pub mod listen;
 pub mod logging;
@@ -158,6 +159,59 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         give_up: std::time::Duration::from_secs(config.smtp.give_up_hours * 3600),
     };
     tokio::spawn(client.run(std::time::Duration::from_secs(60), stop_rx.clone()));
+
+    for addr in &config.finger.listen {
+        let cx = mailbox.clone();
+        tokio::spawn(listen::serve(
+            "finger",
+            *addr,
+            permit_for(&config.finger.permit),
+            registry.clone(),
+            stop_rx.clone(),
+            move |stream, _peer| finger::session(stream, cx.clone()),
+        ));
+    }
+
+    // The web interface. axum runs its own accept loop; the access list is
+    // enforced inside it.
+    for addr in config.web.listen.clone() {
+        let reg = registry.clone();
+        let web =
+            ferrite_web::Web::new(mailbox.clone(), permit_for(&config.web.permit), move || {
+                let s = reg.status();
+                serde_json::json!({
+                    "status": "ok",
+                    "version": s.version,
+                    "uptime_seconds": s.uptime_seconds,
+                    "listeners": s.listeners,
+                    "sessions": s.sessions.len(),
+                })
+            });
+        let registry = registry.clone();
+        tokio::spawn(async move {
+            let record = |state| {
+                registry.set_listener(registry::ListenerInfo {
+                    name: "web".into(),
+                    transport: "http".into(),
+                    address: addr.to_string(),
+                    state,
+                })
+            };
+            match tokio::net::TcpListener::bind(addr).await {
+                Ok(l) => {
+                    tracing::info!(service = "web", %addr, "listening");
+                    record(registry::ListenerState::Listening);
+                    if let Err(e) = web.serve(l).await {
+                        tracing::error!(error = %e, "web server stopped");
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(service = "web", %addr, error = %e, "listener failed to start");
+                    record(registry::ListenerState::Failed { error: e.to_string() });
+                }
+            }
+        });
+    }
 
     let pop3 = Arc::new(ferrite_pop3::Server { store: mailbox.store.clone(), hostname });
     for addr in &config.pop3.listen {

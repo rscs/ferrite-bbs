@@ -33,6 +33,7 @@ ferrite-smtp.workspace = true
 ferrite-pop3.workspace = true
 ferrite-fwd.workspace = true
 ferrite-aprs.workspace = true
+ferrite-web.workspace = true
 
 [dev-dependencies]
 tempfile = "3.27.0"

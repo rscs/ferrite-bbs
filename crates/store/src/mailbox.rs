@@ -232,6 +232,21 @@ impl Store {
             .optional()?)
     }
 
+    /// Every held message in every area, for the sysop's hold queue: (area name,
+    /// area id, entry).
+    pub fn held_messages(&self) -> Result<Vec<(String, i64, ListEntry)>> {
+        let sql = format!(
+            "SELECT {LIST_COLUMNS}, 0, a.name, a.id
+             FROM message_areas ma JOIN messages m ON m.id = ma.message_id
+             JOIN areas a ON a.id = ma.area_id
+             WHERE ma.hold_reason IS NOT NULL AND ma.killed_at IS NULL
+             ORDER BY a.name, ma.uid"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| Ok((r.get(12)?, r.get(13)?, list_entry(r)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn user_by_login(&self, login: &str) -> Result<Option<User>> {
         let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE login = ?1");
         Ok(self.conn.query_row(&sql, [login], user_row).optional()?)

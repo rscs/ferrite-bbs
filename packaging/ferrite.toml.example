@@ -106,3 +106,13 @@ guest_login = true
 # comment = " Q1ABC BBS"
 # status = "Q1ABC BBS"
 # position = "4103.  N/07348.  WB"   # or a ready-made position, as JNOS's `aprs bc pos`
+
+[web]
+# The web interface: areas, reading, sending, and the sysop hold queue, plus
+# /health. Plain HTTP: keep it on 44net (the default access list), or put a
+# TLS proxy in front.
+# listen = ["0.0.0.0:8000"]
+
+[finger]
+# RFC 1288 finger: who's on, and registration details. Off unless listed.
+# listen = ["0.0.0.0:79"]
