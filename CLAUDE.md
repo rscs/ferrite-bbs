@@ -25,7 +25,7 @@ Cargo workspace; crates live in `crates/`:
 | `netrom` | `ferrite-netrom` | Sans-IO NET/ROM: NODES encode/decode, node table (quality, min quality, obsolescence, split horizon), L4 circuits. |
 | `fwd` | `ferrite-fwd` | BBS forwarding over any `Terminal`: SID, MBL/RLI ASCII both directions, R: lines, BID/loop/age checks. FBB B1/B2 not yet (unverifiable without captures). |
 | `import` | `ferrite-import` | JNOS importer (areas, history, users.dat, WP) with a byte-for-byte check of every area file. |
-| `daemon` | `ferrite-daemon` | Binary `ferrite-bbs`: `run`, `check-config`, `status`, `import-jnos`, `translate-jnos`, `route simulate`, `user`; the telnet listener; logging; admin socket or pipe; listener registry. |
+| `daemon` | `ferrite-daemon` | Binary `ferrite-bbs`: `run`, `check-config`, `status`, `import-jnos`, `translate-jnos`, `convert-jnos-config`, `route simulate`, `user`, `forward kick`, `nodes broadcast`; the telnet listener; logging; admin socket or pipe; listener registry. |
 
 Convers is the only planned crate not yet started.
 
@@ -109,7 +109,25 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
   get the mailbox, then forwarding on a SID. The scheduler forwards over
   `connect = "netrom CALL-n"`. Tested between two daemons over AXUDP. Raw AXIP
   is tested on Linux in `unshare -rn`. **Unverified against JNOS on the air.**
+- **Since M9:**
+  - `convert-jnos-config` (autoexec.nos to ferrite.toml)
+  - operator commands, with links and partners in `status`
+  - White Pages exchange (`mailbox/src/wp.rs`)
+  - the LZHUF codec (`fwd/src/lzhuf.rs`; B1/B2 framing not built)
+  - the `NODES` command
+  - a private capture test, `netrom/tests/private_capture.rs`. NODES and
+    route quality are verified against the live JNOS link.
 - **What's left needs the user:** captures (AXIP with NODES, SMTP, convers),
   the JNOS reference peer, then the Stage A and Stage B cutovers. Also
   convers, FBB B1/B2 with LZHUF, and the license. See the hand-off in the
   author's plan.
+
+## To-do
+
+- Slack notifications for new NTS traffic and personal mail. Each user chooses which
+  mailboxes and areas notify them. Webhook URL in the secrets file.
+- NTS traffic desk: outstanding traffic by ZIP and age, and marking it handled.
+- `.rpm` package and a cutover runbook.
+- Convers: local chat (needs a cancel-safe telnet reader), and the Hub_NA host link (needs a
+  capture).
+- FBB B1/B2 compressed forwarding (needs a capture to verify).
