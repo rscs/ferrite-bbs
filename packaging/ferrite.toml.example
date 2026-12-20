@@ -83,6 +83,13 @@ guest_login = true
 # listen = ["0.0.0.0:143"]
 # listen_tls = ["0.0.0.0:993"]
 
+[nntp]
+# NNTP for newsreaders: the public areas as newsgroups. Log in with a BBS
+# account; posting files a bulletin (add a Distribution header, e.g. "ww", for
+# TECH@WW). With [tls], logins wait for STARTTLS on `listen`.
+# listen = ["0.0.0.0:119"]
+# listen_tls = ["0.0.0.0:563"]
+
 [forward]
 # Call partners with queued mail this often. Partners are in routes.toml, with
 # a connect string such as "telnet bbs.example.org:2300"; their logins go in

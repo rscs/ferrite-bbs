@@ -19,9 +19,10 @@ Cargo workspace; crates live in `crates/`:
 | `smtp` | `ferrite-smtp` | SMTP server (local delivery, `%` source routes, relay list, per-RCPT routing) and the client that drains the `SMTP` forward queue (MX via hickory-resolver, or a smarthost). |
 | `imap` | `ferrite-imap` | IMAP4rev1: INBOX is the personal mailbox, areas are folders; `\Seen` is BBS read state, EXPUNGE kills; IDLE, STARTTLS. |
 | `tls` | `ferrite-tls` | rustls (ring) with certificate files reloaded on change; the type-erased stream used for STARTTLS. |
+| `nntp` | `ferrite-nntp` | NNTP reader: public areas as newsgroups, AUTHINFO, OVER/HDR, POST files a bulletin through routing; STARTTLS. |
 | `pop3` | `ferrite-pop3` | POP3 for a user's personal mailbox; deletions kill in the BBS. |
 | `aprs` | `ferrite-aprs` | APRS-IS client: login with filter, position (with ambiguity) and status beacons, rotated packet log, reconnect backoff. |
-| `web` | `ferrite-web` | axum web UI: login (BBS accounts, cookie sessions), areas, read, send, sysop hold queue (release/kill), `/health`. |
+| `web` | `ferrite-web` | axum web UI: login (BBS accounts, cookie sessions), areas, read, send, sysop hold queue (release/kill), `/health`, Atom feeds (`/feed/{area}`, Basic auth too); HTTPS. |
 | `ax25` | `ferrite-ax25` | AX.25 frames (address, control, PID, FCS) and the sans-IO connected-mode link (window, T1/N2, REJ, RNR). |
 | `axip` | `ferrite-axip` | AXIP (raw IP protocol 93) and AXUDP transports, plus the `axip-bridge` binary. |
 | `netrom` | `ferrite-netrom` | Sans-IO NET/ROM: NODES encode/decode, node table (quality, min quality, obsolescence, split horizon), L4 circuits. |

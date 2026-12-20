@@ -360,6 +360,55 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         ));
     }
 
+    let nntp = Arc::new(ferrite_nntp::Server {
+        mailbox: mailbox.clone(),
+        hostname: hostname.clone(),
+        tls: tls.clone(),
+        max_size: config.smtp.max_size,
+    });
+    for addr in &config.nntp.listen {
+        let server = nntp.clone();
+        tokio::spawn(listen::serve(
+            "nntp",
+            *addr,
+            permit_for(&config.nntp.permit),
+            registry.clone(),
+            stop_rx.clone(),
+            move |stream, peer| {
+                let server = server.clone();
+                async move {
+                    if let Err(e) = server.session(stream, peer).await {
+                        tracing::debug!(%peer, error = %e, "nntp session ended with an error");
+                    }
+                }
+            },
+        ));
+    }
+    for addr in &config.nntp.listen_tls {
+        let (server, tls) =
+            (nntp.clone(), tls.clone().expect("config load checks listen_tls has [tls]"));
+        tokio::spawn(listen::serve(
+            "nntps",
+            *addr,
+            permit_for(&config.nntp.permit),
+            registry.clone(),
+            stop_rx.clone(),
+            move |stream, peer| {
+                let (server, tls) = (server.clone(), tls.clone());
+                async move {
+                    match tls.accept(stream).await {
+                        Ok(s) => {
+                            if let Err(e) = server.session_tls(s, peer).await {
+                                tracing::debug!(%peer, error = %e, "nntps session ended with an error");
+                            }
+                        }
+                        Err(e) => tracing::debug!(%peer, error = %e, "nntps: TLS handshake failed"),
+                    }
+                }
+            },
+        ));
+    }
+
     let pop3 = Arc::new(ferrite_pop3::Server { store: mailbox.store.clone(), hostname });
     for addr in &config.pop3.listen {
         let server = pop3.clone();

@@ -49,6 +49,9 @@ pub struct Config {
     /// IMAP: `listen` (143, STARTTLS with [tls]) and `listen_tls` (993).
     #[serde(default)]
     pub imap: Listener,
+    /// NNTP: `listen` (119, STARTTLS with [tls]) and `listen_tls` (563).
+    #[serde(default)]
+    pub nntp: Listener,
     #[serde(default)]
     pub finger: Listener,
     #[serde(default)]
@@ -789,7 +792,8 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
     }
     let wants_tls = !config.smtp.listen_tls.is_empty()
         || !config.web.listen_tls.is_empty()
-        || !config.imap.listen_tls.is_empty();
+        || !config.imap.listen_tls.is_empty()
+        || !config.nntp.listen_tls.is_empty();
     if config.tls.is_none() && wants_tls {
         return Err(invalid("listen_tls is set, but there's no [tls] cert and key"));
     }

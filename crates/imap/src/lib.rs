@@ -22,6 +22,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ferrite_mailbox::access;
 use ferrite_store::{AreaKind, ListEntry, StoreHandle, User};
 use ferrite_tls::BoxIo;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -54,6 +55,8 @@ impl std::fmt::Debug for Server {
 #[derive(Debug, Clone)]
 struct Folder {
     name: String,
+    /// The BBS area's name.
+    area: String,
     area_id: i64,
     /// The user's own mailbox, where they may delete anything.
     own: bool,
@@ -647,7 +650,7 @@ impl Session {
             let name = if is_own {
                 "INBOX".to_string()
             } else if a.kind == AreaKind::Public {
-                if user.has_role("no-read") && !sysop {
+                if !access::may_read(user, &a.name, a.kind) {
                     continue;
                 }
                 if !a.listed && a.messages == 0 && !sysop {
@@ -661,6 +664,7 @@ impl Session {
             };
             out.push(Folder {
                 name,
+                area: a.name.clone(),
                 area_id: a.id,
                 own: is_own,
                 uid_validity: a.uid_validity,
@@ -680,7 +684,7 @@ impl Session {
     async fn list(&self, user: &User, area_id: i64) -> io::Result<Vec<Msg>> {
         let uid = user.id;
         let mut list = self.store(move |s| s.list_area(area_id, uid)).await?;
-        if !user.is_sysop() {
+        if !access::sees_held(user) {
             list.retain(|e| e.held.is_none());
         }
         Ok(list.into_iter().map(|entry| Msg { entry, deleted: false }).collect())
@@ -898,7 +902,8 @@ impl Session {
         let mut out = Vec::new();
         for i in self.matching(set, uid) {
             let sel = self.selected.as_ref().expect("selected");
-            let (area, own) = (sel.folder.area_id, sel.folder.own);
+            let (area, own, area_name) =
+                (sel.folder.area_id, sel.folder.own, sel.folder.area.clone());
             let m = &sel.msgs[i];
             let want_seen = match mode {
                 "FLAGS" => Some(seen),
@@ -911,9 +916,7 @@ impl Session {
                 _ => deleted.then_some(false),
             };
             let (msg_uid, was_read) = (m.entry.uid, m.entry.read);
-            let may_kill = own
-                || user.is_sysop()
-                || from_user(m.entry.from_addr.as_deref()) == user.login.to_ascii_lowercase();
+            let may_kill = own || access::may_kill(user, &area_name, m.entry.from_addr.as_deref());
             if let Some(s) = want_seen
                 && s != was_read
             {
@@ -1025,17 +1028,6 @@ fn flags(m: &Msg) -> String {
     format!("({})", f.join(" "))
 }
 
-/// The local part of a From address, lower case: who sent it, as the BBS
-/// decides whether a user may kill a message.
-fn from_user(addr: Option<&str>) -> String {
-    let a = addr.unwrap_or_default();
-    let a = match (a.find('<'), a.rfind('>')) {
-        (Some(s), Some(e)) if s < e => &a[s + 1..e],
-        _ => a,
-    };
-    a.split('@').next().unwrap_or_default().trim().to_ascii_lowercase()
-}
-
 fn split_word(b: &[u8]) -> (String, &[u8]) {
     match b.iter().position(|&c| c == b' ') {
         Some(i) => (String::from_utf8_lossy(&b[..i]).into_owned(), &b[i + 1..]),
@@ -1073,12 +1065,5 @@ mod tests {
         assert!(wildcard("Users/%", "Users/q3def"));
         assert!(wildcard("inbox", "INBOX"));
         assert!(!wildcard("t%x", "tech"));
-    }
-
-    #[test]
-    fn senders() {
-        assert_eq!(from_user(Some("Q3DEF@Q1ABC.#NJ.USA.NOAM")), "q3def");
-        assert_eq!(from_user(Some("Pat <q4ghi@example.org>")), "q4ghi");
-        assert_eq!(from_user(None), "");
     }
 }

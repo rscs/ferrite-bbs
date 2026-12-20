@@ -1,10 +1,12 @@
 //! The web interface (basic): log in, list areas, read, post, and, for
-//! sysops, the hold queue. Plus `/health` for monitoring.
+//! sysops, the hold queue. Plus `/health` for monitoring, and an Atom feed
+//! per area at `/feed/{area}`.
 //!
 //! Server-rendered HTML with no scripts. Everything shown is escaped. Sessions
 //! are a random token in an `HttpOnly`, `SameSite=Strict` cookie. Accounts and
-//! passwords are the BBS's. Plain HTTP, so it belongs on 44net or behind a TLS
-//! proxy until TLS arrives (Phase II).
+//! passwords are the BBS's. Feed readers can't use the login form, so feeds
+//! also take HTTP Basic authentication: serve them over HTTPS (`listen_tls`)
+//! when they leave 44net.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -74,6 +76,7 @@ impl Web {
             .route("/area/{name}", get(area))
             .route("/area/{name}/{uid}", get(read))
             .route("/post", get(post_form).post(post_submit))
+            .route("/feed/{name}", get(feed))
             .route("/sysop/held", get(held))
             .route("/sysop/held", post(held_action))
             .route("/health", get(health))
@@ -379,6 +382,133 @@ async fn logout(State(web): State<Web>, headers: HeaderMap) -> Response {
     resp
 }
 
+/// The login from the session cookie, or else from HTTP Basic credentials
+/// (for feed readers). Basic logins don't make a session.
+async fn feed_login(web: &Web, headers: &HeaderMap) -> Option<Login> {
+    if let Some(l) = web.session(headers) {
+        return Some(l);
+    }
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, b64) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let decoded = ferrite_core::base64::decode(b64.trim())?;
+    let (login, password) = std::str::from_utf8(&decoded).ok()?.split_once(':')?;
+    let u = ferrite_mailbox::auth::verify(&web.mailbox.store, login, password).await?;
+    Some(Login {
+        user_id: u.id,
+        login: u.login.clone(),
+        sysop: u.is_sysop(),
+        can_send: !u.has_role("no-send"),
+        expires: Instant::now(),
+    })
+}
+
+/// How many messages a feed carries: the newest.
+const FEED_ENTRIES: usize = 50;
+
+/// An Atom feed (RFC 4287) of an area's newest messages, with their text.
+async fn feed(State(web): State<Web>, headers: HeaderMap, Path(name): Path<String>) -> Response {
+    let Some(me) = feed_login(&web, &headers).await else {
+        let mut resp = (StatusCode::UNAUTHORIZED, "log in with your BBS account").into_response();
+        resp.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"ferrite-bbs\""),
+        );
+        return resp;
+    };
+    let name = name.trim_end_matches(".atom").to_ascii_lowercase();
+    let id = match readable(&web, &me, &name).await {
+        Ok(Some(id)) => id,
+        Ok(None) => return (StatusCode::NOT_FOUND, "no such area").into_response(),
+        Err(r) => return r,
+    };
+    let sysop = me.sysop;
+    let entries = match web
+        .store(move |s| {
+            let mut list = s.list_area(id, 0)?;
+            if !sysop {
+                list.retain(|e| e.held.is_none());
+            }
+            let newest: Vec<ListEntry> = list.into_iter().rev().take(FEED_ENTRIES).collect();
+            let mut out = Vec::with_capacity(newest.len());
+            for e in newest {
+                if let Some((e, raw)) = s.read_message(id, e.uid, 0)? {
+                    out.push((e, raw.raw));
+                }
+            }
+            Ok(out)
+        })
+        .await
+    {
+        Ok(e) => e,
+        Err(r) => return r,
+    };
+    let host = web
+        .mailbox
+        .station
+        .hosts
+        .first()
+        .cloned()
+        .unwrap_or_else(|| web.mailbox.station.callsign.base().to_ascii_lowercase());
+    let own = web.mailbox.station.callsign.base().to_string();
+    let stamp = |e: &ListEntry| {
+        e.received_at
+            .or(e.date_sent)
+            .and_then(|t| jiff::Timestamp::from_second(t).ok())
+            .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string()
+    };
+    let updated = entries
+        .first()
+        .map(|(e, _)| stamp(e))
+        .unwrap_or_else(|| jiff::Timestamp::UNIX_EPOCH.strftime("%Y-%m-%dT%H:%M:%SZ").to_string());
+    let mut x = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    let _ = write!(
+        x,
+        "<feed xmlns=\"http://www.w3.org/2005/Atom\">\n<title>{} at {}</title>\n\
+         <id>tag:{},2026:area/{}</id>\n<updated>{updated}</updated>\n\
+         <link rel=\"alternate\" href=\"/area/{}\"/>\n",
+        xml(&name),
+        xml(&own),
+        xml(&host),
+        xml(&name),
+        seg(&name)
+    );
+    for (e, raw) in &entries {
+        let body = match raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            Some(i) => &raw[i + 4..],
+            None => &raw[..],
+        };
+        let text = String::from_utf8_lossy(body).replace("\r\n", "\n");
+        let _ = write!(
+            x,
+            "<entry>\n<title>{}</title>\n<id>tag:{},2026:area/{}/{}</id>\n\
+             <updated>{}</updated>\n<author><name>{}</name></author>\n\
+             <link rel=\"alternate\" href=\"/area/{}/{}\"/>\n\
+             <content type=\"text\">{}</content>\n</entry>\n",
+            xml(e.subject.as_deref().filter(|s| !s.is_empty()).unwrap_or("(no subject)")),
+            xml(&host),
+            xml(&name),
+            e.uid,
+            stamp(e),
+            xml(e.from_addr.as_deref().unwrap_or("unknown")),
+            seg(&name),
+            e.uid,
+            xml(&text)
+        );
+    }
+    x.push_str("</feed>\n");
+    ([(header::CONTENT_TYPE, "application/atom+xml; charset=utf-8")], x).into_response()
+}
+
+/// Escapes text for XML, dropping the control characters XML 1.0 forbids.
+fn xml(s: &str) -> String {
+    esc(&s.chars().filter(|&c| c >= ' ' || matches!(c, '\t' | '\n' | '\r')).collect::<String>())
+}
+
 /// The area id if `me` may read it.
 async fn readable(web: &Web, me: &Login, name: &str) -> Result<Option<i64>, Response> {
     let n = name.to_ascii_lowercase();
@@ -529,14 +659,7 @@ async fn post_submit(
             .into_response();
     }
     let body: Vec<u8> = f.body.replace("\r\n", "\n").replace('\n', "\r\n").into_bytes();
-    let from = match &web.mailbox.hierarchy {
-        Some(h) => format!("{}@{}", me.login.to_ascii_lowercase(), h.to_ascii_lowercase()),
-        None => format!(
-            "{}@{}",
-            me.login.to_ascii_lowercase(),
-            web.mailbox.station.callsign.base().to_ascii_lowercase()
-        ),
-    };
+    let from = web.mailbox.sender_address(&me.login);
     let (routes, station, subject, origin) = (
         web.mailbox.routes.clone(),
         web.mailbox.station.clone(),

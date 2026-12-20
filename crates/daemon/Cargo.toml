@@ -39,6 +39,7 @@ ferrite-axip = { version = "0.1.0", path = "../axip" }
 ferrite-netrom = { version = "0.1.0", path = "../netrom" }
 ferrite-tls = { version = "0.1.0", path = "../tls" }
 ferrite-imap = { version = "0.1.0", path = "../imap" }
+ferrite-nntp = { version = "0.1.0", path = "../nntp" }
 
 [dev-dependencies]
 rcgen = "0.14.12"

@@ -65,6 +65,16 @@ impl Context {
     fn own(&self) -> String {
         self.station.callsign.base().to_string()
     }
+
+    /// The From address for mail a local user sends: `login@hierarchy`, or
+    /// `login@CALL` without a hierarchy.
+    pub fn sender_address(&self, login: &str) -> String {
+        let login = login.to_ascii_lowercase();
+        match &self.hierarchy {
+            Some(h) => format!("{login}@{}", h.to_ascii_lowercase()),
+            None => format!("{login}@{}", self.own().to_ascii_lowercase()),
+        }
+    }
 }
 
 /// A NET/ROM destination for the `NODES` command.
@@ -420,9 +430,7 @@ impl<'a> Session<'a> {
     // ---- areas ----
 
     fn can_read_area(&self, name: &str, kind: AreaKind) -> bool {
-        self.user.is_sysop()
-            || (!self.user.has_role("no-read") && kind == AreaKind::Public)
-            || name.eq_ignore_ascii_case(&self.user.login)
+        crate::access::may_read(&self.user, name, kind)
     }
 
     async fn select_area(&mut self, name: &str) -> io::Result<bool> {
@@ -704,11 +712,7 @@ impl<'a> Session<'a> {
     }
 
     fn sender_address(&self) -> String {
-        let login = self.user.login.to_ascii_lowercase();
-        match &self.cx.hierarchy {
-            Some(h) => format!("{login}@{}", h.to_ascii_lowercase()),
-            None => format!("{login}@{}", self.cx.own().to_ascii_lowercase()),
-        }
+        self.cx.sender_address(&self.user.login)
     }
 
     // ---- killing ----
@@ -724,7 +728,8 @@ impl<'a> Session<'a> {
                 let _ = writeln!(out, "No message {n}.");
                 continue;
             };
-            let mine = own_box || user_part(e.from_addr.as_deref()) == me;
+            let mine =
+                own_box || crate::access::may_kill(&self.user, &self.area, e.from_addr.as_deref());
             if !(mine || self.user.is_sysop()) {
                 let _ = writeln!(out, "Message {n} isn't yours to kill.");
                 continue;
