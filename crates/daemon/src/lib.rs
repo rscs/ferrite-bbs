@@ -180,11 +180,26 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         ));
     }
 
+    // TLS for every service that offers it.
+    let tls = match &config.tls {
+        Some(t) => {
+            let loaded = ferrite_tls::Tls::load(&t.cert, &t.key)
+                .with_context(|| format!("loading the TLS certificate {}", t.cert.display()))?;
+            tracing::info!(cert = %t.cert.display(), "tls: certificate loaded");
+            tokio::spawn(
+                loaded.clone().watch(std::time::Duration::from_secs(300), stop_rx.clone()),
+            );
+            Some(loaded)
+        }
+        None => None,
+    };
+
     let smtp = Arc::new(ferrite_smtp::Server {
         mailbox: mailbox.clone(),
         hostname: hostname.clone(),
         relay: config.smtp.relay.clone(),
         max_size: config.smtp.max_size,
+        tls: tls.clone(),
     });
     for addr in &config.smtp.listen {
         let server = smtp.clone();
@@ -199,6 +214,30 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
                 async move {
                     if let Err(e) = server.session(stream, peer).await {
                         tracing::debug!(%peer, error = %e, "smtp session ended with an error");
+                    }
+                }
+            },
+        ));
+    }
+    for addr in &config.smtp.listen_tls {
+        let (server, tls) =
+            (smtp.clone(), tls.clone().expect("config load checks listen_tls has [tls]"));
+        tokio::spawn(listen::serve(
+            "smtps",
+            *addr,
+            permit_for(&config.smtp.permit),
+            registry.clone(),
+            stop_rx.clone(),
+            move |stream, peer| {
+                let (server, tls) = (server.clone(), tls.clone());
+                async move {
+                    match tls.accept(stream).await {
+                        Ok(s) => {
+                            if let Err(e) = server.session_tls(s, peer).await {
+                                tracing::debug!(%peer, error = %e, "smtps session ended with an error");
+                            }
+                        }
+                        Err(e) => tracing::debug!(%peer, error = %e, "smtps: TLS handshake failed"),
                     }
                 }
             },
@@ -227,7 +266,9 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
 
     // The web interface. axum runs its own accept loop; the access list is
     // enforced inside it.
-    for addr in config.web.listen.clone() {
+    let web_addrs = config.web.listen.iter().map(|a| (*a, None));
+    let web_tls = config.web.listen_tls.iter().map(|a| (*a, tls.clone()));
+    for (addr, tls) in web_addrs.chain(web_tls).collect::<Vec<_>>() {
         let reg = registry.clone();
         let web =
             ferrite_web::Web::new(mailbox.clone(), permit_for(&config.web.permit), move || {
@@ -245,7 +286,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
             let record = |state| {
                 registry.set_listener(registry::ListenerInfo {
                     name: "web".into(),
-                    transport: "http".into(),
+                    transport: if tls.is_some() { "https" } else { "http" }.into(),
                     address: addr.to_string(),
                     state,
                 })
@@ -254,7 +295,11 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
                 Ok(l) => {
                     tracing::info!(service = "web", %addr, "listening");
                     record(registry::ListenerState::Listening);
-                    if let Err(e) = web.serve(l).await {
+                    let served = match tls.clone() {
+                        Some(tls) => web.serve_tls(l, tls).await,
+                        None => web.serve(l).await,
+                    };
+                    if let Err(e) = served {
                         tracing::error!(error = %e, "web server stopped");
                     }
                 }

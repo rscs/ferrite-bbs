@@ -4,6 +4,7 @@
 //! This crate does no I/O.
 
 pub mod address;
+pub mod base64;
 pub mod callsign;
 pub mod message;
 

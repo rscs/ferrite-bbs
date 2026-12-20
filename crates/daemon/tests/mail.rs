@@ -45,6 +45,7 @@ async fn smtp_server(cx: Arc<Context>, host: &str, relay: &[&str]) -> SocketAddr
         hostname: host.into(),
         relay: relay.iter().map(|r| r.parse().unwrap()).collect(),
         max_size: 100_000,
+        tls: None,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

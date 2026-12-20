@@ -37,8 +37,13 @@ ferrite-web.workspace = true
 ferrite-ax25.workspace = true
 ferrite-axip = { version = "0.1.0", path = "../axip" }
 ferrite-netrom = { version = "0.1.0", path = "../netrom" }
+ferrite-tls = { version = "0.1.0", path = "../tls" }
 
 [dev-dependencies]
+rcgen = "0.14.12"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1.16.0"
 tempfile = "3.27.0"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 toml = "1.2.3"

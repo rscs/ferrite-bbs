@@ -83,8 +83,7 @@ impl Web {
 
     /// Serves on `listener` until the process ends.
     pub async fn serve(self, listener: tokio::net::TcpListener) -> std::io::Result<()> {
-        axum::serve(listener, self.router().into_make_service_with_connect_info::<SocketAddr>())
-            .await
+        axum::serve(listener, self.router().into_make_service_with_connect_info::<Peer>()).await
     }
 
     fn session(&self, headers: &HeaderMap) -> Option<Login> {
@@ -104,12 +103,86 @@ impl Web {
             _ => Err((StatusCode::INTERNAL_SERVER_ERROR, "store error").into_response()),
         }
     }
+
+    /// Serves HTTPS on `listener` with the station certificate.
+    pub async fn serve_tls(
+        self,
+        listener: tokio::net::TcpListener,
+        tls: Arc<ferrite_tls::Tls>,
+    ) -> std::io::Result<()> {
+        let local = listener.local_addr()?;
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        // Handshakes run in their own tasks, so a slow client can't hold up
+        // the others.
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, peer)) = listener.accept().await else { continue };
+                let (tls, tx) = (tls.clone(), tx.clone());
+                tokio::spawn(async move {
+                    match tls.accept(sock).await {
+                        Ok(s) => {
+                            let _ = tx.send((s, peer)).await;
+                        }
+                        Err(e) => tracing::debug!(%peer, error = %e, "https: TLS handshake failed"),
+                    }
+                });
+            }
+        });
+        axum::serve(
+            TlsListener { rx, local },
+            self.router().into_make_service_with_connect_info::<Peer>(),
+        )
+        .await
+    }
+}
+
+/// The client's address, for the access check, from either listener.
+#[derive(Debug, Clone, Copy)]
+pub struct Peer(pub SocketAddr);
+
+impl
+    axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>>
+    for Peer
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+        Peer(*stream.remote_addr())
+    }
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsListener>> for Peer {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, TlsListener>) -> Self {
+        Peer(*stream.remote_addr())
+    }
+}
+
+/// TLS connections whose handshake has finished.
+#[derive(Debug)]
+pub struct TlsListener {
+    rx: tokio::sync::mpsc::Receiver<(ferrite_tls::BoxIo, SocketAddr)>,
+    local: SocketAddr,
+}
+
+impl axum::serve::Listener for TlsListener {
+    type Io = ferrite_tls::BoxIo;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.rx.recv().await {
+            Some(c) => c,
+            // The accept task has ended: nothing more will arrive.
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(self.local)
+    }
 }
 
 /// Refuses connections from outside the permitted networks.
 async fn access(
     State(web): State<Web>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
     req: Request,
     next: Next,
 ) -> Response {

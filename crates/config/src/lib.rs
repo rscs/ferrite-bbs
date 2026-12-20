@@ -55,6 +55,19 @@ pub struct Config {
     pub axip: Vec<Axip>,
     #[serde(default)]
     pub wp: WhitePages,
+    #[serde(default)]
+    pub tls: Option<TlsFiles>,
+}
+
+/// The server certificate for every TLS service: PEM files, typically kept up
+/// to date by certbot. They're reloaded when they change.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsFiles {
+    /// The certificate chain (e.g. certbot's fullchain.pem).
+    pub cert: PathBuf,
+    /// The private key (e.g. certbot's privkey.pem).
+    pub key: PathBuf,
 }
 
 /// White Pages: learning users' home BBSs, and telling partners about ours.
@@ -97,6 +110,9 @@ fn default_wp_age_days() -> u64 {
 pub struct Listener {
     #[serde(default)]
     pub listen: Vec<std::net::SocketAddr>,
+    /// TLS listeners (needs [tls]), e.g. HTTPS on 443.
+    #[serde(default)]
+    pub listen_tls: Vec<std::net::SocketAddr>,
     #[serde(default)]
     pub permit: Option<Vec<Cidr>>,
 }
@@ -428,6 +444,10 @@ pub struct Smtp {
     /// The largest message accepted, in bytes.
     #[serde(default = "default_max_size")]
     pub max_size: usize,
+    /// Implicit-TLS listeners (port 465): TLS from the first byte. Needs [tls].
+    /// The plain listeners offer STARTTLS when [tls] is set.
+    #[serde(default)]
+    pub listen_tls: Vec<std::net::SocketAddr>,
     /// Send all outgoing mail through this host (`host:port`) instead of
     /// looking up MX records.
     #[serde(default)]
@@ -442,6 +462,7 @@ impl Default for Smtp {
         Self {
             listen: Vec::new(),
             permit: None,
+            listen_tls: Vec::new(),
             relay: default_relay(),
             max_size: default_max_size(),
             smarthost: None,
@@ -748,10 +769,25 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
     config.paths.secrets_file = config.paths.secrets_file.as_deref().map(|p| resolve(base, p));
     config.paths.routes_file = resolve(base, &config.paths.routes_file);
     config.aprs.log = config.aprs.log.as_deref().map(|p| resolve(base, p));
+    if let Some(t) = &mut config.tls {
+        t.cert = resolve(base, &t.cert);
+        t.key = resolve(base, &t.key);
+    }
     if let Some(socket) = &config.admin.socket
         && !is_pipe_name(socket)
     {
         config.admin.socket = Some(resolve(base, socket));
+    }
+
+    let invalid =
+        |message: &str| ConfigError::Invalid { path: path.into(), message: message.into() };
+    if !config.finger.listen_tls.is_empty() {
+        return Err(invalid("finger has no TLS form; remove finger.listen_tls"));
+    }
+    if config.tls.is_none()
+        && (!config.smtp.listen_tls.is_empty() || !config.web.listen_tls.is_empty())
+    {
+        return Err(invalid("listen_tls is set, but there's no [tls] cert and key"));
     }
 
     let mut warnings = Vec::new();

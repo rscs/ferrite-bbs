@@ -63,6 +63,9 @@ guest_login = true
 # Mail in. Mail for this station is delivered locally (`tech%ww@host` posts a
 # bulletin to tech@ww); other domains are relayed only for the relay list.
 # listen = ["0.0.0.0:25", "0.0.0.0:2525"]
+# With [tls], these offer STARTTLS, and AUTH once TLS is up: logged-in BBS
+# users may relay from anywhere (e.g. a phone's mail app on port 587).
+# listen_tls = ["0.0.0.0:465"]   # TLS from the first byte
 # relay = ["44.0.0.0/9", "44.128.0.0/10"]
 # max_size = 2097152
 # Mail out: routing rules that deliver to "!smtp" queue internet mail, sent by
@@ -109,9 +112,9 @@ guest_login = true
 
 [web]
 # The web interface: areas, reading, sending, and the sysop hold queue, plus
-# /health. Plain HTTP: keep it on 44net (the default access list), or put a
-# TLS proxy in front.
+# /health. Plain HTTP on `listen`; HTTPS on `listen_tls` (needs [tls]).
 # listen = ["0.0.0.0:8000"]
+# listen_tls = ["0.0.0.0:443"]
 
 [finger]
 # RFC 1288 finger: who's on, and registration details. Off unless listed.
@@ -148,3 +151,9 @@ guest_login = true
 # destinations = ["Q2XYZ"]
 # update_hours = 12
 # age_days = 180
+
+# [tls]
+# The certificate for every TLS service (SMTP STARTTLS and 465, HTTPS), as PEM
+# files. Point these at certbot's output; they're reloaded when they change.
+# cert = "/etc/letsencrypt/live/q1abc.example.org/fullchain.pem"
+# key = "/etc/letsencrypt/live/q1abc.example.org/privkey.pem"

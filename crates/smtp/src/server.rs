@@ -17,7 +17,7 @@ use ferrite_config::Cidr;
 use ferrite_core::{Address, Classifier, MessageType};
 use ferrite_mailbox::{Post, PostError};
 use ferrite_routing::{Input, Outcome, Router};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 /// What the server needs from the rest of the station.
 #[derive(Debug)]
@@ -27,6 +27,9 @@ pub struct Server {
     pub hostname: String,
     pub relay: Vec<Cidr>,
     pub max_size: usize,
+    /// TLS, for STARTTLS here and the implicit-TLS listeners. With it,
+    /// authenticated users may send to any domain.
+    pub tls: Option<std::sync::Arc<ferrite_tls::Tls>>,
 }
 
 const MAX_LINE: usize = 1000;
@@ -61,6 +64,7 @@ impl Server {
         addr: &str,
         peer: SocketAddr,
         sender: &str,
+        authenticated: bool,
     ) -> Result<Recipient, String> {
         let (local, domain) = addr.rsplit_once('@').ok_or("553 5.1.3 address needs a domain")?;
         let dest = if self.is_local(domain) {
@@ -69,7 +73,7 @@ impl Server {
                 Some((u, h)) => format!("{u}@{h}"),
                 None => local.to_string(),
             }
-        } else if ferrite_config::permits(&self.relay, peer.ip()) {
+        } else if authenticated || ferrite_config::permits(&self.relay, peer.ip()) {
             addr.to_string()
         } else {
             return Err("550 5.7.1 relaying denied".into());
@@ -115,16 +119,33 @@ impl Server {
         }
     }
 
-    /// Serves one SMTP connection.
-    pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(
+    /// Serves one SMTP connection on a plain stream (STARTTLS may upgrade it).
+    pub async fn session<S: ferrite_tls::Io + 'static>(
         &self,
         stream: S,
         peer: SocketAddr,
     ) -> std::io::Result<()> {
-        let (r, mut w) = tokio::io::split(stream);
-        let mut r = BufReader::new(r);
+        self.serve(Box::new(stream), peer, false).await
+    }
+
+    /// Serves one SMTP connection that is already TLS (implicit TLS, port 465).
+    pub async fn session_tls(
+        &self,
+        stream: ferrite_tls::BoxIo,
+        peer: SocketAddr,
+    ) -> std::io::Result<()> {
+        self.serve(stream, peer, true).await
+    }
+
+    async fn serve(
+        &self,
+        stream: ferrite_tls::BoxIo,
+        peer: SocketAddr,
+        mut secure: bool,
+    ) -> std::io::Result<()> {
+        let mut io = BufReader::new(stream);
         reply(
-            &mut w,
+            io.get_mut(),
             format!("220 {} ESMTP ferrite-bbs {} ready", self.hostname, env!("CARGO_PKG_VERSION")),
         )
         .await?;
@@ -133,68 +154,116 @@ impl Server {
         let mut esmtp = false;
         let mut sender: Option<String> = None;
         let mut rcpts: Vec<Recipient> = Vec::new();
+        let mut authed: Option<String> = None;
         let mut counter = 0u32;
 
         loop {
-            let Some(line) = read_line(&mut r, COMMAND_TIMEOUT).await? else { return Ok(()) };
+            let Some(line) = read_line(&mut io, COMMAND_TIMEOUT).await? else { return Ok(()) };
             let line = String::from_utf8_lossy(&line).to_string();
             let (verb, arg) = match line.split_once(' ') {
                 Some((v, a)) => (v.to_ascii_uppercase(), a.trim().to_string()),
                 None => (line.trim().to_ascii_uppercase(), String::new()),
             };
+            let w = io.get_mut();
             match verb.as_str() {
                 "EHLO" | "HELO" if arg.is_empty() => {
-                    reply(&mut w, "501 5.5.4 a domain is required".into()).await?
+                    reply(w, "501 5.5.4 a domain is required".into()).await?
                 }
                 "EHLO" => {
                     helo = Some(arg.clone());
                     esmtp = true;
                     (sender, rcpts) = (None, Vec::new());
-                    let lines = [
+                    let mut lines = vec![
                         format!("250-{} hello {arg} [{}]", self.hostname, peer.ip()),
                         "250-8BITMIME".into(),
                         format!("250-SIZE {}", self.max_size),
                         "250-PIPELINING".into(),
-                        "250 HELP".into(),
+                        "250-ENHANCEDSTATUSCODES".into(),
                     ];
-                    reply(&mut w, lines.join("\r\n")).await?;
+                    if self.tls.is_some() && !secure {
+                        lines.push("250-STARTTLS".into());
+                    }
+                    if secure && authed.is_none() {
+                        lines.push("250-AUTH PLAIN LOGIN".into());
+                    }
+                    lines.push("250 HELP".into());
+                    reply(w, lines.join("\r\n")).await?;
                 }
                 "HELO" => {
                     helo = Some(arg.clone());
                     esmtp = false;
                     (sender, rcpts) = (None, Vec::new());
-                    reply(&mut w, format!("250 {}", self.hostname)).await?;
+                    reply(w, format!("250 {}", self.hostname)).await?;
+                }
+                "STARTTLS" => {
+                    let Some(tls) = self.tls.clone().filter(|_| !secure) else {
+                        reply(w, "502 5.5.1 STARTTLS not available".into()).await?;
+                        continue;
+                    };
+                    // Anything the client sent after STARTTLS, before the
+                    // handshake, could be an injection: refuse it (RFC 3207).
+                    if !io.buffer().is_empty() {
+                        reply(io.get_mut(), "501 5.5.4 data after STARTTLS".into()).await?;
+                        return Ok(());
+                    }
+                    reply(io.get_mut(), "220 2.0.0 ready to start TLS".into()).await?;
+                    let plain = io.into_inner();
+                    io = BufReader::new(tls.accept(plain).await?);
+                    secure = true;
+                    // Forget everything from before (RFC 3207 section 4.2).
+                    (helo, esmtp, sender, rcpts, authed) = (None, false, None, Vec::new(), None);
+                }
+                "AUTH" => {
+                    if !secure {
+                        reply(w, "538 5.7.11 encryption required for authentication".into())
+                            .await?;
+                        continue;
+                    }
+                    if authed.is_some() {
+                        reply(w, "503 5.5.1 already authenticated".into()).await?;
+                        continue;
+                    }
+                    match self.authenticate(&mut io, &arg).await? {
+                        Some(login) => {
+                            tracing::info!(%peer, user = %login, "smtp: authenticated");
+                            authed = Some(login);
+                            reply(io.get_mut(), "235 2.7.0 authenticated".into()).await?;
+                        }
+                        None => {
+                            reply(io.get_mut(), "535 5.7.8 authentication failed".into()).await?
+                        }
+                    }
                 }
                 "MAIL" => {
                     let Some(addr) = path(&arg, "FROM:") else {
-                        reply(&mut w, "501 5.5.4 syntax: MAIL FROM:<address>".into()).await?;
+                        reply(w, "501 5.5.4 syntax: MAIL FROM:<address>".into()).await?;
                         continue;
                     };
                     if helo.is_none() {
-                        reply(&mut w, "503 5.5.1 say HELO or EHLO first".into()).await?;
+                        reply(w, "503 5.5.1 say HELO or EHLO first".into()).await?;
                         continue;
                     }
                     if let Some(size) = param(&arg, "SIZE")
                         && size.parse::<usize>().is_ok_and(|n| n > self.max_size)
                     {
-                        reply(&mut w, "552 5.3.4 message too large".into()).await?;
+                        reply(w, "552 5.3.4 message too large".into()).await?;
                         continue;
                     }
                     sender = Some(addr);
                     rcpts.clear();
-                    reply(&mut w, "250 2.1.0 OK".into()).await?;
+                    reply(w, "250 2.1.0 OK".into()).await?;
                 }
                 "RCPT" => {
                     let Some(from) = sender.clone() else {
-                        reply(&mut w, "503 5.5.1 MAIL first".into()).await?;
+                        reply(w, "503 5.5.1 MAIL first".into()).await?;
                         continue;
                     };
                     let Some(addr) = path(&arg, "TO:").filter(|a| !a.is_empty()) else {
-                        reply(&mut w, "501 5.5.4 syntax: RCPT TO:<address>".into()).await?;
+                        reply(w, "501 5.5.4 syntax: RCPT TO:<address>".into()).await?;
                         continue;
                     };
                     if rcpts.len() >= MAX_RECIPIENTS {
-                        reply(&mut w, "452 4.5.3 too many recipients".into()).await?;
+                        reply(w, "452 4.5.3 too many recipients".into()).await?;
                         continue;
                     }
                     let from = if from.is_empty() {
@@ -202,24 +271,24 @@ impl Server {
                     } else {
                         from
                     };
-                    match self.recipient(&addr, peer, &from).await {
+                    match self.recipient(&addr, peer, &from, authed.is_some()).await {
                         Ok(rc) => {
                             rcpts.push(rc);
-                            reply(&mut w, "250 2.1.5 OK".into()).await?;
+                            reply(io.get_mut(), "250 2.1.5 OK".into()).await?;
                         }
-                        Err(why) => reply(&mut w, why).await?,
+                        Err(why) => reply(io.get_mut(), why).await?,
                     }
                 }
                 "DATA" => {
                     if rcpts.is_empty() {
-                        reply(&mut w, "503 5.5.1 RCPT first".into()).await?;
+                        reply(w, "503 5.5.1 RCPT first".into()).await?;
                         continue;
                     }
-                    reply(&mut w, "354 end data with <CR><LF>.<CR><LF>".into()).await?;
-                    let body = match read_data(&mut r, self.max_size).await? {
+                    reply(w, "354 end data with <CR><LF>.<CR><LF>".into()).await?;
+                    let body = match read_data(&mut io, self.max_size).await? {
                         Data::Done(b) => b,
                         Data::TooBig => {
-                            reply(&mut w, "552 5.3.4 message too large".into()).await?;
+                            reply(io.get_mut(), "552 5.3.4 message too large".into()).await?;
                             (sender, rcpts) = (None, Vec::new());
                             continue;
                         }
@@ -227,42 +296,107 @@ impl Server {
                     };
                     counter += 1;
                     let from = sender.take().unwrap_or_default();
+                    // RFC 3848: ESMTP, then S for TLS, A for authenticated.
+                    let with = match (esmtp, secure, authed.is_some()) {
+                        (false, _, _) => "SMTP",
+                        (true, false, _) => "ESMTP",
+                        (true, true, false) => "ESMTPS",
+                        (true, true, true) => "ESMTPSA",
+                    };
                     let received = format!(
-                        "Received: from {} ([{}]) by {} (ferrite-bbs) with {} id {}-{counter}; {}",
+                        "Received: from {} ([{}]) by {} (ferrite-bbs) with {with} id {}-{counter}; {}",
                         helo.as_deref().unwrap_or("unknown"),
                         peer.ip(),
                         self.hostname,
-                        if esmtp { "ESMTP" } else { "SMTP" },
                         jiff::Timestamp::now().as_second(),
                         jiff::Timestamp::now().strftime("%a, %d %b %Y %H:%M:%S +0000"),
                     );
                     let result = self
                         .deliver(&from, std::mem::take(&mut rcpts), &body, &received, peer)
                         .await;
-                    reply(&mut w, result).await?;
+                    reply(io.get_mut(), result).await?;
                 }
                 "RSET" => {
                     (sender, rcpts) = (None, Vec::new());
-                    reply(&mut w, "250 2.0.0 OK".into()).await?;
+                    reply(w, "250 2.0.0 OK".into()).await?;
                 }
-                "NOOP" => reply(&mut w, "250 2.0.0 OK".into()).await?,
-                "VRFY" => {
-                    reply(&mut w, "252 2.5.0 cannot verify, but will try delivery".into()).await?
-                }
+                "NOOP" => reply(w, "250 2.0.0 OK".into()).await?,
+                "VRFY" => reply(w, "252 2.5.0 cannot verify, but will try delivery".into()).await?,
                 "HELP" => {
-                    reply(&mut w, "214 commands: HELO EHLO MAIL RCPT DATA RSET NOOP QUIT".into())
-                        .await?
+                    reply(
+                        w,
+                        "214 commands: HELO EHLO STARTTLS AUTH MAIL RCPT DATA RSET NOOP QUIT"
+                            .into(),
+                    )
+                    .await?
                 }
                 "QUIT" => {
-                    reply(&mut w, format!("221 2.0.0 {} closing", self.hostname)).await?;
+                    reply(w, format!("221 2.0.0 {} closing", self.hostname)).await?;
                     return Ok(());
                 }
                 // JNOS's LZW compression extension isn't offered; a client that
                 // tries it gets the standard "not implemented" reply.
-                "XLZW" => reply(&mut w, "502 5.5.1 command not implemented".into()).await?,
-                _ => reply(&mut w, "500 5.5.2 command not recognized".into()).await?,
+                "XLZW" => reply(w, "502 5.5.1 command not implemented".into()).await?,
+                _ => reply(w, "500 5.5.2 command not recognized".into()).await?,
             }
         }
+    }
+
+    /// Runs an AUTH exchange (PLAIN or LOGIN) and returns the login on success.
+    async fn authenticate(
+        &self,
+        io: &mut BufReader<ferrite_tls::BoxIo>,
+        arg: &str,
+    ) -> std::io::Result<Option<String>> {
+        let mut words = arg.split_whitespace();
+        let mech = words.next().unwrap_or_default().to_ascii_uppercase();
+        let initial = words.next().map(String::from);
+        let ask = async |io: &mut BufReader<ferrite_tls::BoxIo>,
+                         prompt: &str|
+               -> std::io::Result<Option<String>> {
+            reply(io.get_mut(), format!("334 {prompt}")).await?;
+            let Some(l) = read_line(io, COMMAND_TIMEOUT).await? else { return Ok(None) };
+            let l = String::from_utf8_lossy(&l).trim().to_string();
+            Ok((l != "*").then_some(l))
+        };
+        let (login, password) = match mech.as_str() {
+            "PLAIN" => {
+                let b64 = match initial {
+                    Some(i) if i != "=" => i,
+                    _ => match ask(io, "").await? {
+                        Some(l) => l,
+                        None => return Ok(None),
+                    },
+                };
+                match ferrite_mailbox::auth::sasl_plain(&b64) {
+                    Some(p) => p,
+                    None => return Ok(None),
+                }
+            }
+            "LOGIN" => {
+                let user = match initial {
+                    Some(i) => Some(i),
+                    None => ask(io, &ferrite_core::base64::encode(b"Username:")).await?,
+                };
+                let Some(user) = user.and_then(|u| ferrite_core::base64::decode(&u)) else {
+                    return Ok(None);
+                };
+                let Some(pw) = ask(io, &ferrite_core::base64::encode(b"Password:"))
+                    .await?
+                    .and_then(|p| ferrite_core::base64::decode(&p))
+                else {
+                    return Ok(None);
+                };
+                (
+                    String::from_utf8_lossy(&user).to_string(),
+                    String::from_utf8_lossy(&pw).to_string(),
+                )
+            }
+            _ => return Ok(None),
+        };
+        Ok(ferrite_mailbox::auth::verify(&self.mailbox.store, &login, &password)
+            .await
+            .map(|u| u.login))
     }
 
     async fn deliver(

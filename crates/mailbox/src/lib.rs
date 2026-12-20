@@ -4,6 +4,7 @@
 //! - [`deliver`]: posting a message (routing, filing, forward queue, BID)
 //! - [`terminal`]: the line connection a session runs over
 
+pub mod auth;
 pub mod deliver;
 pub mod session;
 pub mod terminal;

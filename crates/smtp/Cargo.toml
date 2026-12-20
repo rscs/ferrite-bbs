@@ -20,6 +20,7 @@ jiff = "1.1.1"
 hickory-resolver = "0.26.4"
 # hickory-proto enables once_cell's critical-section feature; this provides the std implementation it links against.
 critical-section = { version = "1.2.0", features = ["std"] }
+ferrite-tls = { version = "0.1.0", path = "../tls" }
 
 [dev-dependencies]
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros"] }
