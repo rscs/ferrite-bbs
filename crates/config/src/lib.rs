@@ -41,6 +41,9 @@ pub struct Config {
     pub forward: Forward,
     #[serde(default)]
     pub expire: Expire,
+    /// The APRS-IS client. The passcode goes in the secrets file.
+    #[serde(default)]
+    pub aprs: ferrite_aprs::Config,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -560,6 +563,7 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
     config.paths.data_dir = resolve(base, &config.paths.data_dir);
     config.paths.secrets_file = config.paths.secrets_file.as_deref().map(|p| resolve(base, p));
     config.paths.routes_file = resolve(base, &config.paths.routes_file);
+    config.aprs.log = config.aprs.log.as_deref().map(|p| resolve(base, p));
     if let Some(socket) = &config.admin.socket
         && !is_pipe_name(socket)
     {

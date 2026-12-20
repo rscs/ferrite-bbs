@@ -18,6 +18,7 @@ Cargo workspace; crates live in `crates/`:
 | `telnet` | `ferrite-telnet` | RFC 854 transport implementing `Terminal`. |
 | `smtp` | `ferrite-smtp` | SMTP server (local delivery, `%` source routes, relay list, per-RCPT routing) and the client that drains the `SMTP` forward queue (MX via hickory-resolver, or a smarthost). |
 | `pop3` | `ferrite-pop3` | POP3 for a user's personal mailbox; deletions kill in the BBS. |
+| `aprs` | `ferrite-aprs` | APRS-IS client: login with filter, position (with ambiguity) and status beacons, rotated packet log, reconnect backoff. |
 | `fwd` | `ferrite-fwd` | BBS forwarding over any `Terminal`: SID, MBL/RLI ASCII both directions, R: lines, BID/loop/age checks. FBB B1/B2 not yet (unverifiable without captures). |
 | `import` | `ferrite-import` | JNOS importer (areas, history, users.dat, WP) with a byte-for-byte check of every area file. |
 | `daemon` | `ferrite-daemon` | Binary `ferrite-bbs`: `run`, `check-config`, `status`, `import-jnos`, `translate-jnos`, `route simulate`, `user`; the telnet listener; logging; admin socket or pipe; listener registry. |
@@ -95,5 +96,7 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
   also a daily bulletin expiry. Tested between two daemons. **Unverified
   against stock JNOS**, which needs the live-link capture or the reference
   peer; FBB B1/B2 waits for the same.
-- **Next: M7.** APRS-IS client and convers (local), then M8 web/finger, then M9
-  AX.25/AXIP/NET/ROM.
+- **M7: APRS-IS done.** Convers is deferred entirely: the Hub_NA host link is
+  blocked on a capture, and local chat needs concurrent terminal I/O (a
+  cancel-safe telnet reader) that's not worth it yet.
+- **Next: M8.** Finger, and a basic web UI. Then M9: AX.25, AXIP, and NET/ROM.

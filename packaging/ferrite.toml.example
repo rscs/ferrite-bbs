@@ -88,3 +88,21 @@ guest_login = true
 # Kill bulletins older than this, daily at `at` (UTC). 0 turns expiry off.
 # bulletin_days = 30
 # at = "02:15"
+
+[aprs]
+# The APRS-IS client. Put `aprs_passcode = NNNNN` in the secrets file; without
+# it the client logs in receive-only and sends no beacons.
+# server = "rotate.aprs2.net:14580"
+# callsign = "Q1ABC-4"
+# filter = "r/41.05/-73.80/50"
+# log = "aprs.log"              # rotated at log_max_bytes (default 5 MB)
+#
+# [aprs.beacon]
+# interval_minutes = 10
+# latitude = 41.05
+# longitude = -73.80
+# ambiguity = 2                 # blank this many trailing digits
+# symbol = "/B"                 # BBS
+# comment = " Q1ABC BBS"
+# status = "Q1ABC BBS"
+# position = "4103.  N/07348.  WB"   # or a ready-made position, as JNOS's `aprs bc pos`

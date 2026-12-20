@@ -1,0 +1,18 @@
+[package]
+name = "ferrite-aprs"
+description = "APRS-IS client: login, filter, position and status beacons, packet log"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+tokio = { version = "1.55.0", features = ["io-util", "net", "time", "sync", "macros", "rt", "fs"] }
+tracing = "0.1.45"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros"] }

@@ -27,3 +27,4 @@ ferrite-telnet = { path = "crates/telnet" }
 ferrite-smtp = { path = "crates/smtp" }
 ferrite-pop3 = { path = "crates/pop3" }
 ferrite-fwd = { path = "crates/fwd" }
+ferrite-aprs = { path = "crates/aprs" }

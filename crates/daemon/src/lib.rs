@@ -92,6 +92,18 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         stop_rx.clone(),
     ));
 
+    if config.aprs.server.is_some() {
+        let call =
+            config.aprs.callsign.clone().unwrap_or_else(|| config.station.callsign.to_string());
+        let passcode = loaded.secrets.aprs_passcode.map_or(-1, i32::from);
+        if passcode < 0 {
+            tracing::warn!(
+                "aprs: no aprs_passcode in the secrets file; logging in receive-only, no beacons"
+            );
+        }
+        tokio::spawn(ferrite_aprs::run(config.aprs.clone(), call, passcode, stop_rx.clone()));
+    }
+
     let hostname = config
         .station
         .hostname
