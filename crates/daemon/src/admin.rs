@@ -23,18 +23,36 @@ const MAX_REQUEST: usize = 64 * 1024;
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Request {
     Status,
+    /// Forward now, to one partner or all.
+    ForwardKick {
+        partner: Option<String>,
+    },
+    /// Send NODES now.
+    NodesBroadcast,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Response {
     Status(Box<StatusReport>),
+    Ok { message: String },
     Error { message: String },
 }
 
 fn handle(request: &str, registry: &Registry) -> Response {
     match serde_json::from_str::<Request>(request) {
         Ok(Request::Status) => Response::Status(Box::new(registry.status())),
+        Ok(Request::ForwardKick { partner }) => {
+            let who = partner.clone().unwrap_or_else(|| "all partners".into());
+            match registry.kick(partner) {
+                Ok(()) => Response::Ok { message: format!("forwarding to {who} now") },
+                Err(e) => Response::Error { message: e },
+            }
+        }
+        Ok(Request::NodesBroadcast) => match registry.broadcast() {
+            Ok(()) => Response::Ok { message: "NODES broadcast sent".into() },
+            Err(e) => Response::Error { message: e.into() },
+        },
         Err(e) => Response::Error { message: format!("bad request: {e}") },
     }
 }

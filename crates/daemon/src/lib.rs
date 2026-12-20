@@ -86,17 +86,21 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         &config.axip,
         mailbox.clone(),
         forwarder.clone(),
+        registry.clone(),
         stop_rx.clone(),
     )
     .await;
-    tokio::spawn(forward::scheduler(
-        forwarder.clone(),
+    let (kick_tx, kick_rx) = tokio::sync::mpsc::channel(4);
+    registry.set_kick(kick_tx);
+    let sched = forward::Scheduler {
+        fwd: forwarder.clone(),
         node,
-        mailbox.routes.partner.clone(),
-        loaded.secrets.forward.clone(),
-        std::time::Duration::from_secs(config.forward.interval_minutes.max(1) * 60),
-        stop_rx.clone(),
-    ));
+        partners: mailbox.routes.partner.clone(),
+        logins: loaded.secrets.forward.clone(),
+        interval: std::time::Duration::from_secs(config.forward.interval_minutes.max(1) * 60),
+        registry: registry.clone(),
+    };
+    tokio::spawn(forward::scheduler(sched, kick_rx, stop_rx.clone()));
     tokio::spawn(forward::expiry(
         mailbox.store.clone(),
         config.expire.bulletin_days,

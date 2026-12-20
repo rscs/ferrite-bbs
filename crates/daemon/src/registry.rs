@@ -40,10 +40,43 @@ pub struct StatusReport {
     /// are not part of it.
     pub config: serde_json::Value,
     pub listeners: Vec<ListenerInfo>,
-    /// Forwarding and network links. None exist until milestone M6.
-    pub links: Vec<serde_json::Value>,
+    /// AX.25 links to NET/ROM neighbors.
+    pub links: Vec<LinkInfo>,
+    /// Forwarding partners.
+    #[serde(default)]
+    pub partners: Vec<PartnerInfo>,
     /// Connections in progress.
     pub sessions: Vec<SessionInfo>,
+}
+
+/// An AX.25 link to a neighbor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkInfo {
+    pub port: String,
+    pub neighbor: String,
+    pub state: String,
+    /// Bytes sent but not yet acknowledged, or waiting to go.
+    pub backlog: usize,
+    /// NET/ROM circuits open on this node.
+    pub circuits: usize,
+}
+
+/// A forwarding partner.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartnerInfo {
+    pub call: String,
+    pub connect: String,
+    /// Messages waiting to go.
+    pub queued: i64,
+    pub last_session: Option<jiff::Timestamp>,
+    pub last_result: Option<String>,
+}
+
+/// Ways to prod running services from the admin socket.
+#[derive(Debug, Default)]
+struct Controls {
+    kick: Option<tokio::sync::mpsc::Sender<Option<String>>>,
+    broadcast: Option<tokio::sync::mpsc::Sender<()>>,
 }
 
 /// A connection in progress.
@@ -65,6 +98,9 @@ pub struct Registry {
     listeners: RwLock<Vec<ListenerInfo>>,
     sessions: RwLock<std::collections::BTreeMap<u64, SessionInfo>>,
     next_session: std::sync::atomic::AtomicU64,
+    links: RwLock<Vec<LinkInfo>>,
+    partners: RwLock<std::collections::BTreeMap<String, PartnerInfo>>,
+    controls: std::sync::Mutex<Controls>,
 }
 
 impl Registry {
@@ -77,6 +113,9 @@ impl Registry {
             listeners: RwLock::new(Vec::new()),
             sessions: RwLock::new(std::collections::BTreeMap::new()),
             next_session: std::sync::atomic::AtomicU64::new(1),
+            links: RwLock::new(Vec::new()),
+            partners: RwLock::new(std::collections::BTreeMap::new()),
+            controls: std::sync::Mutex::new(Controls::default()),
         }
     }
 
@@ -103,6 +142,52 @@ impl Registry {
         SessionGuard { registry: self.clone(), id }
     }
 
+    pub fn set_links(&self, links: Vec<LinkInfo>) {
+        *self.links.write().unwrap_or_else(|e| e.into_inner()) = links;
+    }
+
+    /// Updates (creating if needed) a partner's entry.
+    pub fn update_partner(&self, call: &str, f: impl FnOnce(&mut PartnerInfo)) {
+        let mut partners = self.partners.write().unwrap_or_else(|e| e.into_inner());
+        let info = partners
+            .entry(call.to_string())
+            .or_insert_with(|| PartnerInfo { call: call.to_string(), ..Default::default() });
+        f(info);
+    }
+
+    pub fn set_kick(&self, tx: tokio::sync::mpsc::Sender<Option<String>>) {
+        self.controls.lock().unwrap_or_else(|e| e.into_inner()).kick = Some(tx);
+    }
+
+    pub fn set_broadcast(&self, tx: tokio::sync::mpsc::Sender<()>) {
+        self.controls.lock().unwrap_or_else(|e| e.into_inner()).broadcast = Some(tx);
+    }
+
+    /// Asks the scheduler to forward now: to one partner, or all.
+    pub fn kick(&self, partner: Option<String>) -> Result<(), String> {
+        if let Some(p) = &partner {
+            let known = self
+                .partners
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&p.to_ascii_uppercase());
+            if !known {
+                return Err(format!("no forwarding partner {}", p.to_ascii_uppercase()));
+            }
+        }
+        let tx = self.controls.lock().unwrap_or_else(|e| e.into_inner()).kick.clone();
+        let tx = tx.ok_or("forwarding isn't running")?;
+        tx.try_send(partner).map_err(|_| "the scheduler is busy; try again".to_string())
+    }
+
+    /// Asks the NET/ROM node to send NODES now.
+    pub fn broadcast(&self) -> Result<(), &'static str> {
+        let tx = self.controls.lock().unwrap_or_else(|e| e.into_inner()).broadcast.clone();
+        tx.ok_or("no NET/ROM node is running")?
+            .try_send(())
+            .map_err(|_| "the node is busy; try again")
+    }
+
     pub fn status(&self) -> StatusReport {
         let listeners = self.listeners.read().unwrap_or_else(|e| e.into_inner()).clone();
         StatusReport {
@@ -113,7 +198,14 @@ impl Registry {
             config_path: self.config_path.clone(),
             config: self.config.clone(),
             listeners,
-            links: Vec::new(),
+            links: self.links.read().unwrap_or_else(|e| e.into_inner()).clone(),
+            partners: self
+                .partners
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .cloned()
+                .collect(),
             sessions: self
                 .sessions
                 .read()

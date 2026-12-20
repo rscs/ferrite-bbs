@@ -72,6 +72,22 @@ enum Command {
         #[arg(long)]
         secrets: Option<PathBuf>,
     },
+    /// Forwarding controls for a running daemon.
+    Forward {
+        #[command(subcommand)]
+        command: ForwardCommand,
+        /// The admin socket or pipe. Defaults to the one named in the config.
+        #[arg(long, global = true)]
+        socket: Option<PathBuf>,
+    },
+    /// NET/ROM controls for a running daemon.
+    Nodes {
+        #[command(subcommand)]
+        command: NodesCommand,
+        /// The admin socket or pipe. Defaults to the one named in the config.
+        #[arg(long, global = true)]
+        socket: Option<PathBuf>,
+    },
     /// Routing tools.
     Route {
         #[command(subcommand)]
@@ -102,6 +118,18 @@ enum UserCommand {
     Roles { call: String, roles: String },
     /// List accounts.
     List,
+}
+
+#[derive(Debug, Subcommand)]
+enum ForwardCommand {
+    /// Forward now, ignoring the schedule and hours: to one partner, or to all.
+    Kick { partner: Option<String> },
+}
+
+#[derive(Debug, Subcommand)]
+enum NodesCommand {
+    /// Send a NODES broadcast now.
+    Broadcast,
 }
 
 #[derive(Debug, Subcommand)]
@@ -154,6 +182,12 @@ fn main() -> ExitCode {
                 .map(|()| ExitCode::SUCCESS)
         }
         Command::Route { command } => route(&config_path, command),
+        Command::Forward { command: ForwardCommand::Kick { partner }, socket } => {
+            control(config_path, socket, Request::ForwardKick { partner })
+        }
+        Command::Nodes { command: NodesCommand::Broadcast, socket } => {
+            control(config_path, socket, Request::NodesBroadcast)
+        }
         Command::ConvertJnosConfig { source, output, secrets } => {
             convert_jnos_config(source, output, secrets)
         }
@@ -225,6 +259,29 @@ fn check_config(config_path: PathBuf) -> anyhow::Result<ExitCode> {
     }
 }
 
+/// Sends a control request to the running daemon and prints its answer.
+fn control(
+    config_path: PathBuf,
+    socket: Option<PathBuf>,
+    req: Request,
+) -> anyhow::Result<ExitCode> {
+    let endpoint = match socket {
+        Some(s) => s,
+        None => ferrite_config::load(&config_path)?.admin_socket(),
+    };
+    match runtime()?.block_on(admin::request(&endpoint, &req))? {
+        Response::Ok { message } => {
+            println!("{message}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Response::Error { message } => {
+            eprintln!("daemon: {message}");
+            Ok(ExitCode::FAILURE)
+        }
+        Response::Status(_) => Ok(ExitCode::SUCCESS),
+    }
+}
+
 fn status(config_path: PathBuf, socket: Option<PathBuf>, json: bool) -> anyhow::Result<ExitCode> {
     let endpoint = match socket {
         Some(s) => s,
@@ -243,6 +300,10 @@ fn status(config_path: PathBuf, socket: Option<PathBuf>, json: bool) -> anyhow::
         Response::Error { message } => {
             eprintln!("daemon error: {message}");
             Ok(ExitCode::FAILURE)
+        }
+        Response::Ok { message } => {
+            println!("{message}");
+            Ok(ExitCode::SUCCESS)
         }
     }
 }
@@ -389,7 +450,29 @@ fn print_status(r: &StatusReport) {
         };
         println!("  {:<8} {:<5} {:<40} {state}", l.name, l.transport, l.address);
     }
-    println!("links      {}", if r.links.is_empty() { "none" } else { "see --json" });
+    if r.links.is_empty() {
+        println!("links      none");
+    } else {
+        println!("links");
+        for l in &r.links {
+            println!(
+                "  {:<10} {:<10} {:<20} backlog {:>6}  circuits {}",
+                l.port, l.neighbor, l.state, l.backlog, l.circuits
+            );
+        }
+    }
+    if r.partners.is_empty() {
+        println!("partners   none");
+    } else {
+        println!("partners");
+        for p in &r.partners {
+            let last = match (&p.last_session, &p.last_result) {
+                (Some(t), Some(res)) => format!("last {t}: {res}"),
+                _ => "no session yet".into(),
+            };
+            println!("  {:<8} queued {:>4}  {:<28} {last}", p.call, p.queued, p.connect);
+        }
+    }
     if r.sessions.is_empty() {
         println!("sessions   none");
     } else {

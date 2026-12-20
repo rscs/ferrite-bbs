@@ -149,6 +149,8 @@ struct Driver {
     cmd_tx: mpsc::Sender<Cmd>,
     mailbox: Arc<Context>,
     fwd: Arc<Forwarder>,
+    registry: Arc<crate::registry::Registry>,
+    port_names: Vec<String>,
 }
 
 /// Starts the node if `[netrom] call` and at least one `[[axip]]` port are set.
@@ -157,6 +159,7 @@ pub async fn start(
     ports: &[Axip],
     mailbox: Arc<Context>,
     fwd: Arc<Forwarder>,
+    registry: Arc<crate::registry::Registry>,
     stop: watch::Receiver<bool>,
 ) -> Option<NodeHandle> {
     let call = Address::parse(nr.call.as_deref()?)?;
@@ -189,6 +192,8 @@ pub async fn start(
         cmd_tx: cmd_tx.clone(),
         mailbox,
         fwd,
+        registry: registry.clone(),
+        port_names: Vec::new(),
     };
     for p in ports {
         let Some(neighbor) = Address::parse(&p.neighbor) else {
@@ -205,6 +210,7 @@ pub async fn start(
         tracing::info!(port = %p.name, kind = ?p.kind, peer = %p.peer, %neighbor, "axip port open");
         let idx = driver.ports.len();
         driver.ports.push(transport.clone());
+        driver.port_names.push(p.name.clone());
         driver.port_of.insert(neighbor.clone(), idx);
         driver.link_params.insert(
             neighbor.clone(),
@@ -243,7 +249,9 @@ pub async fn start(
         return None;
     }
     let every = Duration::from_secs(nr.broadcast_minutes.max(1) * 60);
-    tokio::spawn(driver.run(cmd_rx, frame_rx, every, stop));
+    let (bc_tx, bc_rx) = mpsc::channel(4);
+    registry.set_broadcast(bc_tx);
+    tokio::spawn(driver.run(cmd_rx, frame_rx, bc_rx, every, stop));
     Some(NodeHandle { cmd: cmd_tx, call })
 }
 
@@ -278,11 +286,13 @@ impl Driver {
         mut self,
         mut cmds: mpsc::Receiver<Cmd>,
         mut frames: mpsc::Receiver<(usize, Frame)>,
+        mut broadcasts: mpsc::Receiver<()>,
         every: Duration,
         mut stop: watch::Receiver<bool>,
     ) {
         let mut broadcast = tokio::time::interval(every);
         loop {
+            self.publish_links();
             let deadline = self
                 .links
                 .values()
@@ -304,6 +314,7 @@ impl Driver {
                     self.on_node(outs).await;
                 }
                 _ = broadcast.tick() => self.broadcast().await,
+                Some(()) = broadcasts.recv() => self.broadcast().await,
                 () = stopped(&mut stop) => return,
             }
         }
@@ -314,6 +325,32 @@ impl Driver {
         if let Err(e) = self.ports[idx].send(frame).await {
             tracing::warn!(%neighbor, error = %e, "axip: send failed");
         }
+    }
+
+    /// Reports each link's state for `status`.
+    fn publish_links(&self) {
+        let links = self
+            .neighbors
+            .iter()
+            .map(|(n, _)| {
+                let link = self.links.get(n);
+                crate::registry::LinkInfo {
+                    port: self
+                        .port_of
+                        .get(n)
+                        .and_then(|i| self.port_names.get(*i))
+                        .cloned()
+                        .unwrap_or_default(),
+                    neighbor: n.to_string(),
+                    state: link.map_or("disconnected".into(), |l| {
+                        format!("{:?}", l.state()).to_ascii_lowercase()
+                    }),
+                    backlog: link.map_or(0, Link::backlog),
+                    circuits: self.circuits.len(),
+                }
+            })
+            .collect();
+        self.registry.set_links(links);
     }
 
     /// Shows the current table to mailbox users (`NODES`).

@@ -39,64 +39,106 @@ pub async fn answer<T: Terminal>(t: &mut T, fwd: &Forwarder, login: &str, sid: &
 
 /// Calls each partner with a telnet connect string when it has mail queued and
 /// it's within its hours. Runs every `interval` until `stop`.
+/// The forwarding schedule's fixed inputs.
+#[derive(Debug)]
+pub struct Scheduler {
+    pub fwd: Arc<Forwarder>,
+    pub node: Option<crate::node::NodeHandle>,
+    pub partners: Vec<Partner>,
+    pub logins: BTreeMap<String, ForwardLogin>,
+    pub interval: Duration,
+    pub registry: Arc<crate::registry::Registry>,
+}
+
+/// Calls each partner on the schedule, or at once when kicked, until `stop`.
 pub async fn scheduler(
-    fwd: Arc<Forwarder>,
-    node: Option<crate::node::NodeHandle>,
-    partners: Vec<Partner>,
-    logins: BTreeMap<String, ForwardLogin>,
-    interval: Duration,
+    sched: Scheduler,
+    mut kicks: tokio::sync::mpsc::Receiver<Option<String>>,
     mut stop: watch::Receiver<bool>,
 ) {
+    let Scheduler { fwd, node, partners, logins, interval, registry } = sched;
     // A short delay first, so startup finishes before the first call.
-    let mut wait = Duration::from_secs(30);
+    let mut next = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        tokio::select! {
-            () = tokio::time::sleep(wait) => {}
-            _ = stop.wait_for(|s| *s) => return,
+        publish(&fwd.store, &partners, &registry).await;
+        // A kick calls now, ignoring hours and an empty queue: it's also how to
+        // collect mail waiting at the partner.
+        let kick = tokio::select! {
+            () = tokio::time::sleep_until(next) => None,
+            Some(k) = kicks.recv() => Some(k),
+            () = stopped(&mut stop) => return,
+        };
+        let forced = kick.is_some();
+        let only = kick.flatten().map(|p| p.to_ascii_uppercase());
+        if !forced {
+            next = tokio::time::Instant::now() + interval;
         }
-        wait = interval;
         for p in &partners {
-            if let Err(why) = due(&fwd.store, p).await {
+            if only.as_deref().is_some_and(|o| !p.call.eq_ignore_ascii_case(o)) {
+                continue;
+            }
+            if !forced && let Err(why) = due(&fwd.store, p).await {
                 tracing::debug!(partner = %p.call, %why, "forwarding: not calling");
                 continue;
             }
-            if let Some(dest) = netrom_target(p) {
-                let Some(node) = &node else {
-                    tracing::warn!(partner = %p.call, "forwarding: netrom connect, but no NET/ROM node is configured");
-                    continue;
-                };
-                let user = ferrite_ax25::Address::new(fwd.station.callsign.base(), 0)
-                    .expect("station call");
-                match node.connect(user, dest).await {
-                    Ok(mut t) => match fwd.call(&mut t, &p.call.to_uppercase()).await {
-                        Ok(s) => {
-                            tracing::info!(partner = %p.call, summary = ?s, "forwarding session done (netrom)")
-                        }
-                        Err(e) => {
-                            tracing::warn!(partner = %p.call, error = %e, "forwarding over netrom failed")
-                        }
-                    },
-                    Err(e) => {
-                        tracing::warn!(partner = %p.call, error = %e, "netrom connect failed")
-                    }
-                }
-                continue;
-            }
-            let Some(addr) = telnet_target(p) else {
-                tracing::debug!(partner = %p.call, connect = ?p.connect, "forwarding: no usable connect string; skipped");
-                continue;
-            };
-            let Some(login) = logins.get(&p.call.to_uppercase()).or_else(|| logins.get(&p.call))
-            else {
-                tracing::warn!(partner = %p.call, "forwarding: no login for this partner in the secrets file");
-                continue;
-            };
-            match call(&fwd, p, &addr, login).await {
+            let result = call_partner(&fwd, node.as_ref(), p, &logins).await;
+            match &result {
                 Ok(s) => tracing::info!(partner = %p.call, summary = ?s, "forwarding session done"),
                 Err(e) => tracing::warn!(partner = %p.call, error = %e, "forwarding call failed"),
             }
+            registry.update_partner(&p.call.to_uppercase(), |info| {
+                info.last_session = Some(jiff::Timestamp::now());
+                info.last_result = Some(match &result {
+                    Ok(s) => format!("sent {}, received {}", s.sent, s.received),
+                    Err(e) => format!("failed: {e}"),
+                });
+            });
         }
     }
+}
+
+/// Resolves once `stop` turns true; keeps the borrow guard inside, so the
+/// scheduler future stays `Send`.
+async fn stopped(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|s| *s).await;
+}
+
+/// Updates each partner's queue depth in the registry, for `status`.
+async fn publish(store: &StoreHandle, partners: &[Partner], registry: &crate::registry::Registry) {
+    let Ok(Ok(counts)) = store.call(|s| s.forward_counts()).await else { return };
+    for p in partners {
+        let call = p.call.to_uppercase();
+        let queued = counts.iter().find(|(c, _)| *c == call).map_or(0, |(_, n)| *n);
+        let connect = p.connect.clone().unwrap_or_default();
+        registry.update_partner(&call, |info| {
+            info.queued = queued;
+            info.connect = connect.clone();
+        });
+    }
+}
+
+/// One forwarding session with `p`, by NET/ROM or telnet.
+async fn call_partner(
+    fwd: &Forwarder,
+    node: Option<&crate::node::NodeHandle>,
+    p: &Partner,
+    logins: &BTreeMap<String, ForwardLogin>,
+) -> std::io::Result<ferrite_fwd::Summary> {
+    if let Some(dest) = netrom_target(p) {
+        let node = node.ok_or_else(|| {
+            std::io::Error::other("netrom connect, but no NET/ROM node is configured")
+        })?;
+        let user =
+            ferrite_ax25::Address::new(fwd.station.callsign.base(), 0).expect("station call");
+        let mut t = node.connect(user, dest).await?;
+        return fwd.call(&mut t, &p.call.to_uppercase()).await;
+    }
+    let addr = telnet_target(p).ok_or_else(|| std::io::Error::other("no usable connect string"))?;
+    let login = logins
+        .get(&p.call.to_uppercase())
+        .or_else(|| logins.get(&p.call))
+        .ok_or_else(|| std::io::Error::other("no login for this partner in the secrets file"))?;
+    call(fwd, p, &addr, login).await
 }
 
 /// Why not to call now, if so.

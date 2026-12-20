@@ -167,6 +167,16 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Messages waiting per partner (pending or deferred).
+    pub fn forward_counts(&self) -> Result<Vec<(String, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT partner, COUNT(*) FROM forward_queue
+             WHERE state IN ('pending', 'deferred') GROUP BY partner",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The id of the area named `name` (without regard to case).
     pub fn area_id(&self, name: &str) -> Result<Option<i64>> {
         Ok(self

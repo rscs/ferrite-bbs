@@ -113,3 +113,45 @@ async fn raw_exchange(ep: &Path, line: &[u8]) -> String {
     BufReader::new(read).read_line(&mut reply).await.unwrap();
     reply
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn controls_explain_what_is_not_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let ep = endpoint(&dir, "controls");
+    let registry = Arc::new(Registry::new("test.toml".into(), &config()));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let server = tokio::spawn({
+        let (ep, registry) = (ep.clone(), registry.clone());
+        async move { admin::serve(&ep, registry, stop_rx).await }
+    });
+    query_until_up(&ep).await;
+
+    let r = admin::request(&ep, &Request::NodesBroadcast).await.unwrap();
+    assert!(
+        matches!(r, Response::Error { ref message } if message.contains("no NET/ROM node")),
+        "{r:?}"
+    );
+    let r =
+        admin::request(&ep, &Request::ForwardKick { partner: Some("Q9ZZZ".into()) }).await.unwrap();
+    assert!(
+        matches!(r, Response::Error { ref message } if message.contains("no forwarding partner Q9ZZZ")),
+        "{r:?}"
+    );
+    let r = admin::request(&ep, &Request::ForwardKick { partner: None }).await.unwrap();
+    assert!(
+        matches!(r, Response::Error { ref message } if message.contains("isn't running")),
+        "{r:?}"
+    );
+
+    // With a scheduler attached, a kick for a known partner is passed on.
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    registry.set_kick(tx);
+    registry.update_partner("Q2XYZ", |_| {});
+    let r =
+        admin::request(&ep, &Request::ForwardKick { partner: Some("q2xyz".into()) }).await.unwrap();
+    assert!(matches!(r, Response::Ok { .. }), "{r:?}");
+    assert_eq!(rx.recv().await, Some(Some("q2xyz".into())));
+
+    stop_tx.send(true).unwrap();
+    server.await.unwrap().unwrap();
+}
