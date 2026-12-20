@@ -62,6 +62,56 @@ pub fn parse_user_line(line: &str) -> Option<UserEntry> {
     Some(UserEntry { login, last_login, name, home_bbs, email })
 }
 
+/// An `ftpusers` entry: `name password root-dirs perms`. Further fields are
+/// trailing comments (JNOS reads them as extra arguments). Permission bits are
+/// documented in the file's own comments.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FtpUser {
+    pub name: String,
+    pub password: String,
+    pub perms: u32,
+}
+
+impl std::fmt::Debug for FtpUser {
+    // Never print the password.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FtpUser")
+            .field("name", &self.name)
+            .field("perms", &self.perms)
+            .finish_non_exhaustive()
+    }
+}
+
+pub fn parse_ftpuser_line(line: &str) -> Option<FtpUser> {
+    let mut t = line.split_whitespace();
+    let name = t.next()?.to_string();
+    let password = t.next()?.to_string();
+    let _dirs = t.next()?;
+    let perms = t.next()?;
+    let perms = match perms.strip_prefix("0x").or_else(|| perms.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+        None => perms.parse().ok()?,
+    };
+    Some(FtpUser { name, password, perms })
+}
+
+/// Permission bits from `ftpusers` that carry over, mapped to roles.
+pub fn roles_from_perms(perms: u32) -> (String, bool) {
+    let mut roles = vec!["user"];
+    for (bit, role) in [
+        (64, "sysop"),     // remote control
+        (128, "disabled"), // disallow access
+        (1024, "no-send"), // disallow send command
+        (2048, "no-read"), // disallow read command
+        (8192, "bbs"),     // this user is a bbs
+    ] {
+        if perms & bit != 0 {
+            roles.push(role);
+        }
+    }
+    (roles.join(","), perms & 16384 != 0)
+}
+
 /// A White Pages user entry (`wp/wpages`): `call@bbs epoch-seconds`. Some entries
 /// use the old source-route separator, `call%bbs`; that's accepted too.
 pub fn parse_wp_user(line: &str) -> Option<(String, String, i64)> {
@@ -119,6 +169,19 @@ mod tests {
         assert_eq!(u.email.as_deref(), Some("pat@example.org"));
         let empty = parse_user_line("q2xyz 1797774515 M20           -n -h -e CN").unwrap();
         assert_eq!((empty.name, empty.home_bbs, empty.email), (None, None, None));
+    }
+
+    #[test]
+    fn ftpusers() {
+        let u = parse_ftpuser_line("q1abc secret /home/jnos 0x0407f").unwrap();
+        assert_eq!((u.name.as_str(), u.perms), ("q1abc", 0x407f));
+        assert!(!format!("{u:?}").contains("secret"), "Debug never shows the password");
+        let t = parse_ftpuser_line("tcpperm * /pub 1024 #33792 #telnet login").unwrap();
+        assert_eq!(t.perms, 1024, "trailing comment fields ignored");
+        assert_eq!(parse_ftpuser_line("q2xyz pw"), None);
+        assert_eq!(roles_from_perms(0x407f), ("user,sysop".to_string(), true));
+        assert_eq!(roles_from_perms(24703), ("user,sysop,bbs".to_string(), true));
+        assert_eq!(roles_from_perms(33792 & !0x400 | 128), ("user,disabled".to_string(), false));
     }
 
     #[test]

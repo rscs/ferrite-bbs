@@ -9,8 +9,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+argon2 = "0.6.0"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 thiserror = "2.0.21"
+tokio = { version = "1.55.0", features = ["sync", "rt"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

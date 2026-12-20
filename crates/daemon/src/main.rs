@@ -252,7 +252,7 @@ fn import_jnos(dir: PathBuf, db: Option<PathBuf>, unread: bool) -> anyhow::Resul
         }
     };
     let mut store = ferrite_store::Store::open(&path)?;
-    let opts = ferrite_import::Options { mark_all_read: !unread };
+    let opts = ferrite_import::Options { mark_all_read: !unread, ..Default::default() };
     let report = ferrite_import::import_jnos(&dir, &mut store, &opts)?;
     print!("{report}");
     match &db {

@@ -1,0 +1,496 @@
+//! Queries for the mailbox (BBS, POP3, web): listing, reading, read state, kills,
+//! holds, moves, and accounts.
+
+use rusqlite::{OptionalExtension, Row, params};
+
+use crate::{AreaKind, Hold, RawMessage, Result, Store, Tx};
+
+/// One line of a message listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListEntry {
+    /// The message's number in this area (its UID).
+    pub uid: i64,
+    pub message_id: i64,
+    pub bid: Option<String>,
+    pub kind: Option<char>,
+    pub size: i64,
+    pub to_addr: Option<String>,
+    pub from_addr: Option<String>,
+    pub subject: Option<String>,
+    pub date_sent: Option<i64>,
+    pub received_at: Option<i64>,
+    /// The hold reason, if held.
+    pub held: Option<String>,
+    /// Whether the listing user has read it. Always false without a user.
+    pub read: bool,
+}
+
+/// An area as listed to a user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AreaSummary {
+    pub id: i64,
+    pub name: String,
+    pub description: Option<String>,
+    pub kind: AreaKind,
+    pub listed: bool,
+    pub messages: i64,
+    pub unread: i64,
+}
+
+/// A user account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct User {
+    pub id: i64,
+    pub login: String,
+    pub callsign: Option<String>,
+    pub name: Option<String>,
+    pub home_bbs: Option<String>,
+    pub email: Option<String>,
+    pub password_hash: Option<String>,
+    /// Comma-separated: user, sysop, bbs, disabled, no-send, no-read.
+    pub roles: String,
+    pub expert: bool,
+    pub last_login_at: Option<i64>,
+}
+
+impl User {
+    pub fn has_role(&self, role: &str) -> bool {
+        self.roles.split(',').any(|r| r.trim().eq_ignore_ascii_case(role))
+    }
+
+    pub fn is_sysop(&self) -> bool {
+        self.has_role("sysop")
+    }
+}
+
+impl AreaKind {
+    fn from_str(s: &str) -> Self {
+        match s {
+            "private" => Self::Private,
+            "hold" => Self::Hold,
+            _ => Self::Public,
+        }
+    }
+}
+
+const LIST_COLUMNS: &str = "ma.uid, m.id, m.bid, m.kind, length(m.raw), m.to_addr, m.from_addr,
+    m.subject, m.date_sent, m.received_at,
+    CASE WHEN ma.hold_reason IS NULL THEN NULL
+         WHEN ma.hold_reason = 'other' THEN COALESCE(ma.hold_detail, 'other')
+         ELSE ma.hold_reason END";
+
+/// SQL for "user ?1 has read the row in area ?2 with uid `ma.uid`".
+const IS_READ: &str = "(COALESCE((SELECT e.is_read FROM read_exceptions e
+        WHERE e.user_id = ?1 AND e.area_id = ma.area_id AND e.uid = ma.uid),
+     ma.uid <= COALESCE((SELECT r.high_water_uid FROM read_marks r
+        WHERE r.user_id = ?1 AND r.area_id = ma.area_id), 0)))";
+
+fn list_entry(r: &Row<'_>) -> rusqlite::Result<ListEntry> {
+    Ok(ListEntry {
+        uid: r.get(0)?,
+        message_id: r.get(1)?,
+        bid: r.get(2)?,
+        kind: r.get::<_, Option<String>>(3)?.and_then(|k| k.chars().next()),
+        size: r.get(4)?,
+        to_addr: r.get(5)?,
+        from_addr: r.get(6)?,
+        subject: r.get(7)?,
+        date_sent: r.get(8)?,
+        received_at: r.get(9)?,
+        held: r.get(10)?,
+        read: r.get::<_, Option<bool>>(11)?.unwrap_or(false),
+    })
+}
+
+fn user_row(r: &Row<'_>) -> rusqlite::Result<User> {
+    Ok(User {
+        id: r.get(0)?,
+        login: r.get(1)?,
+        callsign: r.get(2)?,
+        name: r.get(3)?,
+        home_bbs: r.get(4)?,
+        email: r.get(5)?,
+        password_hash: r.get(6)?,
+        roles: r.get(7)?,
+        expert: r.get(8)?,
+        last_login_at: r.get(9)?,
+    })
+}
+
+const USER_COLUMNS: &str =
+    "id, login, callsign, name, home_bbs, email, password_hash, roles, expert, last_login_at";
+
+impl Store {
+    /// The id of the area named `name` (without regard to case).
+    pub fn area_id(&self, name: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row("SELECT id FROM areas WHERE name = ?1", [name], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Every area with message and unread counts for `user_id`.
+    pub fn areas(&self, user_id: i64) -> Result<Vec<AreaSummary>> {
+        let sql = format!(
+            "SELECT a.id, a.name, a.description, a.kind, a.listed,
+                    COUNT(ma.uid),
+                    COALESCE(SUM(CASE WHEN ma.uid IS NOT NULL AND NOT {IS_READ} THEN 1 ELSE 0 END), 0)
+             FROM areas a LEFT JOIN message_areas ma ON ma.area_id = a.id AND ma.killed_at IS NULL
+             GROUP BY a.id ORDER BY a.name"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([user_id], |r| {
+            Ok(AreaSummary {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                description: r.get(2)?,
+                kind: AreaKind::from_str(&r.get::<_, String>(3)?),
+                listed: r.get(4)?,
+                messages: r.get(5)?,
+                unread: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The messages in an area, oldest first, excluding killed ones. Read state is
+    /// for `user_id` (0 for none).
+    pub fn list_area(&self, area_id: i64, user_id: i64) -> Result<Vec<ListEntry>> {
+        let sql = format!(
+            "SELECT {LIST_COLUMNS}, {IS_READ}
+             FROM message_areas ma JOIN messages m ON m.id = ma.message_id
+             WHERE ma.area_id = ?2 AND ma.killed_at IS NULL ORDER BY ma.uid"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![user_id, area_id], list_entry)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// One message by area and number, with its stored bytes.
+    pub fn read_message(
+        &self,
+        area_id: i64,
+        uid: i64,
+        user_id: i64,
+    ) -> Result<Option<(ListEntry, RawMessage)>> {
+        let sql = format!(
+            "SELECT {LIST_COLUMNS}, {IS_READ}, m.envelope, m.raw
+             FROM message_areas ma JOIN messages m ON m.id = ma.message_id
+             WHERE ma.area_id = ?2 AND ma.uid = ?3 AND ma.killed_at IS NULL"
+        );
+        Ok(self
+            .conn
+            .query_row(&sql, params![user_id, area_id, uid], |r| {
+                Ok((list_entry(r)?, RawMessage { envelope: r.get(12)?, raw: r.get(13)? }))
+            })
+            .optional()?)
+    }
+
+    pub fn user_by_login(&self, login: &str) -> Result<Option<User>> {
+        let sql = format!("SELECT {USER_COLUMNS} FROM users WHERE login = ?1");
+        Ok(self.conn.query_row(&sql, [login], user_row).optional()?)
+    }
+
+    pub fn users(&self) -> Result<Vec<User>> {
+        let mut stmt =
+            self.conn.prepare(&format!("SELECT {USER_COLUMNS} FROM users ORDER BY login"))?;
+        let rows = stmt.query_map([], user_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+impl Tx<'_> {
+    /// Marks one message read for a user. Advances the high-water mark when the
+    /// message is the next one in sequence, and records an exception otherwise.
+    pub fn mark_read(&self, user_id: i64, area_id: i64, uid: i64) -> Result<()> {
+        let hw: i64 = self
+            .tx
+            .query_row(
+                "SELECT high_water_uid FROM read_marks WHERE user_id = ?1 AND area_id = ?2",
+                params![user_id, area_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        if uid <= hw {
+            self.tx.execute(
+                "DELETE FROM read_exceptions WHERE user_id = ?1 AND area_id = ?2 AND uid = ?3",
+                params![user_id, area_id, uid],
+            )?;
+            return Ok(());
+        }
+        if uid == hw + 1 {
+            // Advance past this one and any run of already-read exceptions.
+            let mut new_hw = uid;
+            loop {
+                let next_read: Option<bool> = self
+                    .tx
+                    .query_row(
+                        "SELECT is_read FROM read_exceptions WHERE user_id = ?1 AND area_id = ?2 AND uid = ?3",
+                        params![user_id, area_id, new_hw + 1],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if next_read != Some(true) {
+                    break;
+                }
+                new_hw += 1;
+            }
+            self.tx.execute(
+                "DELETE FROM read_exceptions WHERE user_id = ?1 AND area_id = ?2 AND uid <= ?3",
+                params![user_id, area_id, new_hw],
+            )?;
+            self.tx.execute(
+                "INSERT INTO read_marks (user_id, area_id, high_water_uid) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (user_id, area_id) DO UPDATE SET high_water_uid = excluded.high_water_uid",
+                params![user_id, area_id, new_hw],
+            )?;
+            return Ok(());
+        }
+        self.tx.execute(
+            "INSERT INTO read_exceptions (user_id, area_id, uid, is_read) VALUES (?1, ?2, ?3, 1)
+             ON CONFLICT (user_id, area_id, uid) DO UPDATE SET is_read = 1",
+            params![user_id, area_id, uid],
+        )?;
+        Ok(())
+    }
+
+    /// Kills a message in one area. Returns false if there was no such message.
+    pub fn kill(&self, area_id: i64, uid: i64) -> Result<bool> {
+        Ok(self.tx.execute(
+            "UPDATE message_areas SET killed_at = CAST(strftime('%s', 'now') AS INTEGER)
+             WHERE area_id = ?1 AND uid = ?2 AND killed_at IS NULL",
+            params![area_id, uid],
+        )? == 1)
+    }
+
+    /// Holds a message in an area with a reason, or releases it (`None`).
+    pub fn set_hold(&self, area_id: i64, uid: i64, hold: Option<&Hold>) -> Result<bool> {
+        let (reason, detail) = match hold {
+            Some(h) => {
+                let (r, d) = h.columns();
+                (Some(r), d)
+            }
+            None => (None, None),
+        };
+        Ok(self.tx.execute(
+            "UPDATE message_areas SET hold_reason = ?3, hold_detail = ?4
+             WHERE area_id = ?1 AND uid = ?2 AND killed_at IS NULL",
+            params![area_id, uid, reason, detail],
+        )? == 1)
+    }
+
+    /// Releases every held message in an area whose hold reason is `reason`, or
+    /// every held message if `reason` is `None`. Returns how many.
+    pub fn release_all(&self, area_id: i64, reason: Option<&str>) -> Result<usize> {
+        Ok(self.tx.execute(
+            "UPDATE message_areas SET hold_reason = NULL, hold_detail = NULL
+             WHERE area_id = ?1 AND killed_at IS NULL AND hold_reason IS NOT NULL
+               AND (?2 IS NULL OR hold_reason = ?2)",
+            params![area_id, reason],
+        )?)
+    }
+
+    /// Copies a message into another area (`keep` true) or moves it there.
+    /// Returns its new number, or `None` if the source doesn't exist or the
+    /// target already has it.
+    pub fn copy_or_move(
+        &self,
+        from_area: i64,
+        uid: i64,
+        to_area: i64,
+        keep: bool,
+    ) -> Result<Option<i64>> {
+        let row: Option<(i64, Option<String>, Option<String>)> = self
+            .tx
+            .query_row(
+                "SELECT message_id, hold_reason, hold_detail FROM message_areas
+                 WHERE area_id = ?1 AND uid = ?2 AND killed_at IS NULL",
+                params![from_area, uid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((message_id, reason, detail)) = row else { return Ok(None) };
+        let already: bool = self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM message_areas WHERE message_id = ?1 AND area_id = ?2)",
+            params![message_id, to_area],
+            |r| r.get(0),
+        )?;
+        if already {
+            return Ok(None);
+        }
+        let hold = match reason.as_deref() {
+            None => None,
+            Some("age") => Some(Hold::Age),
+            Some("loop") => Some(Hold::Loop),
+            Some("rule") => Some(Hold::Rule),
+            Some("manual") => Some(Hold::Manual),
+            Some(_) => Some(Hold::Other(detail.unwrap_or_default())),
+        };
+        let new_uid = self.add_to_area(message_id, to_area, hold.as_ref())?;
+        if !keep {
+            self.tx.execute(
+                "DELETE FROM message_areas WHERE area_id = ?1 AND uid = ?2",
+                params![from_area, uid],
+            )?;
+        }
+        Ok(Some(new_uid))
+    }
+
+    /// The next value of a named counter, starting at 1.
+    pub fn next_counter(&self, name: &str) -> Result<i64> {
+        Ok(self.tx.query_row(
+            "INSERT INTO counters (name, value) VALUES (?1, 1)
+             ON CONFLICT (name) DO UPDATE SET value = value + 1 RETURNING value",
+            [name],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn set_password_hash(&self, user_id: i64, hash: &str) -> Result<()> {
+        self.tx
+            .execute("UPDATE users SET password_hash = ?2 WHERE id = ?1", params![user_id, hash])?;
+        Ok(())
+    }
+
+    pub fn set_roles(&self, user_id: i64, roles: &str) -> Result<()> {
+        self.tx.execute("UPDATE users SET roles = ?2 WHERE id = ?1", params![user_id, roles])?;
+        Ok(())
+    }
+
+    /// Updates the fields a user registers. `None` leaves a field unchanged.
+    pub fn update_profile(
+        &self,
+        user_id: i64,
+        name: Option<&str>,
+        home_bbs: Option<&str>,
+        email: Option<&str>,
+        expert: Option<bool>,
+    ) -> Result<()> {
+        self.tx.execute(
+            "UPDATE users SET name = COALESCE(?2, name), home_bbs = COALESCE(?3, home_bbs),
+                              email = COALESCE(?4, email), expert = COALESCE(?5, expert)
+             WHERE id = ?1",
+            params![user_id, name, home_bbs, email, expert],
+        )?;
+        Ok(())
+    }
+
+    pub fn touch_login(&self, user_id: i64, at: i64) -> Result<()> {
+        self.tx
+            .execute("UPDATE users SET last_login_at = ?2 WHERE id = ?1", params![user_id, at])?;
+        Ok(())
+    }
+
+    /// The id of the user with this login, creating a bare account if there is
+    /// none. Never changes an existing account.
+    pub fn ensure_user(&self, login: &str, callsign: Option<&str>) -> Result<i64> {
+        self.tx.execute(
+            "INSERT INTO users (login, callsign, created_at)
+             VALUES (?1, ?2, CAST(strftime('%s', 'now') AS INTEGER))
+             ON CONFLICT (login) DO NOTHING",
+            params![login, callsign],
+        )?;
+        Ok(self.tx.query_row("SELECT id FROM users WHERE login = ?1", [login], |r| r.get(0))?)
+    }
+
+    /// The id of the named area, if it exists.
+    pub fn find_area(&self, name: &str) -> Result<Option<i64>> {
+        Ok(self
+            .tx
+            .query_row("SELECT id FROM areas WHERE name = ?1", [name], |r| r.get(0))
+            .optional()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NewMessage, UserRecord};
+
+    fn setup() -> (Store, i64, i64) {
+        let mut s = Store::open_in_memory().unwrap();
+        let (user, area) = s
+            .transaction(|tx| {
+                let user =
+                    tx.upsert_user(&UserRecord { login: "Q1ABC".into(), ..Default::default() })?;
+                let area = tx.ensure_area("tech", Some("Technical"), AreaKind::Public, true)?;
+                for i in 1..=5 {
+                    let m = tx.insert_message(&NewMessage {
+                        bid: Some(format!("{i}_Q2XYZ")),
+                        kind: Some('B'),
+                        subject: Some(format!("message {i}")),
+                        raw: format!("Subject: message {i}\r\n\r\nbody\r\n").into_bytes(),
+                        origin: "test".into(),
+                        ..Default::default()
+                    })?;
+                    tx.add_to_area(m, area, if i == 5 { Some(&Hold::Age) } else { None })?;
+                }
+                Ok((user, area))
+            })
+            .unwrap();
+        (s, user, area)
+    }
+
+    fn read_uids(s: &Store, user: i64, area: i64) -> Vec<i64> {
+        s.list_area(area, user).unwrap().into_iter().filter(|e| e.read).map(|e| e.uid).collect()
+    }
+
+    #[test]
+    fn read_state_marks_and_exceptions() {
+        let (mut s, u, a) = setup();
+        assert!(read_uids(&s, u, a).is_empty());
+        s.transaction(|tx| tx.mark_read(u, a, 3)).unwrap();
+        assert_eq!(read_uids(&s, u, a), vec![3], "out of order: an exception");
+        s.transaction(|tx| tx.mark_read(u, a, 1)).unwrap();
+        s.transaction(|tx| tx.mark_read(u, a, 2)).unwrap();
+        // 1 and 2 advance the mark to 2, and absorb the exception for 3.
+        assert_eq!(read_uids(&s, u, a), vec![1, 2, 3]);
+        let summary = s.areas(u).unwrap();
+        assert_eq!((summary[0].messages, summary[0].unread), (5, 2));
+    }
+
+    #[test]
+    fn kill_hold_release_move_copy() {
+        let (mut s, u, a) = setup();
+        let list = s.list_area(a, u).unwrap();
+        assert_eq!(list[4].held.as_deref(), Some("age"));
+        s.transaction(|tx| {
+            assert!(tx.kill(a, 1)?);
+            assert!(!tx.kill(a, 1)?, "already killed");
+            assert!(tx.set_hold(a, 2, Some(&Hold::Manual))?);
+            assert_eq!(tx.release_all(a, Some("age"))?, 1);
+            let b = tx.ensure_area("hold", None, AreaKind::Hold, true)?;
+            assert_eq!(tx.copy_or_move(a, 3, b, true)?, Some(1));
+            assert_eq!(tx.copy_or_move(a, 3, b, true)?, None, "already there");
+            assert_eq!(tx.copy_or_move(a, 4, b, false)?, Some(2));
+            Ok(())
+        })
+        .unwrap();
+        let list = s.list_area(a, u).unwrap();
+        assert_eq!(list.iter().map(|e| e.uid).collect::<Vec<_>>(), vec![2, 3, 5]);
+        assert_eq!(list[0].held.as_deref(), Some("manual"));
+        assert_eq!(list[2].held, None, "released");
+        assert!(s.read_message(a, 1, u).unwrap().is_none(), "killed");
+        let (entry, raw) = s.read_message(a, 3, u).unwrap().unwrap();
+        assert_eq!(entry.subject.as_deref(), Some("message 3"));
+        assert!(raw.raw.starts_with(b"Subject: message 3"));
+    }
+
+    #[test]
+    fn counters_and_users() {
+        let (mut s, u, _) = setup();
+        s.transaction(|tx| {
+            assert_eq!(tx.next_counter("bid")?, 1);
+            assert_eq!(tx.next_counter("bid")?, 2);
+            tx.set_roles(u, "user,sysop")?;
+            tx.update_profile(u, Some("Pat"), Some("Q1ABC.#NYC.NY.USA.NOAM"), None, Some(true))?;
+            Ok(())
+        })
+        .unwrap();
+        let user = s.user_by_login("q1abc").unwrap().unwrap();
+        assert!(user.is_sysop() && user.expert);
+        assert_eq!(user.name.as_deref(), Some("Pat"));
+        assert_eq!(s.users().unwrap().len(), 1);
+    }
+}

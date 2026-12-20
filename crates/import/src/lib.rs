@@ -40,11 +40,13 @@ pub struct Options {
     /// Mark every imported message read for every imported user. JNOS's
     /// `users.dat` has no per-area read pointers to import.
     pub mark_all_read: bool,
+    /// Import `ftpusers` passwords, hashed with Argon2id.
+    pub import_passwords: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { mark_all_read: true }
+        Self { mark_all_read: true, import_passwords: true }
     }
 }
 
@@ -69,6 +71,14 @@ pub struct Report {
     pub undated: usize,
     pub history_entries: usize,
     pub users: usize,
+    /// Accounts from `ftpusers`, and how many got a password.
+    pub accounts: usize,
+    pub passwords: usize,
+    /// Accounts given the sysop role (`ftpusers` permission bit 64).
+    pub sysops: Vec<String>,
+    /// `ftpusers` default-permission templates (`tcpperm` and the like) and guest
+    /// entries, which aren't accounts.
+    pub templates: Vec<String>,
     pub wp_users: usize,
     pub wp_bbs: usize,
     /// Files seen but not imported, with the reason.
@@ -118,6 +128,7 @@ pub fn import_jnos(dir: &Path, store: &mut Store, opts: &Options) -> Result<Repo
     }
     let history = find(dir, "history").map(|p| read_text(&p)).transpose()?;
     let users = find(dir, "users.dat").map(|p| read_text(&p)).transpose()?;
+    let ftpusers = find(dir, "ftpusers").map(|p| read_text(&p)).transpose()?;
     let wp_users = find(dir, "wp/wpages").map(|p| read_text(&p)).transpose()?;
     let wp_bbs = find(dir, "wp/wpagebbs").map(|p| read_text(&p)).transpose()?;
 
@@ -179,6 +190,47 @@ pub fn import_jnos(dir: &Path, store: &mut Store, opts: &Options) -> Result<Repo
             user_ids.push(tx.upsert_user(&record)?);
             report.users += 1;
         }
+        for line in ftpusers.iter().flat_map(|t| t.lines()) {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some(u) = files::parse_ftpuser_line(line) else {
+                // Never echo the line: it holds a password.
+                report.warnings.push("ftpusers: an entry wasn't understood; skipped".into());
+                continue;
+            };
+            let lower = u.name.to_ascii_lowercase();
+            if lower.ends_with("perm") || matches!(lower.as_str(), "guest" | "anonymous" | "anon") {
+                report.templates.push(format!("{} ({:#x})", u.name, u.perms));
+                continue;
+            }
+            let callsign = u.name.parse::<Callsign>().ok().map(|c| c.to_string());
+            let login = callsign.clone().unwrap_or_else(|| u.name.clone());
+            let id = tx.ensure_user(&login, callsign.as_deref())?;
+            let (roles, expert) = files::roles_from_perms(u.perms);
+            tx.set_roles(id, &roles)?;
+            tx.update_profile(id, None, None, None, Some(expert))?;
+            if opts.import_passwords && !u.password.is_empty() && u.password != "*" {
+                match ferrite_store::auth::hash_password(&u.password) {
+                    Ok(hash) => {
+                        tx.set_password_hash(id, &hash)?;
+                        report.passwords += 1;
+                    }
+                    Err(e) => {
+                        report.warnings.push(format!("ftpusers: {login}: hashing failed: {e}"))
+                    }
+                }
+            }
+            if roles.split(',').any(|r| r == "sysop") {
+                report.sysops.push(login.clone());
+            }
+            if !user_ids.contains(&id) {
+                user_ids.push(id);
+            }
+            report.accounts += 1;
+        }
+
         if opts.mark_all_read {
             let areas = tx.area_ids()?;
             for &u in &user_ids {
@@ -331,8 +383,7 @@ fn same_envelope(tx: &ferrite_store::Tx<'_>, id: i64, envelope: &[u8]) -> Result
 /// for everything in the directory.
 fn note_unimported(dir: &Path, report: &mut Report) {
     let later: &[(&str, &str)] = &[
-        ("ftpusers", "accounts and passwords: imported with login support (M4)"),
-        ("popusers", "accounts and passwords: imported with login support (M4)"),
+        ("popusers", "POP3 accounts: not read; POP3 uses the same accounts as the BBS"),
         ("rewrite", "routing rules: translated by the rewrite translator (M3)"),
         ("alias", "routing aliases: translated by the rewrite translator (M3)"),
         ("forward.bbs", "forwarding table: translated in M3"),
@@ -429,6 +480,17 @@ impl fmt::Display for Report {
         writeln!(f, "undated       {}", self.undated)?;
         writeln!(f, "BID history   {} entries", self.history_entries)?;
         writeln!(f, "users         {}", self.users)?;
+        writeln!(f, "accounts      {} ({} with passwords, hashed)", self.accounts, self.passwords)?;
+        if !self.sysops.is_empty() {
+            writeln!(
+                f,
+                "SYSOP ROLE    {}  <- check these; from ftpusers permission bit 64",
+                self.sysops.join(", ")
+            )?;
+        }
+        if !self.templates.is_empty() {
+            writeln!(f, "not accounts  {}", self.templates.join(", "))?;
+        }
         writeln!(f, "white pages   {} users, {} BBSs", self.wp_users, self.wp_bbs)?;
         if !self.listed_without_file.is_empty() {
             writeln!(f, "listed in areas, no messages: {}", self.listed_without_file.join(", "))?;

@@ -108,4 +108,15 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         source     TEXT
     );
     "#,
+    // 2: mailbox support.
+    r#"
+    -- Named sequences, such as the local BID number.
+    CREATE TABLE counters (
+        name  TEXT PRIMARY KEY,
+        value INTEGER NOT NULL
+    );
+    -- Expert mode: short prompts, no menus.
+    ALTER TABLE users ADD COLUMN expert INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX message_areas_message ON message_areas (message_id);
+    "#,
 ];

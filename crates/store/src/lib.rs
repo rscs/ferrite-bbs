@@ -8,7 +8,13 @@
 //! This API is synchronous. Async services (from milestone M4) reach it through a
 //! dedicated writer thread rather than calling it on the async runtime.
 
+pub mod auth;
+mod handle;
+mod mailbox;
 mod schema;
+
+pub use handle::{StoreGone, StoreHandle};
+pub use mailbox::{AreaSummary, ListEntry, User};
 
 use std::path::Path;
 

@@ -77,6 +77,12 @@ fn fixture() -> tempfile::TempDir {
     write(dir, "wp/wpages", b"q3def@q1abc 1797710454    \nq4ghi%q5jkl 1797710444\n");
     write(dir, "wp/wpagebbs", b"Q2XYZ.#RICH.NY.USA.NOAM           1797713751    \n");
     write(dir, "rewrite", b"*@ww tech\n");
+    write(
+        dir,
+        "ftpusers",
+        b"# comment\ntcpperm * /pub 1024 #telnet login\nq1abc pw-one /home 0x0407f\n\
+          q2xyz pw-two /pub 24703\nq3def pw-three /pub 1\nguest * /pub 33792\n",
+    );
     d
 }
 
@@ -100,6 +106,16 @@ fn imports_a_jnos_directory() {
     assert_eq!(report.files_not_listed, vec!["misc", "q3def"]);
     assert_eq!(report.history_entries, 2);
     assert_eq!(report.users, 2);
+    assert_eq!((report.accounts, report.passwords), (3, 3));
+    assert_eq!(report.sysops, vec!["Q1ABC", "Q2XYZ"]);
+    assert_eq!(report.templates.len(), 2, "tcpperm and guest aren't accounts");
+    assert!(!shown.contains("pw-"), "passwords never appear in the report");
+    let q1 = store.user_by_login("q1abc").unwrap().unwrap();
+    assert!(ferrite_store::auth::verify_password(q1.password_hash.as_deref().unwrap(), "pw-one"));
+    assert_eq!(q1.name.as_deref(), Some("Pat"), "users.dat fields survive the ftpusers import");
+    assert!(q1.expert);
+    let q2 = store.user_by_login("Q2XYZ").unwrap().unwrap();
+    assert!(q2.has_role("bbs"));
     assert_eq!((report.wp_users, report.wp_bbs), (2, 1));
     assert!(report.warnings.iter().any(|w| w.contains("BID 1001_Q2XYZ already used")), "{shown}");
     assert!(report.not_imported.iter().any(|(f, _)| f.starts_with("rewrite")), "{shown}");
