@@ -544,6 +544,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrite-netrom"
+version = "0.1.0"
+dependencies = [
+ "ferrite-ax25",
+]
+
+[[package]]
 name = "ferrite-pop3"
 version = "0.1.0"
 dependencies = [

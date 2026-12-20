@@ -20,12 +20,14 @@ Cargo workspace; crates live in `crates/`:
 | `pop3` | `ferrite-pop3` | POP3 for a user's personal mailbox; deletions kill in the BBS. |
 | `aprs` | `ferrite-aprs` | APRS-IS client: login with filter, position (with ambiguity) and status beacons, rotated packet log, reconnect backoff. |
 | `web` | `ferrite-web` | axum web UI: login (BBS accounts, cookie sessions), areas, read, send, sysop hold queue (release/kill), `/health`. |
+| `ax25` | `ferrite-ax25` | AX.25 frames (address, control, PID, FCS) and the sans-IO connected-mode link (window, T1/N2, REJ, RNR). |
+| `axip` | `ferrite-axip` | AXIP (raw IP protocol 93) and AXUDP transports, plus the `axip-bridge` binary. |
+| `netrom` | `ferrite-netrom` | Sans-IO NET/ROM: NODES encode/decode, node table (quality, min quality, obsolescence, split horizon), L4 circuits. |
 | `fwd` | `ferrite-fwd` | BBS forwarding over any `Terminal`: SID, MBL/RLI ASCII both directions, R: lines, BID/loop/age checks. FBB B1/B2 not yet (unverifiable without captures). |
 | `import` | `ferrite-import` | JNOS importer (areas, history, users.dat, WP) with a byte-for-byte check of every area file. |
 | `daemon` | `ferrite-daemon` | Binary `ferrite-bbs`: `run`, `check-config`, `status`, `import-jnos`, `translate-jnos`, `route simulate`, `user`; the telnet listener; logging; admin socket or pipe; listener registry. |
 
-Later milestones add `ax25`, `axip`, `netrom`,
-`convers`, `aprs`, and `web`.
+Convers is the only planned crate not yet started.
 
 `packaging/` holds the example config and the systemd unit. The production target is
 Fedora x86-64 under systemd, running as an unprivileged user with
