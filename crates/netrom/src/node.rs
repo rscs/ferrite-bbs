@@ -27,6 +27,8 @@ pub struct Params {
     pub retries: u32,
     /// Largest L4 payload.
     pub max_info: usize,
+    /// Routes whose obsolescence count is below this aren't advertised.
+    pub min_obsolescence_broadcast: u8,
 }
 
 impl Default for Params {
@@ -40,6 +42,7 @@ impl Default for Params {
             timeout: Duration::from_secs(30),
             retries: 5,
             max_info: 236,
+            min_obsolescence_broadcast: 0,
         }
     }
 }
@@ -217,6 +220,9 @@ impl Node {
             .iter()
             .filter_map(|(dest, d)| {
                 let best = d.routes.first()?;
+                if best.obsolescence < self.params.min_obsolescence_broadcast {
+                    return None;
+                }
                 Some(NodesEntry {
                     dest: dest.clone(),
                     alias: d.alias.clone(),

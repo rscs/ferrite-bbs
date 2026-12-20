@@ -53,6 +53,41 @@ pub struct Config {
     /// AXIP/AXUDP ports, one per neighbor.
     #[serde(default)]
     pub axip: Vec<Axip>,
+    #[serde(default)]
+    pub wp: WhitePages,
+}
+
+/// White Pages: learning users' home BBSs, and telling partners about ours.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WhitePages {
+    /// BBSs to send our users' registrations to (JNOS `wp destinations`).
+    #[serde(default)]
+    pub destinations: Vec<String>,
+    /// Hours between updates (JNOS `wp update`). 0 sends none.
+    #[serde(default = "default_wp_update_hours")]
+    pub update_hours: u64,
+    /// Forget entries not refreshed in this many days (JNOS `wp age`).
+    #[serde(default = "default_wp_age_days")]
+    pub age_days: u64,
+}
+
+impl Default for WhitePages {
+    fn default() -> Self {
+        Self {
+            destinations: Vec::new(),
+            update_hours: default_wp_update_hours(),
+            age_days: default_wp_age_days(),
+        }
+    }
+}
+
+fn default_wp_update_hours() -> u64 {
+    12
+}
+
+fn default_wp_age_days() -> u64 {
+    180
 }
 
 /// A plain listener: addresses, and an optional access list overriding
@@ -526,6 +561,38 @@ pub struct NetRom {
     /// L4 window.
     #[serde(default = "default_nr_window")]
     pub window: u8,
+    /// Time-to-live on packets we originate (JNOS `netrom ttl`).
+    #[serde(default = "default_nr_ttl")]
+    pub ttl: u8,
+    /// Broadcasts a route survives unheard (JNOS `netrom obsoinit`).
+    #[serde(default = "default_obsolescence")]
+    pub obsolescence: u8,
+    /// Don't advertise routes whose count has fallen below this (JNOS
+    /// `netrom obsominbc`). 0 advertises everything.
+    #[serde(default)]
+    pub min_obsolescence_broadcast: u8,
+    /// L4 retransmission timeout, seconds (JNOS `netrom irtt`, in ms).
+    #[serde(default = "default_nr_timeout")]
+    pub timeout_seconds: u64,
+    /// L4 retries before giving up (JNOS `netrom retries`).
+    #[serde(default = "default_nr_retries")]
+    pub retries: u32,
+}
+
+fn default_nr_ttl() -> u8 {
+    16
+}
+
+fn default_obsolescence() -> u8 {
+    6
+}
+
+fn default_nr_timeout() -> u64 {
+    30
+}
+
+fn default_nr_retries() -> u32 {
+    5
 }
 
 fn default_port_quality() -> u8 {
@@ -569,6 +636,20 @@ pub struct Axip {
     pub maxframe: u8,
     #[serde(default = "default_paclen")]
     pub paclen: usize,
+    /// AX.25 retransmission timer, milliseconds (JNOS `ax25 irtt`).
+    #[serde(default = "default_t1_ms")]
+    pub t1_ms: u64,
+    /// AX.25 retries before the link is given up (JNOS `ax25 retries`).
+    #[serde(default = "default_ax25_retries")]
+    pub retries: u32,
+}
+
+fn default_t1_ms() -> u64 {
+    4000
+}
+
+fn default_ax25_retries() -> u32 {
+    10
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]

@@ -156,6 +156,21 @@ pub fn packet(call: &str, info: &str) -> String {
     format!("{call}>{TOCALL},TCPIP*:{info}")
 }
 
+/// The APRS-IS passcode for a callsign: the standard hash of the base call
+/// (SSID dropped, upper case), as APRS software computes it when none is
+/// configured. The server's `# logresp` says whether it was accepted.
+pub fn passcode(call: &str) -> i32 {
+    let base = call.split('-').next().unwrap_or(call).to_ascii_uppercase();
+    let mut hash: u16 = 0x73e2;
+    for pair in base.as_bytes().chunks(2) {
+        hash ^= u16::from(pair[0]) << 8;
+        if let Some(&b) = pair.get(1) {
+            hash ^= u16::from(b);
+        }
+    }
+    i32::from(hash & 0x7fff)
+}
+
 /// The login line.
 pub fn login_line(call: &str, passcode: i32, filter: Option<&str>) -> String {
     let mut l =
@@ -281,6 +296,13 @@ mod tests {
         assert_eq!(format_position(91.0, 0.0, 0), None);
         // Rounding up to 60 minutes carries into the degrees.
         assert_eq!(format_position(40.99999, 0.0, 0).unwrap().0, "4100.00N");
+    }
+
+    #[test]
+    fn passcode_hash() {
+        // The widely published example: N0CALL logs in with 13023.
+        assert_eq!(passcode("N0CALL"), 13023);
+        assert_eq!(passcode("n0call-4"), 13023, "SSID and case don't matter");
     }
 
     #[test]

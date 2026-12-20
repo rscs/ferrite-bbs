@@ -4,6 +4,7 @@
 pub mod admin;
 pub mod finger;
 pub mod forward;
+pub mod jnos_config;
 pub mod listen;
 pub mod logging;
 pub mod node;
@@ -106,12 +107,9 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
     if config.aprs.server.is_some() {
         let call =
             config.aprs.callsign.clone().unwrap_or_else(|| config.station.callsign.to_string());
-        let passcode = loaded.secrets.aprs_passcode.map_or(-1, i32::from);
-        if passcode < 0 {
-            tracing::warn!(
-                "aprs: no aprs_passcode in the secrets file; logging in receive-only, no beacons"
-            );
-        }
+        // Like JNOS: without a configured passcode, compute it from the call.
+        let passcode =
+            loaded.secrets.aprs_passcode.map_or_else(|| ferrite_aprs::passcode(&call), i32::from);
         tokio::spawn(ferrite_aprs::run(config.aprs.clone(), call, passcode, stop_rx.clone()));
     }
 

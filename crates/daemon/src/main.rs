@@ -61,6 +61,17 @@ enum Command {
         #[arg(long)]
         callsign: Option<String>,
     },
+    /// Write a starting ferrite.toml (and secrets.toml) from a JNOS autoexec.nos.
+    ConvertJnosConfig {
+        /// The JNOS directory, or the autoexec.nos file itself.
+        source: PathBuf,
+        /// The config file to write. Refuses to overwrite.
+        #[arg(long, short)]
+        output: PathBuf,
+        /// Where secrets go. Defaults to secrets.toml next to the output.
+        #[arg(long)]
+        secrets: Option<PathBuf>,
+    },
     /// Routing tools.
     Route {
         #[command(subcommand)]
@@ -143,6 +154,9 @@ fn main() -> ExitCode {
                 .map(|()| ExitCode::SUCCESS)
         }
         Command::Route { command } => route(&config_path, command),
+        Command::ConvertJnosConfig { source, output, secrets } => {
+            convert_jnos_config(source, output, secrets)
+        }
         Command::User { command, db } => user(&config_path, db, command),
     };
     match result {
@@ -252,6 +266,48 @@ fn user(
         UserCommand::Roles { call, roles } => user_cmd::set_roles(&db, &call, &roles)?,
         UserCommand::List => user_cmd::list(&db)?,
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn convert_jnos_config(
+    source: PathBuf,
+    output: PathBuf,
+    secrets: Option<PathBuf>,
+) -> anyhow::Result<ExitCode> {
+    let autoexec = if source.is_dir() { source.join("autoexec.nos") } else { source };
+    let text =
+        std::fs::read(&autoexec).map_err(|e| anyhow::anyhow!("{}: {e}", autoexec.display()))?;
+    let text: String = match String::from_utf8(text) {
+        Ok(s) => s,
+        Err(e) => e.into_bytes().iter().map(|&b| char::from(b)).collect(),
+    };
+    let conv = ferrite_daemon::jnos_config::convert(&text);
+    let secrets_path = secrets.unwrap_or_else(|| output.with_file_name("secrets.toml"));
+    if output.exists() {
+        anyhow::bail!("{} already exists; choose a new file", output.display());
+    }
+    if conv.secrets.is_some() && secrets_path.exists() {
+        anyhow::bail!("{} already exists; choose another with --secrets", secrets_path.display());
+    }
+    std::fs::write(&output, &conv.config)?;
+    if let Some(sec) = &conv.secrets {
+        std::fs::write(&secrets_path, sec)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&secrets_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    // Prove it loads (syntax, schema, and the secrets file).
+    match ferrite_config::load(&output) {
+        Ok(_) => {}
+        Err(e) => anyhow::bail!("the converted config doesn't load: {e}"),
+    }
+    println!("written to {}", output.display());
+    if conv.secrets.is_some() {
+        println!("secrets written to {} (keep it private)", secrets_path.display());
+    }
+    println!("{} review notes at the top of the file", conv.notes.len());
     Ok(ExitCode::SUCCESS)
 }
 

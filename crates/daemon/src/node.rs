@@ -168,6 +168,11 @@ pub async fn start(
         port_quality: nr.port_quality,
         min_quality: nr.min_quality,
         window: nr.window.clamp(1, 127),
+        ttl: nr.ttl.max(1),
+        obsolescence: nr.obsolescence.max(1),
+        min_obsolescence_broadcast: nr.min_obsolescence_broadcast,
+        timeout: Duration::from_secs(nr.timeout_seconds.max(1)),
+        retries: nr.retries.max(1),
         ..Default::default()
     };
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
@@ -206,7 +211,8 @@ pub async fn start(
             LinkParams {
                 window: p.maxframe.clamp(1, 7),
                 paclen: p.paclen.max(32),
-                ..Default::default()
+                t1: Duration::from_millis(p.t1_ms.max(100)),
+                n2: p.retries.max(1),
             },
         );
         let alias = p.neighbor_alias.clone().unwrap_or_default();
