@@ -289,6 +289,11 @@ impl Tx<'_> {
             .optional()?)
     }
 
+    /// A message's stored envelope (mailbox separator line), if it has one.
+    pub fn message_envelope(&self, id: i64) -> Result<Option<Vec<u8>>> {
+        Ok(self.tx.query_row("SELECT envelope FROM messages WHERE id = ?1", [id], |r| r.get(0))?)
+    }
+
     /// Places a message in an area with the area's next UID, and returns the UID.
     pub fn add_to_area(&self, message_id: i64, area_id: i64, hold: Option<&Hold>) -> Result<i64> {
         let uid: i64 = self.tx.query_row(

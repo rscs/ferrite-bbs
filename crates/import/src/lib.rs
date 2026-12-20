@@ -1,0 +1,434 @@
+//! Importer for a JNOS installation: message areas, BID history, users, and
+//! White Pages.
+//!
+//! Everything is imported in one transaction, so a failed import leaves the store
+//! unchanged. The report lists what was imported, what was skipped and why, and
+//! the result of a byte-for-byte check: every area file is rebuilt from the store
+//! and compared with the original.
+//!
+//! The importer only reads the JNOS directory. A dry run imports into a scratch
+//! database.
+
+mod files;
+mod headers;
+mod mbox;
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use ferrite_core::{Bid, Callsign};
+use ferrite_store::{AreaCount, AreaKind, Hold, NewMessage, Store, StoreError, UserRecord};
+
+pub use headers::{Headers, parse_date};
+
+/// The `origin` recorded on imported messages.
+pub const ORIGIN: &str = "import:jnos";
+
+#[derive(Debug, thiserror::Error)]
+pub enum ImportError {
+    #[error("{}: {source}", path.display())]
+    Io { path: PathBuf, source: std::io::Error },
+    #[error("{0}")]
+    Store(#[from] StoreError),
+    #[error("{}: no mail directory found (looked for mail/ and spool/mail/)", .0.display())]
+    NoMailDir(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Mark every imported message read for every imported user. JNOS's
+    /// `users.dat` has no per-area read pointers to import.
+    pub mark_all_read: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { mark_all_read: true }
+    }
+}
+
+/// What an import did.
+#[derive(Debug, Clone, Default)]
+pub struct Report {
+    pub source: PathBuf,
+    pub areas: Vec<AreaCount>,
+    pub listed_without_file: Vec<String>,
+    pub files_not_listed: Vec<String>,
+    pub messages: usize,
+    pub by_type: BTreeMap<String, usize>,
+    pub holds: BTreeMap<String, usize>,
+    pub with_bid: usize,
+    pub without_bid: usize,
+    /// The same message (same BID and bytes) found in more than one area file,
+    /// stored once and placed in each area.
+    pub cross_posted: usize,
+    /// Messages whose BID was already taken by different bytes. They're imported
+    /// without a BID so nothing is lost; see `warnings`.
+    pub bid_conflicts: usize,
+    pub undated: usize,
+    pub history_entries: usize,
+    pub users: usize,
+    pub wp_users: usize,
+    pub wp_bbs: usize,
+    /// Files seen but not imported, with the reason.
+    pub not_imported: Vec<(String, String)>,
+    pub warnings: Vec<String>,
+    /// Area files rebuilt from the store and found identical to the original.
+    pub verified_files: usize,
+    /// Area files whose rebuilt bytes differ from the original.
+    pub verify_failures: Vec<String>,
+}
+
+/// Imports the JNOS installation at `dir` into `store`.
+pub fn import_jnos(dir: &Path, store: &mut Store, opts: &Options) -> Result<Report, ImportError> {
+    let mut report = Report { source: dir.to_path_buf(), ..Default::default() };
+    let mail_dir = find(dir, "mail").ok_or_else(|| ImportError::NoMailDir(dir.into()))?;
+
+    let listed = match find(dir, "areas") {
+        Some(p) => files::parse_areas(&read_text(&p)?),
+        None => {
+            report.warnings.push("no areas file; every area is imported as unlisted".into());
+            Vec::new()
+        }
+    };
+    let listed_names: HashSet<&str> = listed.iter().map(|a| a.name.as_str()).collect();
+
+    // Area files, in name order so imports are repeatable.
+    let mut area_files = Vec::new();
+    for entry in std::fs::read_dir(&mail_dir).map_err(|e| io(&mail_dir, e))? {
+        let path = entry.map_err(|e| io(&mail_dir, e))?.path();
+        let name = file_name(&path);
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("txt") => area_files.push(path),
+            Some("inf") if std::fs::metadata(&path).is_ok_and(|m| m.len() == 0) => {}
+            _ => report.not_imported.push((format!("mail/{name}"), "not an area file".into())),
+        }
+    }
+    area_files.sort();
+    let file_areas: HashSet<String> = area_files.iter().map(|p| stem(p)).collect();
+    report.listed_without_file =
+        listed.iter().filter(|a| !file_areas.contains(&a.name)).map(|a| a.name.clone()).collect();
+    report.files_not_listed =
+        area_files.iter().map(|p| stem(p)).filter(|s| !listed_names.contains(s.as_str())).collect();
+
+    let mut file_bytes = Vec::new();
+    for p in &area_files {
+        file_bytes.push((stem(p), std::fs::read(p).map_err(|e| io(p, e))?));
+    }
+    let history = find(dir, "history").map(|p| read_text(&p)).transpose()?;
+    let users = find(dir, "users.dat").map(|p| read_text(&p)).transpose()?;
+    let wp_users = find(dir, "wp/wpages").map(|p| read_text(&p)).transpose()?;
+    let wp_bbs = find(dir, "wp/wpagebbs").map(|p| read_text(&p)).transpose()?;
+
+    store.transaction(|tx| {
+        for a in &listed {
+            tx.ensure_area(&a.name, a.description.as_deref(), AreaKind::Public, true)?;
+        }
+
+        for (area, bytes) in &file_bytes {
+            let kind = if !listed_names.contains(area.as_str()) && Callsign::looks_like(area) {
+                AreaKind::Private
+            } else {
+                AreaKind::Public
+            };
+            let area_id = tx.ensure_area(area, None, kind, false)?;
+            let splits = mbox::split(bytes);
+            if !splits.preamble.is_empty() {
+                report.warnings.push(format!(
+                    "mail/{area}.txt: {} bytes before the first message were not imported",
+                    splits.preamble.len()
+                ));
+            }
+            let mut bids_in_this_area = HashSet::new();
+            for m in &splits.messages {
+                import_message(tx, &mut report, area, area_id, m, &mut bids_in_this_area)?;
+            }
+        }
+
+        if let Some(text) = &history {
+            for (n, line) in text.lines().enumerate() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                match files::parse_history_line(line) {
+                    Some((bid, at)) => {
+                        tx.record_bid(&bid.to_ascii_uppercase(), at, "jnos:history")?;
+                        report.history_entries += 1;
+                    }
+                    None => report.warnings.push(format!("history:{}: not understood", n + 1)),
+                }
+            }
+        } else {
+            report.warnings.push("no history file; BID history starts empty".into());
+        }
+
+        let mut user_ids = Vec::new();
+        for line in users.iter().flat_map(|t| t.lines()).filter(|l| !l.trim().is_empty()) {
+            let Some(u) = files::parse_user_line(line) else { continue };
+            let callsign = u.login.parse::<Callsign>().ok().map(|c| c.to_string());
+            let record = UserRecord {
+                login: callsign.clone().unwrap_or_else(|| u.login.clone()),
+                callsign,
+                name: u.name,
+                home_bbs: u.home_bbs.map(|h| h.to_ascii_uppercase()),
+                email: u.email,
+                last_login_at: u.last_login,
+                imported_extra: Some(format!("jnos users.dat: {}", line.trim_end())),
+            };
+            user_ids.push(tx.upsert_user(&record)?);
+            report.users += 1;
+        }
+        if opts.mark_all_read {
+            let areas = tx.area_ids()?;
+            for &u in &user_ids {
+                for &a in &areas {
+                    tx.mark_area_read(u, a)?;
+                }
+            }
+        }
+
+        for line in wp_users.iter().flat_map(|t| t.lines()).filter(|l| !l.trim().is_empty()) {
+            match files::parse_wp_user(line) {
+                Some((call, bbs, at)) => {
+                    tx.upsert_wp_user(&call, &bbs, at, "jnos:wpages")?;
+                    report.wp_users += 1;
+                }
+                None => report.warnings.push(format!("wp/wpages: not understood: {line}")),
+            }
+        }
+        for line in wp_bbs.iter().flat_map(|t| t.lines()).filter(|l| !l.trim().is_empty()) {
+            match files::parse_wp_bbs(line) {
+                Some((call, hierarchy, at)) => {
+                    tx.upsert_wp_bbs(&call, &hierarchy, at, "jnos:wpagebbs")?;
+                    report.wp_bbs += 1;
+                }
+                None => report.warnings.push(format!("wp/wpagebbs: not understood: {line}")),
+            }
+        }
+        Ok(())
+    })?;
+
+    note_unimported(dir, &mut report);
+
+    // Rebuild every area file from the store and compare.
+    for (area, bytes) in &file_bytes {
+        let preamble = mbox::split(bytes).preamble.len();
+        let mut rebuilt = Vec::with_capacity(bytes.len());
+        for m in store.area_messages_raw(area)? {
+            rebuilt.extend_from_slice(m.envelope.as_deref().unwrap_or_default());
+            rebuilt.extend_from_slice(&m.raw);
+        }
+        if rebuilt == bytes[preamble..] {
+            report.verified_files += 1;
+        } else {
+            report.verify_failures.push(format!("mail/{area}.txt"));
+        }
+    }
+
+    report.areas = store.area_counts()?;
+    Ok(report)
+}
+
+fn import_message(
+    tx: &ferrite_store::Tx<'_>,
+    report: &mut Report,
+    area: &str,
+    area_id: i64,
+    m: &mbox::Split<'_>,
+    bids_in_this_area: &mut HashSet<String>,
+) -> Result<(), StoreError> {
+    let h = Headers::parse(m.raw);
+    let kind =
+        h.get("X-BBS-Msg-Type").and_then(|t| t.chars().next()).map(|c| c.to_ascii_uppercase());
+    *report.by_type.entry(kind.map_or("none".into(), String::from)).or_default() += 1;
+    report.messages += 1;
+
+    let hold = h.get("X-BBS-Hold").map(|v| match v.to_ascii_lowercase().as_str() {
+        "age" => Hold::Age,
+        "loop" => Hold::Loop,
+        _ => Hold::Other(v.to_string()),
+    });
+    if let Some(v) = h.get("X-BBS-Hold") {
+        *report.holds.entry(v.to_string()).or_default() += 1;
+    }
+
+    let mut bid = match h.get("Message-Id").and_then(headers::bid_from_message_id) {
+        Some(b) => match b.parse::<Bid>() {
+            Ok(b) => Some(b.to_string()),
+            Err(e) => {
+                report.warnings.push(format!("mail/{area}.txt: BID {b:?} ignored: {e}"));
+                None
+            }
+        },
+        None => None,
+    };
+
+    let date_sent_raw = h.get("Date").map(String::from);
+    let date_sent = date_sent_raw.as_deref().and_then(parse_date).map(|t| t.as_second());
+    if date_sent.is_none() {
+        report.undated += 1;
+    }
+    let received_at = h
+        .get("Received")
+        .and_then(|r| r.rsplit_once(';'))
+        .and_then(|(_, d)| parse_date(d))
+        .map(|t| t.as_second());
+
+    // The same message in two area files is one message in two areas. Anything
+    // else that reuses a BID is kept, without the BID, and reported.
+    if let Some(b) = &bid
+        && let Some((existing, raw)) = tx.message_by_bid(b)?
+    {
+        let same_area = bids_in_this_area.contains(b);
+        if raw == m.raw && !same_area && same_envelope(tx, existing, m.envelope)? {
+            tx.add_to_area(existing, area_id, hold.as_ref())?;
+            bids_in_this_area.insert(b.clone());
+            report.cross_posted += 1;
+            report.with_bid += 1;
+            return Ok(());
+        }
+        report.bid_conflicts += 1;
+        report.warnings.push(format!(
+            "mail/{area}.txt: BID {b} already used by a different message; imported without a BID"
+        ));
+        bid = None;
+    }
+    if bid.is_some() {
+        report.with_bid += 1;
+    } else {
+        report.without_bid += 1;
+    }
+
+    let id = tx.insert_message(&NewMessage {
+        bid: bid.clone(),
+        kind,
+        to_addr: h.get("To").map(String::from),
+        from_addr: h.get("From").map(String::from),
+        subject: h.get("Subject").map(String::from),
+        date_sent,
+        date_sent_raw,
+        received_at,
+        envelope: Some(m.envelope.to_vec()),
+        raw: m.raw.to_vec(),
+        origin: ORIGIN.into(),
+    })?;
+    tx.add_to_area(id, area_id, hold.as_ref())?;
+    if let Some(b) = bid {
+        let seen = received_at.or(date_sent).unwrap_or_else(|| jiff::Timestamp::now().as_second());
+        tx.record_bid(&b, seen, ORIGIN)?;
+        bids_in_this_area.insert(b);
+    }
+    Ok(())
+}
+
+fn same_envelope(tx: &ferrite_store::Tx<'_>, id: i64, envelope: &[u8]) -> Result<bool, StoreError> {
+    Ok(tx.message_envelope(id)?.as_deref() == Some(envelope))
+}
+
+/// Records the JNOS files this milestone doesn't import, so the report accounts
+/// for everything in the directory.
+fn note_unimported(dir: &Path, report: &mut Report) {
+    let later: &[(&str, &str)] = &[
+        ("ftpusers", "accounts and passwords: imported with login support (M4)"),
+        ("popusers", "accounts and passwords: imported with login support (M4)"),
+        ("rewrite", "routing rules: translated by the rewrite translator (M3)"),
+        ("alias", "routing aliases: translated by the rewrite translator (M3)"),
+        ("forward.bbs", "forwarding table: translated in M3"),
+        ("autoexec.nos", "station configuration: used to write the new config by hand"),
+        ("wp/wpages.tmp", "temporary file"),
+        ("wp/update.wp", "outgoing WP updates not yet sent"),
+    ];
+    for (name, reason) in later {
+        if let Some(p) = find(dir, name) {
+            let lines = std::fs::read(&p).map(|b| b.split(|&c| c == b'\n').count()).unwrap_or(0);
+            report.not_imported.push((format!("{name} ({lines} lines)"), (*reason).into()));
+        }
+    }
+}
+
+/// A file in the JNOS directory: at the top level, or under `spool/`.
+fn find(dir: &Path, name: &str) -> Option<PathBuf> {
+    [dir.join(name), dir.join("spool").join(name)].into_iter().find(|p| p.exists())
+}
+
+fn read_text(path: &Path) -> Result<String, ImportError> {
+    let bytes = std::fs::read(path).map_err(|e| io(path, e))?;
+    Ok(headers::decode(&bytes))
+}
+
+fn io(path: &Path, source: std::io::Error) -> ImportError {
+    ImportError::Io { path: path.into(), source }
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn stem(p: &Path) -> String {
+    p.file_stem().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
+}
+
+impl fmt::Display for Report {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "Import from {}", self.source.display())?;
+        writeln!(f)?;
+        writeln!(f, "  {:<12} {:>8} {:>6}  listed", "area", "messages", "held")?;
+        for a in &self.areas {
+            let listed = if a.listed { "yes" } else { "no" };
+            writeln!(f, "  {:<12} {:>8} {:>6}  {listed}", a.name, a.messages, a.held)?;
+        }
+        writeln!(f)?;
+        let join = |m: &BTreeMap<String, usize>| {
+            m.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ")
+        };
+        writeln!(f, "messages      {} ({})", self.messages, join(&self.by_type))?;
+        writeln!(
+            f,
+            "held          {}",
+            if self.holds.is_empty() { "none".into() } else { join(&self.holds) }
+        )?;
+        writeln!(f, "BIDs          {} with, {} without", self.with_bid, self.without_bid)?;
+        writeln!(f, "cross-posted  {}", self.cross_posted)?;
+        writeln!(f, "BID conflicts {}", self.bid_conflicts)?;
+        writeln!(f, "undated       {}", self.undated)?;
+        writeln!(f, "BID history   {} entries", self.history_entries)?;
+        writeln!(f, "users         {}", self.users)?;
+        writeln!(f, "white pages   {} users, {} BBSs", self.wp_users, self.wp_bbs)?;
+        if !self.listed_without_file.is_empty() {
+            writeln!(f, "listed in areas, no messages: {}", self.listed_without_file.join(", "))?;
+        }
+        if !self.files_not_listed.is_empty() {
+            writeln!(f, "messages, not listed in areas: {}", self.files_not_listed.join(", "))?;
+        }
+        if !self.not_imported.is_empty() {
+            writeln!(f)?;
+            writeln!(f, "not imported:")?;
+            for (file, why) in &self.not_imported {
+                writeln!(f, "  {file}: {why}")?;
+            }
+        }
+        if !self.warnings.is_empty() {
+            writeln!(f)?;
+            writeln!(f, "warnings ({}):", self.warnings.len())?;
+            for w in self.warnings.iter().take(50) {
+                writeln!(f, "  {w}")?;
+            }
+            if self.warnings.len() > 50 {
+                writeln!(f, "  ... and {} more", self.warnings.len() - 50)?;
+            }
+        }
+        writeln!(f)?;
+        if self.verify_failures.is_empty() {
+            writeln!(f, "byte-for-byte check: all {} area files identical", self.verified_files)
+        } else {
+            writeln!(
+                f,
+                "byte-for-byte check: {} identical, {} DIFFERENT: {}",
+                self.verified_files,
+                self.verify_failures.len(),
+                self.verify_failures.join(", ")
+            )
+        }
+    }
+}

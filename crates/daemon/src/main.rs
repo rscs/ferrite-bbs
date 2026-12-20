@@ -34,6 +34,21 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Import a JNOS installation's messages, BID history, users, and White Pages.
+    ///
+    /// Without --db this is a dry run: it imports into a scratch database, prints
+    /// the report, and deletes the database. The JNOS directory is only read.
+    ImportJnos {
+        /// The JNOS directory (containing mail/ or spool/mail/).
+        dir: PathBuf,
+        /// Keep the result in this new database file. Refuses to overwrite an
+        /// existing file.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Leave imported messages unread (the default marks them read).
+        #[arg(long)]
+        unread: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -43,6 +58,7 @@ fn main() -> ExitCode {
         Command::Run => run(config_path),
         Command::CheckConfig => check_config(config_path),
         Command::Status { socket, json } => status(config_path, socket, json),
+        Command::ImportJnos { dir, db, unread } => import_jnos(dir, db, unread),
     };
     match result {
         Ok(code) => code,
@@ -104,6 +120,27 @@ fn status(config_path: PathBuf, socket: Option<PathBuf>, json: bool) -> anyhow::
             Ok(ExitCode::FAILURE)
         }
     }
+}
+
+fn import_jnos(dir: PathBuf, db: Option<PathBuf>, unread: bool) -> anyhow::Result<ExitCode> {
+    let scratch;
+    let path = match &db {
+        Some(p) if p.exists() => anyhow::bail!("{} already exists; choose a new file", p.display()),
+        Some(p) => p.clone(),
+        None => {
+            scratch = tempfile::tempdir()?;
+            scratch.path().join("dry-run.db")
+        }
+    };
+    let mut store = ferrite_store::Store::open(&path)?;
+    let opts = ferrite_import::Options { mark_all_read: !unread };
+    let report = ferrite_import::import_jnos(&dir, &mut store, &opts)?;
+    print!("{report}");
+    match &db {
+        Some(p) => println!("\nwritten to {}", p.display()),
+        None => println!("\ndry run: nothing kept"),
+    }
+    Ok(if report.verify_failures.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 fn print_status(r: &StatusReport) {

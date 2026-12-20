@@ -1,0 +1,18 @@
+[package]
+name = "ferrite-import"
+description = "Importer for JNOS spool and account files"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ferrite-core.workspace = true
+ferrite-store.workspace = true
+jiff = "1.1.1"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -201,6 +201,8 @@ dependencies = [
  "clap",
  "ferrite-config",
  "ferrite-core",
+ "ferrite-import",
+ "ferrite-store",
  "jiff",
  "serde",
  "serde_json",
@@ -209,6 +211,17 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "ferrite-import"
+version = "0.1.0"
+dependencies = [
+ "ferrite-core",
+ "ferrite-store",
+ "jiff",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]
