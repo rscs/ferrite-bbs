@@ -19,3 +19,4 @@ all = { level = "warn", priority = -1 }
 [workspace.dependencies]
 ferrite-core = { path = "crates/core" }
 ferrite-config = { path = "crates/config" }
+ferrite-store = { path = "crates/store" }

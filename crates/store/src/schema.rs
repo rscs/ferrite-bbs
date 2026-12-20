@@ -1,0 +1,111 @@
+//! Schema migrations, applied in order and tracked with `PRAGMA user_version`.
+//!
+//! Never edit a migration that has shipped. Add a new one.
+
+pub(crate) const MIGRATIONS: &[&str] = &[
+    // 1: initial schema.
+    r#"
+    CREATE TABLE users (
+        id             INTEGER PRIMARY KEY,
+        -- Normalized login (upper case for callsigns), unique without regard to case.
+        login          TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        callsign       TEXT,
+        name           TEXT,
+        -- Hierarchical home BBS address, as registered.
+        home_bbs       TEXT,
+        email          TEXT,
+        -- Argon2id PHC string; NULL until a password is set or imported.
+        password_hash  TEXT,
+        -- Comma-separated roles: user, sysop, bbs.
+        roles          TEXT NOT NULL DEFAULT 'user',
+        created_at     INTEGER NOT NULL,
+        last_login_at  INTEGER,
+        -- Fields from the source system this version doesn't interpret, verbatim.
+        imported_extra TEXT
+    );
+
+    CREATE TABLE areas (
+        id           INTEGER PRIMARY KEY,
+        name         TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        description  TEXT,
+        kind         TEXT NOT NULL CHECK (kind IN ('public', 'private', 'hold')),
+        -- Shown in the area list. Areas that exist only as message files aren't.
+        listed       INTEGER NOT NULL DEFAULT 1,
+        -- IMAP-style UIDs: strictly increasing within an area, never reused.
+        uid_validity INTEGER NOT NULL,
+        next_uid     INTEGER NOT NULL DEFAULT 1
+    );
+
+    -- One row per message, however many areas or mailboxes it is in. Immutable
+    -- except for administrative fields.
+    CREATE TABLE messages (
+        id            INTEGER PRIMARY KEY,
+        bid           TEXT,
+        kind          TEXT CHECK (kind IN ('P', 'B', 'T')),
+        to_addr       TEXT,
+        from_addr     TEXT,
+        subject       TEXT,
+        date_sent     INTEGER,
+        date_sent_raw TEXT,
+        received_at   INTEGER,
+        -- The source's mailbox separator line (mbox "From "), byte for byte.
+        envelope      BLOB,
+        -- Headers and body exactly as received. Never re-encoded.
+        raw           BLOB NOT NULL,
+        -- Where it came from, e.g. "import:jnos".
+        origin        TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX messages_bid ON messages (bid) WHERE bid IS NOT NULL;
+
+    -- A message's presence in one area or mailbox. Holds and kills live here, so
+    -- one recipient killing a message doesn't kill it for the others.
+    CREATE TABLE message_areas (
+        message_id  INTEGER NOT NULL REFERENCES messages (id),
+        area_id     INTEGER NOT NULL REFERENCES areas (id),
+        uid         INTEGER NOT NULL,
+        hold_reason TEXT CHECK (hold_reason IN ('age', 'loop', 'rule', 'manual', 'other')),
+        -- The source's wording, when it isn't one of the reasons above.
+        hold_detail TEXT,
+        killed_at   INTEGER,
+        PRIMARY KEY (area_id, uid),
+        UNIQUE (message_id, area_id)
+    );
+
+    -- Read state: everything at or below the high-water UID is read, except
+    -- exceptions marked unread; above it, exceptions marked read.
+    CREATE TABLE read_marks (
+        user_id        INTEGER NOT NULL REFERENCES users (id),
+        area_id        INTEGER NOT NULL REFERENCES areas (id),
+        high_water_uid INTEGER NOT NULL,
+        PRIMARY KEY (user_id, area_id)
+    );
+    CREATE TABLE read_exceptions (
+        user_id INTEGER NOT NULL REFERENCES users (id),
+        area_id INTEGER NOT NULL REFERENCES areas (id),
+        uid     INTEGER NOT NULL,
+        is_read INTEGER NOT NULL,
+        PRIMARY KEY (user_id, area_id, uid)
+    );
+
+    -- Every BID seen, kept longer than the messages themselves.
+    CREATE TABLE bid_history (
+        bid        TEXT PRIMARY KEY,
+        first_seen INTEGER NOT NULL,
+        source     TEXT
+    );
+
+    -- White Pages: a user's home BBS, and a BBS's full hierarchical address.
+    CREATE TABLE wp_users (
+        callsign   TEXT PRIMARY KEY,
+        home_bbs   TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        source     TEXT
+    );
+    CREATE TABLE wp_bbs (
+        callsign   TEXT PRIMARY KEY,
+        hierarchy  TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        source     TEXT
+    );
+    "#,
+];

@@ -1,0 +1,516 @@
+//! The SQLite message store.
+//!
+//! One message is one row, however many areas or mailboxes it appears in. Its
+//! headers and body are stored byte for byte as received, so forwarding never
+//! alters a message. The parsed columns (`bid`, `to_addr`, and so on) are an index
+//! over that, not a replacement for it.
+//!
+//! This API is synchronous. Async services (from milestone M4) reach it through a
+//! dedicated writer thread rather than calling it on the async runtime.
+
+mod schema;
+
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+pub use rusqlite;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("database error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("database schema version {found} is newer than this program supports ({supported})")]
+    TooNew { found: i64, supported: i64 },
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// Area kinds. Private areas are personal mailboxes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AreaKind {
+    Public,
+    Private,
+    Hold,
+}
+
+impl AreaKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Private => "private",
+            Self::Hold => "hold",
+        }
+    }
+}
+
+/// Why a message is held.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Hold {
+    Age,
+    Loop,
+    Rule,
+    Manual,
+    /// A reason this version doesn't recognize, in the source's words.
+    Other(String),
+}
+
+impl Hold {
+    fn columns(&self) -> (&'static str, Option<&str>) {
+        match self {
+            Self::Age => ("age", None),
+            Self::Loop => ("loop", None),
+            Self::Rule => ("rule", None),
+            Self::Manual => ("manual", None),
+            Self::Other(detail) => ("other", Some(detail)),
+        }
+    }
+}
+
+/// A message to insert.
+#[derive(Debug, Clone, Default)]
+pub struct NewMessage {
+    pub bid: Option<String>,
+    /// `P`, `B`, or `T`.
+    pub kind: Option<char>,
+    pub to_addr: Option<String>,
+    pub from_addr: Option<String>,
+    pub subject: Option<String>,
+    pub date_sent: Option<i64>,
+    pub date_sent_raw: Option<String>,
+    pub received_at: Option<i64>,
+    pub envelope: Option<Vec<u8>>,
+    pub raw: Vec<u8>,
+    pub origin: String,
+}
+
+/// A user record to insert or update, keyed by login.
+#[derive(Debug, Clone, Default)]
+pub struct UserRecord {
+    pub login: String,
+    pub callsign: Option<String>,
+    pub name: Option<String>,
+    pub home_bbs: Option<String>,
+    pub email: Option<String>,
+    pub last_login_at: Option<i64>,
+    pub imported_extra: Option<String>,
+}
+
+/// A message's stored bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawMessage {
+    /// The source's mailbox separator line, if it had one.
+    pub envelope: Option<Vec<u8>>,
+    /// Headers and body, as received.
+    pub raw: Vec<u8>,
+}
+
+/// Per-area counts, for reports and listings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AreaCount {
+    pub name: String,
+    pub listed: bool,
+    pub messages: i64,
+    pub held: i64,
+}
+
+#[derive(Debug)]
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Opens (creating if needed) the database at `path` and brings its schema up
+    /// to date.
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        Self::init(conn)
+    }
+
+    /// An in-memory database, for tests.
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(mut conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "foreign_keys", true)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        migrate(&mut conn)?;
+        Ok(Self { conn })
+    }
+
+    /// The schema version in effect.
+    pub fn schema_version(&self) -> Result<i64> {
+        Ok(self.conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
+    }
+
+    /// Runs `f` in a transaction, committing if it returns `Ok`.
+    pub fn transaction<T>(&mut self, f: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
+        let tx = self.conn.transaction()?;
+        let value = f(&Tx { tx: &tx })?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    pub fn area_counts(&self) -> Result<Vec<AreaCount>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT a.name, a.listed,
+                    COUNT(ma.message_id),
+                    COUNT(ma.hold_reason)
+             FROM areas a LEFT JOIN message_areas ma
+               ON ma.area_id = a.id AND ma.killed_at IS NULL
+             GROUP BY a.id ORDER BY a.name",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(AreaCount {
+                name: r.get(0)?,
+                listed: r.get(1)?,
+                messages: r.get(2)?,
+                held: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The envelope and raw bytes of each message in an area, in UID order.
+    pub fn area_messages_raw(&self, area: &str) -> Result<Vec<RawMessage>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.envelope, m.raw FROM messages m
+             JOIN message_areas ma ON ma.message_id = m.id
+             JOIN areas a ON a.id = ma.area_id
+             WHERE a.name = ?1 ORDER BY ma.uid",
+        )?;
+        let rows =
+            stmt.query_map([area], |r| Ok(RawMessage { envelope: r.get(0)?, raw: r.get(1)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A single count, for tests and reports: `SELECT COUNT(*) FROM <table>`.
+    pub fn count(&self, table: Table) -> Result<i64> {
+        let sql = format!("SELECT COUNT(*) FROM {}", table.name());
+        Ok(self.conn.query_row(&sql, [], |r| r.get(0))?)
+    }
+}
+
+/// Tables that [`Store::count`] can count.
+#[derive(Debug, Clone, Copy)]
+pub enum Table {
+    Users,
+    Areas,
+    Messages,
+    MessageAreas,
+    BidHistory,
+    WpUsers,
+    WpBbs,
+}
+
+impl Table {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Users => "users",
+            Self::Areas => "areas",
+            Self::Messages => "messages",
+            Self::MessageAreas => "message_areas",
+            Self::BidHistory => "bid_history",
+            Self::WpUsers => "wp_users",
+            Self::WpBbs => "wp_bbs",
+        }
+    }
+}
+
+/// Write operations, available inside [`Store::transaction`].
+#[derive(Debug)]
+pub struct Tx<'a> {
+    tx: &'a rusqlite::Transaction<'a>,
+}
+
+impl Tx<'_> {
+    /// Creates the area if it doesn't exist and returns its id. An existing area
+    /// keeps its kind; its description is filled in if it had none, and it
+    /// becomes listed if `listed` is true.
+    pub fn ensure_area(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        kind: AreaKind,
+        listed: bool,
+    ) -> Result<i64> {
+        let existing: Option<i64> = self
+            .tx
+            .query_row("SELECT id FROM areas WHERE name = ?1", [name], |r| r.get(0))
+            .optional()?;
+        if let Some(id) = existing {
+            self.tx.execute(
+                "UPDATE areas SET description = COALESCE(description, ?2),
+                                  listed = MAX(listed, ?3)
+                 WHERE id = ?1",
+                params![id, description, listed],
+            )?;
+            return Ok(id);
+        }
+        self.tx.execute(
+            "INSERT INTO areas (name, description, kind, listed, uid_validity)
+             VALUES (?1, ?2, ?3, ?4, CAST(strftime('%s', 'now') AS INTEGER))",
+            params![name, description, kind.as_str(), listed],
+        )?;
+        Ok(self.tx.last_insert_rowid())
+    }
+
+    pub fn insert_message(&self, m: &NewMessage) -> Result<i64> {
+        self.tx.execute(
+            "INSERT INTO messages (bid, kind, to_addr, from_addr, subject, date_sent,
+                                   date_sent_raw, received_at, envelope, raw, origin)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                m.bid,
+                m.kind.map(String::from),
+                m.to_addr,
+                m.from_addr,
+                m.subject,
+                m.date_sent,
+                m.date_sent_raw,
+                m.received_at,
+                m.envelope,
+                m.raw,
+                m.origin
+            ],
+        )?;
+        Ok(self.tx.last_insert_rowid())
+    }
+
+    /// The id of the message with this BID, if any.
+    pub fn message_by_bid(&self, bid: &str) -> Result<Option<(i64, Vec<u8>)>> {
+        Ok(self
+            .tx
+            .query_row("SELECT id, raw FROM messages WHERE bid = ?1", [bid], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?)
+    }
+
+    /// Places a message in an area with the area's next UID, and returns the UID.
+    pub fn add_to_area(&self, message_id: i64, area_id: i64, hold: Option<&Hold>) -> Result<i64> {
+        let uid: i64 = self.tx.query_row(
+            "UPDATE areas SET next_uid = next_uid + 1 WHERE id = ?1 RETURNING next_uid - 1",
+            [area_id],
+            |r| r.get(0),
+        )?;
+        let (reason, detail) = match hold {
+            Some(h) => {
+                let (r, d) = h.columns();
+                (Some(r), d)
+            }
+            None => (None, None),
+        };
+        self.tx.execute(
+            "INSERT INTO message_areas (message_id, area_id, uid, hold_reason, hold_detail)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![message_id, area_id, uid, reason, detail],
+        )?;
+        Ok(uid)
+    }
+
+    /// Records a BID, keeping the earliest first-seen time if it is already known.
+    pub fn record_bid(&self, bid: &str, first_seen: i64, source: &str) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO bid_history (bid, first_seen, source) VALUES (?1, ?2, ?3)
+             ON CONFLICT (bid) DO UPDATE SET first_seen = MIN(first_seen, excluded.first_seen)",
+            params![bid, first_seen, source],
+        )?;
+        Ok(())
+    }
+
+    /// Inserts or updates a user by login, and returns the user's id.
+    pub fn upsert_user(&self, u: &UserRecord) -> Result<i64> {
+        Ok(self.tx.query_row(
+            "INSERT INTO users (login, callsign, name, home_bbs, email, created_at,
+                                last_login_at, imported_extra)
+             VALUES (?1, ?2, ?3, ?4, ?5, CAST(strftime('%s', 'now') AS INTEGER), ?6, ?7)
+             ON CONFLICT (login) DO UPDATE SET
+                 callsign = excluded.callsign, name = excluded.name,
+                 home_bbs = excluded.home_bbs, email = excluded.email,
+                 last_login_at = excluded.last_login_at,
+                 imported_extra = excluded.imported_extra
+             RETURNING id",
+            params![
+                u.login,
+                u.callsign,
+                u.name,
+                u.home_bbs,
+                u.email,
+                u.last_login_at,
+                u.imported_extra
+            ],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Marks every message currently in `area_id` as read for `user_id`.
+    pub fn mark_area_read(&self, user_id: i64, area_id: i64) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO read_marks (user_id, area_id, high_water_uid)
+             SELECT ?1, id, next_uid - 1 FROM areas WHERE id = ?2
+             ON CONFLICT (user_id, area_id) DO UPDATE SET high_water_uid = excluded.high_water_uid",
+            params![user_id, area_id],
+        )?;
+        Ok(())
+    }
+
+    /// The ids of every area.
+    pub fn area_ids(&self) -> Result<Vec<i64>> {
+        let mut stmt = self.tx.prepare("SELECT id FROM areas")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn upsert_wp_user(&self, call: &str, home_bbs: &str, at: i64, source: &str) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO wp_users (callsign, home_bbs, updated_at, source) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (callsign) DO UPDATE SET home_bbs = excluded.home_bbs,
+                 updated_at = excluded.updated_at, source = excluded.source
+             WHERE excluded.updated_at >= wp_users.updated_at",
+            params![call, home_bbs, at, source],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_wp_bbs(&self, call: &str, hierarchy: &str, at: i64, source: &str) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO wp_bbs (callsign, hierarchy, updated_at, source) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (callsign) DO UPDATE SET hierarchy = excluded.hierarchy,
+                 updated_at = excluded.updated_at, source = excluded.source
+             WHERE excluded.updated_at >= wp_bbs.updated_at",
+            params![call, hierarchy, at, source],
+        )?;
+        Ok(())
+    }
+}
+
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let supported = schema::MIGRATIONS.len() as i64;
+    let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if current > supported {
+        return Err(StoreError::TooNew { found: current, supported });
+    }
+    for (i, sql) in schema::MIGRATIONS.iter().enumerate().skip(current as usize) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", i as i64 + 1)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(bid: &str) -> NewMessage {
+        NewMessage {
+            bid: Some(bid.into()),
+            kind: Some('B'),
+            raw: format!("Subject: {bid}\r\n\r\nbody\r\n").into_bytes(),
+            origin: "test".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn migrates_and_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), schema::MIGRATIONS.len() as i64);
+        drop(store);
+        // Reopening applies nothing new and keeps the version.
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), schema::MIGRATIONS.len() as i64);
+    }
+
+    #[test]
+    fn uids_increase_per_area_and_bids_are_unique() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.transaction(|tx| {
+            let a = tx.ensure_area("tech", Some("Technical"), AreaKind::Public, true)?;
+            let b = tx.ensure_area("hold", None, AreaKind::Hold, true)?;
+            let m1 = tx.insert_message(&msg("1_Q2XYZ"))?;
+            let m2 = tx.insert_message(&msg("2_Q2XYZ"))?;
+            assert_eq!(tx.add_to_area(m1, a, None)?, 1);
+            assert_eq!(tx.add_to_area(m2, a, Some(&Hold::Age))?, 2);
+            // Each area has its own sequence.
+            assert_eq!(tx.add_to_area(m2, b, None)?, 1);
+            // A duplicate BID fails, and propagating it aborts the whole transaction.
+            tx.insert_message(&msg("1_Q2XYZ"))?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(s.count(Table::Messages).unwrap(), 0, "rolled back");
+
+        s.transaction(|tx| {
+            let a = tx.ensure_area("tech", None, AreaKind::Public, true)?;
+            let m1 = tx.insert_message(&msg("1_Q2XYZ"))?;
+            let m2 = tx.insert_message(&msg("2_Q2XYZ"))?;
+            tx.add_to_area(m1, a, None)?;
+            tx.add_to_area(m2, a, Some(&Hold::Other("Odd".into())))?;
+            Ok(())
+        })
+        .unwrap();
+        let counts = s.area_counts().unwrap();
+        assert_eq!(
+            counts,
+            vec![AreaCount { name: "tech".into(), listed: true, messages: 2, held: 1 }]
+        );
+        assert_eq!(s.area_messages_raw("tech").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn bid_history_keeps_the_earliest_time() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.transaction(|tx| {
+            tx.record_bid("1_Q2XYZ", 200, "a")?;
+            tx.record_bid("1_Q2XYZ", 100, "b")?;
+            tx.record_bid("1_Q2XYZ", 300, "c")?;
+            Ok(())
+        })
+        .unwrap();
+        let first: i64 =
+            s.conn.query_row("SELECT first_seen FROM bid_history", [], |r| r.get(0)).unwrap();
+        assert_eq!(first, 100);
+    }
+
+    #[test]
+    fn users_upsert_by_login_and_read_marks() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.transaction(|tx| {
+            let u = UserRecord { login: "Q1ABC".into(), ..Default::default() };
+            let id1 = tx.upsert_user(&u)?;
+            let id2 = tx.upsert_user(&UserRecord { name: Some("Pat".into()), ..u })?;
+            assert_eq!(id1, id2);
+            let a = tx.ensure_area("tech", None, AreaKind::Public, true)?;
+            let m = tx.insert_message(&msg("1_Q2XYZ"))?;
+            tx.add_to_area(m, a, None)?;
+            tx.mark_area_read(id1, a)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(s.count(Table::Users).unwrap(), 1);
+        let hw: i64 =
+            s.conn.query_row("SELECT high_water_uid FROM read_marks", [], |r| r.get(0)).unwrap();
+        assert_eq!(hw, 1);
+    }
+
+    #[test]
+    fn wp_keeps_the_newest_entry() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.transaction(|tx| {
+            tx.upsert_wp_user("Q3DEF", "Q2XYZ", 200, "a")?;
+            tx.upsert_wp_user("Q3DEF", "Q4GHI", 100, "b")?;
+            Ok(())
+        })
+        .unwrap();
+        let home: String =
+            s.conn.query_row("SELECT home_bbs FROM wp_users", [], |r| r.get(0)).unwrap();
+        assert_eq!(home, "Q2XYZ");
+    }
+}
