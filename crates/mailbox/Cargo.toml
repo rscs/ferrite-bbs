@@ -20,4 +20,5 @@ jiff = "1.1.1"
 
 [dev-dependencies]
 ferrite-config.workspace = true
+ferrite-routing.workspace = true
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "test-util"] }

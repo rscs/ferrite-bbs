@@ -140,3 +140,11 @@ guest_login = true
 # neighbor_alias = "QXYZ"
 # maxframe = 4
 # paclen = 256
+
+[wp]
+# White Pages: our registered users go to these BBSs every update_hours.
+# Updates arriving here (routed to the name "whitepages" or "wp") are read
+# into the table, and forwarded mail teaches senders' home BBSs.
+# destinations = ["Q2XYZ"]
+# update_hours = 12
+# age_days = 180

@@ -467,6 +467,13 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Forgets White Pages entries not refreshed since `cutoff` (epoch seconds).
+    pub fn expire_wp(&self, cutoff: i64) -> Result<usize> {
+        let users = self.tx.execute("DELETE FROM wp_users WHERE updated_at < ?1", [cutoff])?;
+        let bbs = self.tx.execute("DELETE FROM wp_bbs WHERE updated_at < ?1", [cutoff])?;
+        Ok(users + bbs)
+    }
+
     pub fn upsert_wp_bbs(&self, call: &str, hierarchy: &str, at: i64, source: &str) -> Result<()> {
         self.tx.execute(
             "INSERT INTO wp_bbs (callsign, hierarchy, updated_at, source) VALUES (?1, ?2, ?3, ?4)

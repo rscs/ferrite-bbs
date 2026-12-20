@@ -117,6 +117,47 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         tokio::spawn(ferrite_aprs::run(config.aprs.clone(), call, passcode, stop_rx.clone()));
     }
 
+    // White Pages updates to partners, every update_hours; the first a few
+    // minutes after startup.
+    if !config.wp.destinations.is_empty() && config.wp.update_hours > 0 {
+        let (cx, wpc, mut stop) = (mailbox.clone(), config.wp.clone(), stop_rx.clone());
+        tokio::spawn(async move {
+            let mut wait = std::time::Duration::from_secs(10 * 60);
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    _ = stop.changed() => return,
+                }
+                wait = std::time::Duration::from_secs(wpc.update_hours * 3600);
+                let (routes, station, hier, dests) = (
+                    cx.routes.clone(),
+                    cx.station.clone(),
+                    cx.hierarchy.clone(),
+                    wpc.destinations.clone(),
+                );
+                let age = std::time::Duration::from_secs(wpc.age_days * 86_400);
+                let result = cx
+                    .store
+                    .call(move |s| {
+                        ferrite_mailbox::wp::send_updates(
+                            s,
+                            &routes,
+                            &station,
+                            hier.as_deref(),
+                            &dests,
+                            age,
+                        )
+                    })
+                    .await;
+                match result {
+                    Ok(Ok(n)) => tracing::info!(sent = n, "white pages: updates queued"),
+                    Ok(Err(e)) => tracing::warn!(error = %e, "white pages: update failed"),
+                    Err(_) => return,
+                }
+            }
+        });
+    }
+
     let hostname = config
         .station
         .hostname

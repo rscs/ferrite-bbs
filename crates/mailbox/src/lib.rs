@@ -7,6 +7,7 @@
 pub mod deliver;
 pub mod session;
 pub mod terminal;
+pub mod wp;
 
 pub use deliver::{Post, PostError, Posted, post};
 pub use session::{Context, Ended, Identity, NodeInfo, SID, run};

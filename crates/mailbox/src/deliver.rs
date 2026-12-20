@@ -102,6 +102,16 @@ pub fn post(
         Outcome::Failed { reason } => return Err(PostError::Unroutable(reason)),
     };
 
+    // White Pages traffic is read, not filed.
+    let to_wp = filings.iter().any(|f| crate::wp::SINKS.contains(&f.area.as_str()));
+    filings.retain(|f| !crate::wp::SINKS.contains(&f.area.as_str()));
+    let wp_updates = if to_wp {
+        let body = p.raw.map_or(p.body, body_of);
+        crate::wp::parse_body(body)
+    } else {
+        Vec::new()
+    };
+
     if let Some(h) = &p.force_hold {
         let reason = match h {
             Hold::Loop => "loop".to_string(),
@@ -167,6 +177,28 @@ pub fn post(
             tx.queue_forward(id, partner)?;
         }
         tx.record_bid(&bid, now.as_second(), p.origin)?;
+
+        let at = now.as_second();
+        for e in &wp_updates {
+            let bbs = crate::wp::bbs_of(&e.home);
+            tx.upsert_wp_user(&e.call, bbs, at, "wp-update")?;
+            if e.home.contains('.') {
+                tx.upsert_wp_bbs(bbs, &e.home, at, "wp-update")?;
+            }
+        }
+        // Forwarded mail says where its sender lives: user@BBS.HIERARCHY.
+        if p.received_from.is_some()
+            && let Some((user, host)) = p.from.split_once('@')
+            && Callsign::looks_like(user)
+            && host.contains('.')
+        {
+            let host = host.to_ascii_uppercase();
+            let bbs = crate::wp::bbs_of(&host);
+            if Callsign::looks_like(bbs) {
+                tx.upsert_wp_user(&user.to_ascii_uppercase(), bbs, at, "message")?;
+                tx.upsert_wp_bbs(bbs, &host, at, "message")?;
+            }
+        }
         Ok(Posted { message_id: id, bid, filings: filings.clone(), forward: forward.clone() })
     })?;
     Ok(posted)
@@ -216,6 +248,14 @@ fn wrap_raw(p: &Post<'_>, raw: &[u8], bid: &str, own: &str) -> Vec<u8> {
         out.extend_from_slice(b"\r\n");
     }
     out
+}
+
+/// The body: everything after the header block.
+fn body_of(raw: &[u8]) -> &[u8] {
+    match raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(i) => &raw[i + 4..],
+        None => raw,
+    }
 }
 
 /// Upper-case base 36, so a counter stays short inside a 12-character BID.
