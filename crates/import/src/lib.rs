@@ -303,7 +303,8 @@ fn import_message(
     let id = tx.insert_message(&NewMessage {
         bid: bid.clone(),
         kind,
-        to_addr: h.get("To").map(String::from),
+        // SMTP mail with no To: header carries the recipient in Apparently-To:.
+        to_addr: h.get("To").or_else(|| h.get("Apparently-To")).map(String::from),
         from_addr: h.get("From").map(String::from),
         subject: h.get("Subject").map(String::from),
         date_sent,
@@ -345,6 +346,40 @@ fn note_unimported(dir: &Path, report: &mut Report) {
             report.not_imported.push((format!("{name} ({lines} lines)"), (*reason).into()));
         }
     }
+}
+
+/// The JNOS files the routing translator reads, and the areas that exist.
+#[derive(Debug, Clone, Default)]
+pub struct RoutingFiles {
+    pub rewrite: Option<String>,
+    pub alias: Option<String>,
+    pub forward: Option<String>,
+    /// Areas named in `areas` or present as mail files, lower case.
+    pub areas: HashSet<String>,
+}
+
+/// Reads `rewrite`, `alias`, `forward.bbs`, and the area names from a JNOS
+/// directory. Missing files are `None`.
+pub fn read_routing_files(dir: &Path) -> Result<RoutingFiles, ImportError> {
+    let text = |name: &str| find(dir, name).map(|p| read_text(&p)).transpose();
+    let mut areas: HashSet<String> = match find(dir, "areas") {
+        Some(p) => files::parse_areas(&read_text(&p)?).into_iter().map(|a| a.name).collect(),
+        None => HashSet::new(),
+    };
+    if let Some(mail) = find(dir, "mail") {
+        for entry in std::fs::read_dir(&mail).map_err(|e| io(&mail, e))? {
+            let path = entry.map_err(|e| io(&mail, e))?.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("txt") {
+                areas.insert(stem(&path));
+            }
+        }
+    }
+    Ok(RoutingFiles {
+        rewrite: text("rewrite")?,
+        alias: text("alias")?,
+        forward: text("forward.bbs")?,
+        areas,
+    })
 }
 
 /// A file in the JNOS directory: at the top level, or under `spool/`.

@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use ferrite_daemon::admin::{self, Request, Response};
 use ferrite_daemon::registry::{ListenerState, StatusReport};
+use ferrite_daemon::route_cmd;
 
 #[derive(Debug, Parser)]
 #[command(name = "ferrite-bbs", version, about = "Packet BBS and node")]
@@ -49,6 +50,58 @@ enum Command {
         #[arg(long)]
         unread: bool,
     },
+    /// Translate JNOS rewrite, alias, and forward.bbs into a routes.toml.
+    TranslateJnos {
+        /// The JNOS directory.
+        dir: PathBuf,
+        /// The rules file to write. Refuses to overwrite an existing file.
+        #[arg(long, short)]
+        output: PathBuf,
+        /// This station's callsign, if there's no config file yet.
+        #[arg(long)]
+        callsign: Option<String>,
+    },
+    /// Routing tools.
+    Route {
+        #[command(subcommand)]
+        command: RouteCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RouteCommand {
+    /// Show, step by step, how a message would be routed. With --corpus, replay
+    /// every message in a database and compare with where it was filed.
+    Simulate {
+        /// The destination address.
+        #[arg(long, required_unless_present = "corpus")]
+        to: Option<String>,
+        /// The sender.
+        #[arg(long)]
+        from: Option<String>,
+        /// The message type: P, B, or T.
+        #[arg(long = "type")]
+        kind: Option<char>,
+        /// The partner the message arrived from.
+        #[arg(long)]
+        received_from: Option<String>,
+        /// Replay every message in this database.
+        #[arg(long, conflicts_with = "to")]
+        corpus: Option<PathBuf>,
+        /// Area, user, and White Pages data from this database (defaults to the
+        /// --corpus database).
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// The rules file. Defaults to the config's routes_file.
+        #[arg(long)]
+        routes: Option<PathBuf>,
+        /// This station's callsign, if there's no config file yet.
+        #[arg(long)]
+        callsign: Option<String>,
+        /// With --corpus: how many differing messages to show in full.
+        #[arg(long, default_value_t = 5)]
+        show: usize,
+    },
 }
 
 fn main() -> ExitCode {
@@ -59,6 +112,12 @@ fn main() -> ExitCode {
         Command::CheckConfig => check_config(config_path),
         Command::Status { socket, json } => status(config_path, socket, json),
         Command::ImportJnos { dir, db, unread } => import_jnos(dir, db, unread),
+        Command::TranslateJnos { dir, output, callsign } => {
+            route_cmd::station(&config_path, callsign.as_deref())
+                .and_then(|st| route_cmd::translate_jnos(&dir, &output, &st))
+                .map(|()| ExitCode::SUCCESS)
+        }
+        Command::Route { command } => route(&config_path, command),
     };
     match result {
         Ok(code) => code,
@@ -91,7 +150,33 @@ fn check_config(config_path: PathBuf) -> anyhow::Result<ExitCode> {
             println!("  station   {}", loaded.config.station.callsign);
             println!("  data dir  {}", loaded.config.paths.data_dir.display());
             println!("  admin     {}", loaded.admin_socket().display());
-            Ok(ExitCode::SUCCESS)
+            let routes = &loaded.config.paths.routes_file;
+            if !routes.exists() {
+                println!("  routes    {} (not found; built-in defaults)", routes.display());
+                return Ok(ExitCode::SUCCESS);
+            }
+            match ferrite_routing::Routes::load(routes) {
+                Ok(r) => {
+                    let n = r.sender.len()
+                        + r.local_rules.len()
+                        + r.flood.len()
+                        + r.hierarchical.len()
+                        + r.bare.len()
+                        + r.nts.len()
+                        + r.internet.len();
+                    println!(
+                        "  routes    {}: OK ({n} rules, {} aliases, {} partners)",
+                        routes.display(),
+                        r.alias.len(),
+                        r.partner.len()
+                    );
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    Ok(ExitCode::FAILURE)
+                }
+            }
         }
         Err(e) => {
             eprintln!("{e}");
@@ -120,6 +205,40 @@ fn status(config_path: PathBuf, socket: Option<PathBuf>, json: bool) -> anyhow::
             Ok(ExitCode::FAILURE)
         }
     }
+}
+
+fn route(config_path: &std::path::Path, command: RouteCommand) -> anyhow::Result<ExitCode> {
+    let RouteCommand::Simulate {
+        to,
+        from,
+        kind,
+        received_from,
+        corpus,
+        db,
+        routes,
+        callsign,
+        show,
+    } = command;
+    let station = route_cmd::station(config_path, callsign.as_deref())?;
+    let routes = match routes {
+        Some(r) => r,
+        None => ferrite_config::load(config_path)?.config.paths.routes_file,
+    };
+    let db = db.or_else(|| corpus.clone());
+    let router = route_cmd::router(&routes, db.as_deref(), station)?;
+    if let Some(corpus) = corpus {
+        let all_same = route_cmd::simulate_corpus(&router, &corpus, show)?;
+        return Ok(if all_same { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+    }
+    let to = to.unwrap_or_default();
+    let input = ferrite_routing::Input {
+        to: &to,
+        from: from.as_deref(),
+        kind: route_cmd::kind(kind)?,
+        received_from: received_from.as_deref(),
+    };
+    route_cmd::simulate_one(&router, &input);
+    Ok(ExitCode::SUCCESS)
 }
 
 fn import_jnos(dir: PathBuf, db: Option<PathBuf>, unread: bool) -> anyhow::Result<ExitCode> {

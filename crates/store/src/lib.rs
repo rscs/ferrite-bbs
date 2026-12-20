@@ -105,6 +105,29 @@ pub struct RawMessage {
     pub raw: Vec<u8>,
 }
 
+/// Area, user, and White Pages names, for routing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DirectorySnapshot {
+    pub areas: Vec<String>,
+    pub users: Vec<String>,
+    /// (user callsign, home BBS callsign)
+    pub wp_users: Vec<(String, String)>,
+    /// (BBS callsign, full hierarchical address)
+    pub wp_bbs: Vec<(String, String)>,
+}
+
+/// A stored message as routing sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorpusMessage {
+    pub id: i64,
+    pub bid: Option<String>,
+    pub kind: Option<char>,
+    pub to_addr: Option<String>,
+    pub from_addr: Option<String>,
+    /// Areas it is filed in, lower case.
+    pub areas: Vec<String>,
+}
+
 /// Per-area counts, for reports and listings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AreaCount {
@@ -183,6 +206,51 @@ impl Store {
         )?;
         let rows =
             stmt.query_map([area], |r| Ok(RawMessage { envelope: r.get(0)?, raw: r.get(1)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Everything routing needs to know: area names, user logins, and White Pages.
+    /// Names are lower case.
+    pub fn directory(&self) -> Result<DirectorySnapshot> {
+        let strings = |sql: &str| -> Result<Vec<String>> {
+            let mut stmt = self.conn.prepare(sql)?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        };
+        let pairs = |sql: &str| -> Result<Vec<(String, String)>> {
+            let mut stmt = self.conn.prepare(sql)?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        };
+        Ok(DirectorySnapshot {
+            areas: strings("SELECT lower(name) FROM areas")?,
+            users: strings("SELECT lower(login) FROM users")?,
+            wp_users: pairs("SELECT lower(callsign), lower(home_bbs) FROM wp_users")?,
+            wp_bbs: pairs("SELECT lower(callsign), lower(hierarchy) FROM wp_bbs")?,
+        })
+    }
+
+    /// Every message with the addressing fields routing uses and the areas it is
+    /// filed in, for replaying routing over stored mail.
+    pub fn corpus(&self) -> Result<Vec<CorpusMessage>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, m.bid, m.kind, m.to_addr, m.from_addr, group_concat(a.name, ' ')
+             FROM messages m
+             JOIN message_areas ma ON ma.message_id = m.id AND ma.killed_at IS NULL
+             JOIN areas a ON a.id = ma.area_id
+             GROUP BY m.id ORDER BY m.id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let areas: String = r.get(5)?;
+            Ok(CorpusMessage {
+                id: r.get(0)?,
+                bid: r.get(1)?,
+                kind: r.get::<_, Option<String>>(2)?.and_then(|k| k.chars().next()),
+                to_addr: r.get(3)?,
+                from_addr: r.get(4)?,
+                areas: areas.split(' ').map(|a| a.to_lowercase()).collect(),
+            })
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

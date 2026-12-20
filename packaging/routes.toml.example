@@ -1,0 +1,71 @@
+# ferrite-bbs routing rules (example)
+#
+# Q1ABC is this station and Q2XYZ its forwarding partner. Both are placeholders
+# (Q is never issued as a callsign prefix). Replace them with real calls.
+#
+# A destination is classified first: local, flood (bulletins), hierarchical
+# (personal mail with a route), bare (personal mail with no hierarchy), nts
+# (radiograms), or internet. Only the section for that class is consulted, and
+# within it the first matching rule wins. Sender rules come before everything.
+#
+# To convert an existing JNOS setup instead:
+#   ferrite-bbs translate-jnos /jnos --output routes.toml
+# To see how a message would be routed:
+#   ferrite-bbs route simulate --to tech@ww --type B
+# To check this file:
+#   ferrite-bbs check-config
+
+[local]
+# Host names that mean this station, besides its callsign. Globs allowed.
+hosts = ["q1abc.example.org", "*.q1abc.example.org"]
+
+[[sender]]
+# Refuse bulletins from a station that floods the network.
+from = "q5jkl"
+refuse = true
+
+[[flood]]
+# Software announcements go to the tcpip area.
+designator = "ww"
+category = "jnos*"
+deliver = ["tcpip"]
+
+[[flood]]
+# Bulletins for other continents aren't carried here.
+designator = "euro"
+refuse = true
+
+[[hierarchical]]
+# Personal mail for New York goes to the partner.
+host = "*.ny.usa.noam"
+deliver = ["q2xyz"]
+
+[[nts]]
+# Radiograms for local ZIP codes are kept, with a copy to a log area.
+state = "ny"
+zip = "105*"
+deliver = ["nts"]
+
+[[nts]]
+# All other traffic goes back toward the NTS network.
+deliver = ["q2xyz"]
+
+[alias]
+nts = ["nts", "nts_log"]
+sysop = ["q1abc"]
+postmaster = ["q1abc"]
+
+[[partner]]
+call = "Q2XYZ"
+hours = "00-23"
+connect = "netrom Q2XYZ-7"
+# Messages filed in these areas are forwarded to Q2XYZ.
+areas = ["all", "tech", "tcpip"]
+# Delivering to this name sends straight to Q2XYZ without filing locally.
+queues = ["q2xyz"]
+
+[default]
+# Unmatched bulletins are filed by category (tech@ww -> tech).
+flood = { deliver = ["$category"] }
+# Unmatched personal mail is held rather than lost.
+hierarchical = { deliver = ["hold"], hold = "no route" }

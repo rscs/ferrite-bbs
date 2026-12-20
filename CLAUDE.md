@@ -13,10 +13,11 @@ Cargo workspace; crates live in `crates/`:
 | `core` | `ferrite-core` | Callsign, BID, message type, destination address classifier. No I/O. |
 | `config` | `ferrite-config` | TOML schema, strict parsing with file:line:column errors, secrets file. |
 | `store` | `ferrite-store` | SQLite schema and migrations. Messages are stored byte for byte; per-area UIDs, holds, and kills; read marks; BID history; White Pages. Synchronous API. |
+| `routing` | `ferrite-routing` | Routing engine (classify, then per-class rule sections; aliases; partner queues; forward sets; trace), `routes.toml` schema, JNOS `rewrite`/`alias`/`forward.bbs` translator. |
 | `import` | `ferrite-import` | JNOS importer (areas, history, users.dat, WP) with a byte-for-byte check of every area file. |
-| `daemon` | `ferrite-daemon` | Binary `ferrite-bbs`: `run`, `check-config`, `status`, `import-jnos`; logging; admin socket or pipe; listener registry. |
+| `daemon` | `ferrite-daemon` | Binary `ferrite-bbs`: `run`, `check-config`, `status`, `import-jnos`, `translate-jnos`, `route simulate`; logging; admin socket or pipe; listener registry. |
 
-Later milestones add `routing`, `bbs`, `fwd`, `ax25`, `axip`, `netrom`, `smtp`, `pop3`,
+Later milestones add `bbs`, `fwd`, `ax25`, `axip`, `netrom`, `smtp`, `pop3`,
 `convers`, `aprs`, and `web`.
 
 `packaging/` holds the example config and the systemd unit. The production target is
@@ -31,6 +32,7 @@ cargo clippy --all-targets          # must be warning-free; CI uses -D warnings
 cargo fmt --all
 cargo deny check                    # dependency licenses, advisories, sources
 cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-config
+# Unix-only code (admin socket, signals, permissions) needs a Linux run: WSL or CI.
 ```
 
 ## Rules
@@ -69,4 +71,9 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
   dry run by default; `--db <new file>` keeps the result. Accounts from `ftpusers`
   come with login support in M4. `rewrite`, `alias`, and `forward.bbs` are
   translated in M3.
-- **Next: M3.** The routing engine, `route simulate`, and the rewrite translator.
+- **M3 (routing): done.** `translate-jnos` converts the JNOS rules, and
+  `route simulate --corpus <db>` replays stored mail. The author's whole spool
+  replays exactly as JNOS filed it. `tests/routing_corpus.rs` has the public
+  synthetic version, plus a private one gated on `FERRITE_PRIVATE_JNOS` and
+  `FERRITE_PRIVATE_CALL`.
+- **Next: M4.** Telnet BBS and accounts.

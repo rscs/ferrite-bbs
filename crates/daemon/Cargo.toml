@@ -26,6 +26,7 @@ jiff = { version = "1.1.1", features = ["serde"] }
 ferrite-import.workspace = true
 ferrite-store.workspace = true
 tempfile = "3.27.0"
+ferrite-routing.workspace = true
 
 [dev-dependencies]
 tempfile = "3.27.0"

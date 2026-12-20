@@ -21,3 +21,4 @@ ferrite-core = { path = "crates/core" }
 ferrite-config = { path = "crates/config" }
 ferrite-store = { path = "crates/store" }
 ferrite-import = { path = "crates/import" }
+ferrite-routing = { path = "crates/routing" }

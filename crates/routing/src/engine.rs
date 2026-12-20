@@ -1,0 +1,607 @@
+//! The routing engine.
+//!
+//! Resolution order, fixed and shown step by step in the trace:
+//!
+//! 1. **Parse**: classify the destination (`ferrite_core::Classifier`).
+//! 2. **Local**: is it addressed to this station? (own callsign or hosts, a known
+//!    local name, an SSID of the station's call, or the `user%host@us` route hack).
+//! 3. **Sender** rules, unless the sender is this station's own system mail.
+//! 4. The section for the address's class: `local_rule`, `flood`, `hierarchical`,
+//!    `bare`, `nts`, or `internet`. For `bare`, if no rule matches, White Pages
+//!    completes the address and the `hierarchical` section is tried.
+//! 5. The section's default, if no rule matched.
+//! 6. **Resolve** delivered names: alias, partner queue, or area or mailbox.
+//! 7. **Forward set**: partners carrying any area the message was filed in, except
+//!    the partner it came from.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use ferrite_core::{Address, Callsign, Classifier, MessageType};
+
+use crate::glob;
+use crate::rules::{Routes, Rule};
+
+/// The most rewrites and alias hops one message may take.
+const MAX_DEPTH: usize = 8;
+
+/// This station's identity.
+#[derive(Debug, Clone)]
+pub struct Station {
+    pub callsign: Callsign,
+    /// Host names that mean this station (globs). The callsign always does.
+    pub hosts: Vec<String>,
+}
+
+/// What routing needs to know about the store. Keys are lower case.
+#[derive(Debug, Clone, Default)]
+pub struct Directory {
+    pub areas: HashSet<String>,
+    pub users: HashSet<String>,
+    /// White Pages: user callsign -> home BBS callsign.
+    pub wp_users: HashMap<String, String>,
+    /// White Pages: BBS callsign -> full hierarchical address.
+    pub wp_bbs: HashMap<String, String>,
+}
+
+/// A message to route.
+#[derive(Debug, Clone)]
+pub struct Input<'a> {
+    pub to: &'a str,
+    pub from: Option<&'a str>,
+    pub kind: Option<MessageType>,
+    /// The partner it arrived from, which never gets it back.
+    pub received_from: Option<&'a str>,
+}
+
+/// The class of a destination, which selects the rules section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Class {
+    Local,
+    Flood,
+    Hierarchical,
+    Bare,
+    Nts,
+    Internet,
+}
+
+impl Class {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Flood => "flood",
+            Self::Hierarchical => "hierarchical",
+            Self::Bare => "bare",
+            Self::Nts => "nts",
+            Self::Internet => "internet",
+        }
+    }
+}
+
+/// Where a message is filed.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Filing {
+    pub area: String,
+    pub hold: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Refused {
+        by: String,
+    },
+    Delivered {
+        filings: Vec<Filing>,
+        forward: Vec<String>,
+    },
+    /// Nothing could be delivered: an unparseable address, a rewrite loop, or
+    /// only unsupported targets.
+    Failed {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct Routed {
+    pub outcome: Outcome,
+    pub trace: Vec<String>,
+}
+
+/// Parsed fields used by rule conditions and `$name` substitutions.
+#[derive(Debug, Clone, Default)]
+struct Fields {
+    user: String,
+    category: String,
+    designator: String,
+    host: String,
+    zip: String,
+    state: String,
+}
+
+#[derive(Debug)]
+pub struct Router {
+    routes: Routes,
+    station: Station,
+    dir: Directory,
+    classifier: Classifier,
+}
+
+#[derive(Default)]
+struct Ctx {
+    trace: Vec<String>,
+    filings: BTreeSet<Filing>,
+    queued: BTreeSet<String>,
+    refused: Option<String>,
+    failed: Option<String>,
+}
+
+impl Router {
+    pub fn new(routes: Routes, mut station: Station, dir: Directory) -> Self {
+        station.hosts.extend(routes.local.hosts.iter().map(|h| h.to_lowercase()));
+        Self { routes, station, dir, classifier: Classifier::default() }
+    }
+
+    pub fn routes(&self) -> &Routes {
+        &self.routes
+    }
+
+    /// The class an address falls in, which picks its rules section. `None` if it
+    /// can't be parsed.
+    pub fn class_of(&self, to: &str, kind: Option<MessageType>) -> Option<Class> {
+        let c = self.classifier.classify(to, kind).ok()?;
+        Some(match self.locate(&c.address) {
+            Located::Is(class, _) => class,
+            Located::Reroute(_) => Class::Local,
+        })
+    }
+
+    pub fn route(&self, input: &Input<'_>) -> Routed {
+        let mut ctx = Ctx::default();
+        let to = input.to.trim().to_lowercase();
+        let from = input.from.map(|f| f.trim().to_lowercase());
+
+        // Sender rules see the address as received.
+        match &from {
+            Some(f) if self.is_system_sender(f) => {
+                ctx.trace.push(format!("sender: {f} is this station's system mail; rules skipped"));
+            }
+            Some(f) => {
+                for (i, rule) in self.routes.sender.iter().enumerate() {
+                    if let Some(caps) = self.rule_matches(rule, &to, Some(f), &Fields::default()) {
+                        ctx.trace.push(format!("sender: rule {} ({}) matched", i + 1, src(rule)));
+                        self.apply(rule, &caps, &Fields::default(), input, &mut ctx, 0);
+                        return self.finish(input, ctx);
+                    }
+                }
+                ctx.trace.push("sender: no match".into());
+            }
+            None => ctx.trace.push("sender: none given".into()),
+        }
+
+        self.route_address(&to, input, true, &mut ctx, 0);
+        self.finish(input, ctx)
+    }
+
+    fn route_address(
+        &self,
+        to: &str,
+        input: &Input<'_>,
+        use_rules: bool,
+        ctx: &mut Ctx,
+        depth: usize,
+    ) {
+        if depth > MAX_DEPTH {
+            ctx.failed = Some(format!("more than {MAX_DEPTH} rewrites or alias hops"));
+            return;
+        }
+        let classified = match self.classifier.classify(to, input.kind) {
+            Ok(c) => c,
+            Err(e) => {
+                ctx.failed = Some(format!("can't parse {to:?}: {e}"));
+                return;
+            }
+        };
+        ctx.trace.push(format!(
+            "parse: {to} -> {} ({})",
+            describe(&classified.address),
+            classified.rule
+        ));
+
+        let (class, fields) = match self.locate(&classified.address) {
+            Located::Is(class, fields) => (class, fields),
+            Located::Reroute(new) => {
+                ctx.trace.push(format!("local: route hack -> {new}"));
+                return self.route_address(&new, input, use_rules, ctx, depth + 1);
+            }
+        };
+        if class == Class::Local {
+            ctx.trace.push(format!("local: {} is this station's", fields.user));
+        }
+
+        if use_rules {
+            if let Some((rule, caps, f, n)) = self.first_match(class, to, input.from, &fields) {
+                ctx.trace.push(format!("{}: rule {n} ({}) matched", class.name(), src(rule)));
+                return self.apply(rule, &caps, &f, input, ctx, depth);
+            }
+            ctx.trace.push(format!("{}: no match", class.name()));
+            if class == Class::Bare {
+                if let Some(host) = self.complete(&fields) {
+                    let f = Fields { host: host.clone(), ..fields.clone() };
+                    ctx.trace
+                        .push(format!("white pages: {} -> {}@{host}", fields.user, fields.user));
+                    if let Some((rule, caps, f, n)) =
+                        self.first_match(Class::Hierarchical, to, input.from, &f)
+                    {
+                        ctx.trace.push(format!("hierarchical: rule {n} ({}) matched", src(rule)));
+                        return self.apply(rule, &caps, &f, input, ctx, depth);
+                    }
+                    ctx.trace.push("hierarchical: no match".into());
+                    return self.apply_default(Class::Hierarchical, &f, input, ctx, depth);
+                }
+                ctx.trace.push(format!("white pages: nothing for {}", fields.user));
+            }
+        }
+        self.apply_default(class, &fields, input, ctx, depth);
+    }
+
+    fn apply_default(
+        &self,
+        class: Class,
+        f: &Fields,
+        input: &Input<'_>,
+        ctx: &mut Ctx,
+        depth: usize,
+    ) {
+        let d = &self.routes.default;
+        let rule = match class {
+            Class::Local => &d.local,
+            Class::Flood => &d.flood,
+            Class::Hierarchical => &d.hierarchical,
+            Class::Bare => &d.bare,
+            Class::Nts => &d.nts,
+            Class::Internet => &d.internet,
+        };
+        ctx.trace.push(format!("{}: default", class.name()));
+        self.apply(rule, &[], f, input, ctx, depth);
+    }
+
+    fn first_match<'r>(
+        &'r self,
+        class: Class,
+        to: &str,
+        from: Option<&str>,
+        fields: &Fields,
+    ) -> Option<(&'r Rule, Vec<String>, Fields, usize)> {
+        let from = from.map(str::to_lowercase);
+        let section = match class {
+            Class::Local => &self.routes.local_rules,
+            Class::Flood => &self.routes.flood,
+            Class::Hierarchical => &self.routes.hierarchical,
+            Class::Bare => &self.routes.bare,
+            Class::Nts => &self.routes.nts,
+            Class::Internet => &self.routes.internet,
+        };
+        section.iter().enumerate().find_map(|(i, r)| {
+            self.rule_matches(r, to, from.as_deref(), fields).map(|c| (r, c, fields.clone(), i + 1))
+        })
+    }
+
+    /// Captures from `to` if every condition of `rule` holds.
+    fn rule_matches(
+        &self,
+        rule: &Rule,
+        to: &str,
+        from: Option<&str>,
+        f: &Fields,
+    ) -> Option<Vec<String>> {
+        let caps = match &rule.to {
+            Some(p) => glob::captures(p, to)?,
+            None => Vec::new(),
+        };
+        if let Some(p) = &rule.from {
+            let from = from?;
+            let subject =
+                if p.contains('@') { from } else { from.split('@').next().unwrap_or(from) };
+            if !glob::matches(p, subject) {
+                return None;
+            }
+        }
+        let field_ok = |pat: &Option<String>, value: &str| {
+            pat.as_ref().is_none_or(|p| glob::matches(p, value))
+        };
+        (field_ok(&rule.category, &f.category)
+            && field_ok(&rule.designator, &f.designator)
+            && field_ok(&rule.host, &f.host)
+            && field_ok(&rule.zip, &f.zip)
+            && field_ok(&rule.state, &f.state))
+        .then_some(caps)
+    }
+
+    fn apply(
+        &self,
+        rule: &Rule,
+        caps: &[String],
+        f: &Fields,
+        input: &Input<'_>,
+        ctx: &mut Ctx,
+        depth: usize,
+    ) {
+        if rule.refuse {
+            ctx.trace.push(format!("refuse ({})", src(rule)));
+            ctx.refused = Some(src(rule).to_string());
+            return;
+        }
+        if let Some(template) = &rule.rewrite {
+            let new = expand(template, caps, f);
+            let how = if rule.again { "and route again" } else { "without rules" };
+            ctx.trace.push(format!("rewrite -> {new} ({how})"));
+            return self.route_address(&new, input, rule.again, ctx, depth + 1);
+        }
+        for name in &rule.deliver {
+            let name = expand(name, caps, f);
+            self.resolve(&name, rule.hold.as_deref(), input, ctx, depth, &mut Vec::new());
+        }
+    }
+
+    fn resolve(
+        &self,
+        name: &str,
+        hold: Option<&str>,
+        input: &Input<'_>,
+        ctx: &mut Ctx,
+        depth: usize,
+        visiting: &mut Vec<String>,
+    ) {
+        let name = name.trim().to_lowercase();
+        if name.is_empty() {
+            return;
+        }
+        if visiting.len() > MAX_DEPTH {
+            ctx.failed = Some(format!("alias chain too deep at {name}"));
+            return;
+        }
+        if name.contains('@') {
+            ctx.trace.push(format!("resolve: {name} is an address; routing it"));
+            return self.route_address(&name, input, true, ctx, depth + 1);
+        }
+        if let Some(target) = name.strip_prefix("!ng!") {
+            ctx.trace
+                .push(format!("resolve: !ng!{target} (newsgroup gateway) unsupported; skipped"));
+            return;
+        }
+        if !visiting.contains(&name)
+            && let Some(targets) = self.routes.alias.get(&name)
+        {
+            ctx.trace.push(format!("resolve: alias {name} -> {}", targets.join(", ")));
+            // A target naming the alias itself (`all -> all`) skips the alias step
+            // on the way down, because `visiting` holds the name. It is then a
+            // partner queue or an area like any other name.
+            visiting.push(name.clone());
+            for t in targets {
+                self.resolve(t, hold, input, ctx, depth, visiting);
+            }
+            visiting.pop();
+            return;
+        }
+        if let Some(p) = self
+            .routes
+            .partner
+            .iter()
+            .find(|p| p.queues.iter().any(|q| q.eq_ignore_ascii_case(&name)))
+        {
+            ctx.trace.push(format!("resolve: {name} is the queue for partner {}", p.call));
+            ctx.queued.insert(p.call.to_uppercase());
+            return;
+        }
+        self.file(&name, hold, ctx);
+    }
+
+    fn file(&self, area: &str, hold: Option<&str>, ctx: &mut Ctx) {
+        let kind = if self.dir.areas.contains(area) { "area" } else { "new area or mailbox" };
+        match hold {
+            Some(h) => ctx.trace.push(format!("file: {area} ({kind}), held: {h}")),
+            None => ctx.trace.push(format!("file: {area} ({kind})")),
+        }
+        ctx.filings.insert(Filing { area: area.to_string(), hold: hold.map(String::from) });
+    }
+
+    fn finish(&self, input: &Input<'_>, mut ctx: Ctx) -> Routed {
+        if let Some(by) = ctx.refused {
+            return Routed { outcome: Outcome::Refused { by }, trace: ctx.trace };
+        }
+        let mut forward = ctx.queued.clone();
+        for p in &self.routes.partner {
+            let carried: Vec<&str> = ctx
+                .filings
+                .iter()
+                .filter(|f| p.areas.iter().any(|a| a.eq_ignore_ascii_case(&f.area)))
+                .map(|f| f.area.as_str())
+                .collect();
+            if !carried.is_empty() {
+                ctx.trace.push(format!("forward: {} carries {}", p.call, carried.join(", ")));
+                forward.insert(p.call.to_uppercase());
+            }
+        }
+        if let Some(src) = input.received_from {
+            let src = base_call(src);
+            let before = forward.len();
+            forward.retain(|p| base_call(p) != src);
+            if forward.len() < before {
+                ctx.trace.push(format!("forward: not back to {src}, which sent it"));
+                if ctx.filings.is_empty() && forward.is_empty() {
+                    // Its only route leads back where it came from: a loop. Hold it.
+                    let reason = format!("route leads back to {}", src.to_uppercase());
+                    self.file("hold", Some(&reason), &mut ctx);
+                }
+            }
+        }
+        if ctx.filings.is_empty() && forward.is_empty() {
+            let reason = ctx.failed.take().unwrap_or_else(|| "nothing to deliver to".into());
+            ctx.trace.push(format!("failed: {reason}"));
+            return Routed { outcome: Outcome::Failed { reason }, trace: ctx.trace };
+        }
+        Routed {
+            outcome: Outcome::Delivered {
+                filings: ctx.filings.into_iter().collect(),
+                forward: forward.into_iter().collect(),
+            },
+            trace: ctx.trace,
+        }
+    }
+
+    // ---- locality ----
+
+    fn own_base(&self) -> String {
+        self.station.callsign.base().to_ascii_lowercase()
+    }
+
+    fn is_own_host(&self, host: &str) -> bool {
+        base_call(host) == self.own_base()
+            || self.station.hosts.iter().any(|h| glob::matches(h, host))
+    }
+
+    fn is_local_name(&self, name: &str) -> bool {
+        self.routes.alias.contains_key(name)
+            || self.dir.areas.contains(name)
+            || self.dir.users.contains(name)
+            || self.routes.partner.iter().any(|p| p.queues.iter().any(|q| q == name))
+            || base_call(name) == self.own_base()
+    }
+
+    /// The station's own call with any SSID becomes the bare call.
+    fn local_name(&self, name: &str) -> String {
+        if name.parse::<Callsign>().is_ok() && base_call(name) == self.own_base() {
+            self.own_base()
+        } else {
+            name.to_string()
+        }
+    }
+
+    fn is_system_sender(&self, from: &str) -> bool {
+        let (user, host) = from.split_once('@').unwrap_or((from, ""));
+        matches!(user, "mailer-daemon" | "postmaster")
+            && (host.is_empty() || self.is_own_host(host))
+    }
+
+    fn locate(&self, a: &Address) -> Located {
+        let local = |name: &str| {
+            let user = self.local_name(name);
+            Located::Is(Class::Local, Fields { user, ..Default::default() })
+        };
+        match a {
+            Address::Flood { category, designator: None } => local(category),
+            Address::Flood { category, designator: Some(d) } if self.is_own_host(d) => {
+                local(category)
+            }
+            Address::Flood { category, designator: Some(d) } => Located::Is(
+                Class::Flood,
+                Fields {
+                    user: category.clone(),
+                    category: category.clone(),
+                    designator: d.clone(),
+                    ..Default::default()
+                },
+            ),
+            Address::Bare { user, bbs: None } => {
+                let known_remote = Callsign::looks_like(user)
+                    && !self.is_local_name(user)
+                    && self.dir.wp_users.contains_key(user);
+                if known_remote {
+                    Located::Is(Class::Bare, Fields { user: user.clone(), ..Default::default() })
+                } else {
+                    local(user)
+                }
+            }
+            Address::Bare { user, bbs: Some(b) } if self.is_own_host(b) => local(user),
+            Address::Bare { user, bbs: Some(b) } => Located::Is(
+                Class::Bare,
+                Fields { user: user.clone(), host: b.clone(), ..Default::default() },
+            ),
+            Address::Hierarchical { user, bbs: Some(b), .. } if self.is_own_host(b) => local(user),
+            Address::Hierarchical { user, bbs, hierarchy } => {
+                let host =
+                    bbs.iter().chain(hierarchy.iter()).cloned().collect::<Vec<_>>().join(".");
+                Located::Is(
+                    Class::Hierarchical,
+                    Fields { user: user.clone(), host, ..Default::default() },
+                )
+            }
+            Address::Internet { local: user, domain } if self.is_own_host(domain) => {
+                match user.rsplit_once('%') {
+                    Some((u, h)) => Located::Reroute(format!("{u}@{h}")),
+                    None => local(user),
+                }
+            }
+            Address::Internet { local: user, domain } => Located::Is(
+                Class::Internet,
+                Fields { user: user.clone(), host: domain.clone(), ..Default::default() },
+            ),
+            Address::Nts { zip, state } => Located::Is(
+                Class::Nts,
+                Fields {
+                    user: zip.clone(),
+                    zip: zip.clone(),
+                    state: state.clone().unwrap_or_default(),
+                    ..Default::default()
+                },
+            ),
+        }
+    }
+
+    /// White Pages completion of a bare address: the full hierarchical host.
+    fn complete(&self, f: &Fields) -> Option<String> {
+        let bbs = if f.host.is_empty() {
+            self.dir.wp_users.get(&f.user)?.clone()
+        } else {
+            f.host.clone()
+        };
+        Some(self.dir.wp_bbs.get(&bbs).cloned().unwrap_or(bbs)).filter(|h| h.contains('.'))
+    }
+}
+
+enum Located {
+    Is(Class, Fields),
+    Reroute(String),
+}
+
+fn src(rule: &Rule) -> &str {
+    rule.source.as_deref().unwrap_or("unnamed rule")
+}
+
+fn base_call(s: &str) -> String {
+    s.split('-').next().unwrap_or(s).to_ascii_lowercase()
+}
+
+/// `$category`, `$designator`, `$user`, `$host`, `$zip`, `$state`, then `$1`..`$9`.
+fn expand(template: &str, caps: &[String], f: &Fields) -> String {
+    let named = template
+        .replace("$category", &f.category)
+        .replace("$designator", &f.designator)
+        .replace("$user", &f.user)
+        .replace("$host", &f.host)
+        .replace("$zip", &f.zip)
+        .replace("$state", &f.state);
+    glob::substitute(&named, caps)
+}
+
+fn describe(a: &Address) -> String {
+    match a {
+        Address::Flood { category, designator } => match designator {
+            Some(d) => format!("flood, category={category}, designator={d}"),
+            None => format!("flood, category={category}, no designator"),
+        },
+        Address::Hierarchical { user, bbs, hierarchy } => {
+            format!(
+                "hierarchical, user={user}, bbs={}, hierarchy={}",
+                bbs.as_deref().unwrap_or("-"),
+                hierarchy.join(".")
+            )
+        }
+        Address::Bare { user, bbs } => {
+            format!("bare, user={user}, bbs={}", bbs.as_deref().unwrap_or("-"))
+        }
+        Address::Nts { zip, state } => {
+            format!("nts, zip={zip}, state={}", state.as_deref().unwrap_or("-"))
+        }
+        Address::Internet { local, domain } => format!("internet, local={local}, domain={domain}"),
+    }
+}

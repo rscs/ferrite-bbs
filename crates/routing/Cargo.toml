@@ -1,0 +1,15 @@
+[package]
+name = "ferrite-routing"
+description = "Routing engine: rules, holds, route simulate, and the JNOS rewrite translator"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ferrite-core.workspace = true
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.21"
+toml = "1.2.3"

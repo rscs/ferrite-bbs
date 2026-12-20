@@ -47,11 +47,29 @@ pub struct Paths {
     pub data_dir: PathBuf,
     /// The secrets file. Relative paths as for `data_dir`.
     pub secrets_file: Option<PathBuf>,
+    /// The routing rules. Relative paths as for `data_dir`.
+    #[serde(default = "default_routes_file")]
+    pub routes_file: PathBuf,
 }
 
 impl Default for Paths {
     fn default() -> Self {
-        Self { data_dir: default_data_dir(), secrets_file: None }
+        Self {
+            data_dir: default_data_dir(),
+            secrets_file: None,
+            routes_file: default_routes_file(),
+        }
+    }
+}
+
+fn default_routes_file() -> PathBuf {
+    PathBuf::from("routes.toml")
+}
+
+impl Paths {
+    /// The message database.
+    pub fn database(&self) -> PathBuf {
+        self.data_dir.join("ferrite.db")
     }
 }
 
@@ -221,6 +239,7 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
     let base = path.parent().unwrap_or(Path::new(""));
     config.paths.data_dir = resolve(base, &config.paths.data_dir);
     config.paths.secrets_file = config.paths.secrets_file.as_deref().map(|p| resolve(base, p));
+    config.paths.routes_file = resolve(base, &config.paths.routes_file);
     if let Some(socket) = &config.admin.socket
         && !is_pipe_name(socket)
     {

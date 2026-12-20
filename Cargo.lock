@@ -202,6 +202,7 @@ dependencies = [
  "ferrite-config",
  "ferrite-core",
  "ferrite-import",
+ "ferrite-routing",
  "ferrite-store",
  "jiff",
  "serde",
@@ -222,6 +223,16 @@ dependencies = [
  "jiff",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "ferrite-routing"
+version = "0.1.0"
+dependencies = [
+ "ferrite-core",
+ "serde",
+ "thiserror",
+ "toml",
 ]
 
 [[package]]

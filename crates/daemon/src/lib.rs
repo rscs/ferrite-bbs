@@ -4,6 +4,7 @@
 pub mod admin;
 pub mod logging;
 pub mod registry;
+pub mod route_cmd;
 
 use std::sync::Arc;
 
