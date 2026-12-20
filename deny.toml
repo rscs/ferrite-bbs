@@ -1,0 +1,43 @@
+# cargo-deny: checks every dependency, direct and indirect, on each CI run.
+#
+# The main purpose is to keep the project's license choice open. A single copyleft
+# crate anywhere in the tree would constrain how the binary can be released, so
+# only permissive licenses are allowed. Adding a license here is a project
+# decision, not a fix for a failing build.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.9
+# The list covers crates planned for later milestones (rustls is ISC, for example),
+# so an allowance nothing uses yet isn't a problem.
+unused-allowed-license = "allow"
+
+# This workspace's own crates have no license yet (see CLAUDE.md).
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

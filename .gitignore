@@ -1,0 +1,11 @@
+/target
+
+# Station data and captures are private and never belong in this repo.
+/private/
+*.pcap
+*.pcapng
+
+# Local configs and data from running the daemon in place.
+/ferrite.toml
+/secrets.toml
+/data/

@@ -1,0 +1,12 @@
+[package]
+name = "ferrite-core"
+description = "Core types: callsigns, addresses, BIDs, message types"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }

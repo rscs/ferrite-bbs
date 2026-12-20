@@ -1,0 +1,32 @@
+# ferrite-bbs configuration (example)
+#
+# Q1ABC is a placeholder. Q is never issued as a callsign prefix, so this
+# example can't impersonate a real station. Replace it with your own call.
+#
+# Check this file with:  ferrite-bbs --config ferrite.toml check-config
+
+[station]
+callsign = "Q1ABC"
+# hostname = "bbs.example.org"
+
+[paths]
+# Database and logs. Defaults to /var/lib/ferrite-bbs on Linux, and to ./data
+# (next to this file) elsewhere. Relative paths are relative to this file.
+# data_dir = "/var/lib/ferrite-bbs"
+
+# Passcodes and passwords go in a separate file, readable only by the daemon
+# (chmod 600), so this file can be shared safely when asking for help.
+# secrets_file = "secrets.toml"
+
+[log]
+level = "info"        # error, warn, info, debug, trace
+format = "text"       # text or json
+
+[log.subsystems]
+# Per-subsystem levels. A subsystem is a crate name without "ferrite-".
+# daemon = "debug"
+
+[admin]
+# The local endpoint for `ferrite-bbs status`. Defaults to
+# /run/ferrite-bbs/admin.sock on Linux and a named pipe on Windows.
+# socket = "/run/ferrite-bbs/admin.sock"

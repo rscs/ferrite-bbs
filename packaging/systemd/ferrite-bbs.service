@@ -1,0 +1,41 @@
+[Unit]
+Description=ferrite-bbs packet BBS and node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ferrite
+Group=ferrite
+ExecStartPre=/usr/bin/ferrite-bbs --config /etc/ferrite-bbs/ferrite.toml check-config
+ExecStart=/usr/bin/ferrite-bbs --config /etc/ferrite-bbs/ferrite.toml run
+Restart=on-failure
+RestartSec=5
+
+# /run/ferrite-bbs holds the admin socket (mode 0660). Members of the ferrite
+# group can run `ferrite-bbs status`.
+RuntimeDirectory=ferrite-bbs
+RuntimeDirectoryMode=0750
+# /var/lib/ferrite-bbs holds the database.
+StateDirectory=ferrite-bbs
+StateDirectoryMode=0750
+
+# Run without root.
+#   CAP_NET_BIND_SERVICE: ports below 1024 (SMTP on 25).
+#   CAP_NET_RAW: AXIP, which is IP protocol 93 and needs a raw socket.
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_RAW
+NoNewPrivileges=yes
+
+# Hardening.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
