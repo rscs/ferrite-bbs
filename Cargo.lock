@@ -442,6 +442,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrite-ax25"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "ferrite-config"
 version = "0.1.0"
 dependencies = [

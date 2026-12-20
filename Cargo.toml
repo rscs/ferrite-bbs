@@ -29,3 +29,4 @@ ferrite-pop3 = { path = "crates/pop3" }
 ferrite-fwd = { path = "crates/fwd" }
 ferrite-aprs = { path = "crates/aprs" }
 ferrite-web = { path = "crates/web" }
+ferrite-ax25 = { path = "crates/ax25" }
