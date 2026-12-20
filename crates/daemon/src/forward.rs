@@ -41,6 +41,7 @@ pub async fn answer<T: Terminal>(t: &mut T, fwd: &Forwarder, login: &str, sid: &
 /// it's within its hours. Runs every `interval` until `stop`.
 pub async fn scheduler(
     fwd: Arc<Forwarder>,
+    node: Option<crate::node::NodeHandle>,
     partners: Vec<Partner>,
     logins: BTreeMap<String, ForwardLogin>,
     interval: Duration,
@@ -59,8 +60,30 @@ pub async fn scheduler(
                 tracing::debug!(partner = %p.call, %why, "forwarding: not calling");
                 continue;
             }
+            if let Some(dest) = netrom_target(p) {
+                let Some(node) = &node else {
+                    tracing::warn!(partner = %p.call, "forwarding: netrom connect, but no NET/ROM node is configured");
+                    continue;
+                };
+                let user = ferrite_ax25::Address::new(fwd.station.callsign.base(), 0)
+                    .expect("station call");
+                match node.connect(user, dest).await {
+                    Ok(mut t) => match fwd.call(&mut t, &p.call.to_uppercase()).await {
+                        Ok(s) => {
+                            tracing::info!(partner = %p.call, summary = ?s, "forwarding session done (netrom)")
+                        }
+                        Err(e) => {
+                            tracing::warn!(partner = %p.call, error = %e, "forwarding over netrom failed")
+                        }
+                    },
+                    Err(e) => {
+                        tracing::warn!(partner = %p.call, error = %e, "netrom connect failed")
+                    }
+                }
+                continue;
+            }
             let Some(addr) = telnet_target(p) else {
-                tracing::debug!(partner = %p.call, connect = ?p.connect, "forwarding: no telnet connect string; skipped");
+                tracing::debug!(partner = %p.call, connect = ?p.connect, "forwarding: no usable connect string; skipped");
                 continue;
             };
             let Some(login) = logins.get(&p.call.to_uppercase()).or_else(|| logins.get(&p.call))
@@ -94,6 +117,13 @@ async fn due(store: &StoreHandle, p: &Partner) -> Result<(), String> {
         Ok(Ok(_)) => Err("nothing queued".into()),
         _ => Err("store unavailable".into()),
     }
+}
+
+/// `netrom CALL-n`: the partner's node.
+fn netrom_target(p: &Partner) -> Option<ferrite_ax25::Address> {
+    let c = p.connect.as_deref()?.trim();
+    let (kind, rest) = c.split_once(char::is_whitespace)?;
+    kind.eq_ignore_ascii_case("netrom").then(|| ferrite_ax25::Address::parse(rest.trim())).flatten()
 }
 
 /// `telnet host:port` or `tcp host:port`. Other kinds (`netrom ...`) aren't

@@ -48,6 +48,11 @@ pub struct Config {
     pub web: Listener,
     #[serde(default)]
     pub finger: Listener,
+    #[serde(default)]
+    pub netrom: NetRom,
+    /// AXIP/AXUDP ports, one per neighbor.
+    #[serde(default)]
+    pub axip: Vec<Axip>,
 }
 
 /// A plain listener: addresses, and an optional access list overriding
@@ -498,6 +503,84 @@ fn default_expire_at() -> String {
 pub struct ForwardLogin {
     pub login: String,
     pub password: Option<String>,
+}
+
+/// The NET/ROM node.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetRom {
+    /// The node's callsign with SSID, e.g. `Q1ABC-7`. No call, no node.
+    pub call: Option<String>,
+    /// The node's alias, up to six characters.
+    #[serde(default)]
+    pub alias: String,
+    /// Quality given to neighbors on AXIP ports (JNOS `netrom interface`).
+    #[serde(default = "default_port_quality")]
+    pub port_quality: u8,
+    /// Ignore routes below this quality (JNOS `netrom minquality`).
+    #[serde(default = "default_min_quality")]
+    pub min_quality: u8,
+    /// Minutes between NODES broadcasts.
+    #[serde(default = "default_nodes_minutes")]
+    pub broadcast_minutes: u64,
+    /// L4 window.
+    #[serde(default = "default_nr_window")]
+    pub window: u8,
+}
+
+fn default_port_quality() -> u8 {
+    203
+}
+
+fn default_min_quality() -> u8 {
+    160
+}
+
+fn default_nodes_minutes() -> u64 {
+    30
+}
+
+fn default_nr_window() -> u8 {
+    4
+}
+
+/// An AXIP or AXUDP port to one neighbor.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Axip {
+    pub name: String,
+    pub kind: AxipKind,
+    /// The peer: an IP address for `ip`, `host:port` for `udp`.
+    pub peer: String,
+    /// For `udp`: the local address to bind.
+    #[serde(default)]
+    pub bind: Option<std::net::SocketAddr>,
+    /// The neighbor node's callsign with SSID.
+    pub neighbor: String,
+    #[serde(default)]
+    pub neighbor_alias: Option<String>,
+    /// AX.25 window (`maxframe`) and packet length.
+    #[serde(default = "default_maxframe")]
+    pub maxframe: u8,
+    #[serde(default = "default_paclen")]
+    pub paclen: usize,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AxipKind {
+    /// IP protocol 93 (needs CAP_NET_RAW).
+    Ip,
+    /// UDP (AXUDP), e.g. through `axip-bridge`.
+    Udp,
+}
+
+fn default_maxframe() -> u8 {
+    4
+}
+
+fn default_paclen() -> usize {
+    256
 }
 
 /// The secrets file.

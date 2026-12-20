@@ -83,9 +83,21 @@ impl Transport {
     /// Waits for the next datagram.
     pub async fn recv(&self) -> io::Result<Received> {
         let mut buf = vec![0u8; 2048];
+        let socket = match self {
+            Self::RawIp { socket, .. } | Self::Udp { socket, .. } => socket,
+        };
+        let (n, from) = loop {
+            match socket.recv_from(&mut buf).await {
+                Ok(got) => break got,
+                // Windows reports an ICMP port-unreachable for an earlier send
+                // as a receive error (WSAECONNRESET). For a datagram socket it
+                // means nothing: the peer just isn't up yet.
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                Err(e) => return Err(e),
+            }
+        };
         match self {
-            Self::RawIp { socket, peers } => {
-                let (n, from) = socket.recv_from(&mut buf).await?;
+            Self::RawIp { peers, .. } => {
                 if !peers.contains(&from.ip()) {
                     return Ok(Received::Dropped { from, why: "not a configured peer" });
                 }
@@ -95,8 +107,7 @@ impl Transport {
                 };
                 Ok(decode(payload, from))
             }
-            Self::Udp { socket, peers } => {
-                let (n, from) = socket.recv_from(&mut buf).await?;
+            Self::Udp { peers, .. } => {
                 if !peers.contains(&from) {
                     return Ok(Received::Dropped { from, why: "not a configured peer" });
                 }

@@ -116,3 +116,26 @@ guest_login = true
 [finger]
 # RFC 1288 finger: who's on, and registration details. Off unless listed.
 # listen = ["0.0.0.0:79"]
+
+[netrom]
+# The NET/ROM node. Partners reached by NET/ROM use `connect = "netrom CALL-n"`
+# in routes.toml; incoming circuits get the mailbox, and BBS accounts that send
+# a SID are forwarded with.
+# call = "Q1ABC-7"
+# alias = "QABC"
+# port_quality = 203
+# min_quality = 160
+# broadcast_minutes = 30
+# window = 4
+
+# One port per neighbor. kind = "ip" is AXIP (IP protocol 93; needs
+# CAP_NET_RAW, which the systemd unit grants). kind = "udp" is AXUDP, e.g.
+# through axip-bridge on a machine that has raw IP.
+# [[axip]]
+# name = "TO-Q2XYZ"
+# kind = "ip"
+# peer = "44.0.0.1"
+# neighbor = "Q2XYZ-7"
+# neighbor_alias = "QXYZ"
+# maxframe = 4
+# paclen = 256

@@ -1,0 +1,471 @@
+//! The NET/ROM node: AXIP/AXUDP ports, an AX.25 link per neighbor, and the
+//! NET/ROM state machine, driven by one task.
+//!
+//! Incoming circuits become mailbox sessions identified by their link-layer
+//! callsign. A partner that then sends its SID is handed to the forwarder,
+//! exactly as over telnet. Outgoing circuits (`connect = "netrom CALL-n"` in
+//! routes.toml) are opened by the forwarding scheduler through [`NodeHandle`].
+
+use std::collections::HashMap;
+use std::io;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ferrite_ax25::{
+    Address, Control, Event, Frame, Link, PID_NETROM, Params as LinkParams, State, Unnumbered,
+};
+use ferrite_axip::{Received, Transport};
+use ferrite_config::{Axip, AxipKind, NetRom};
+use ferrite_fwd::Forwarder;
+use ferrite_mailbox::{Context, Ended, Identity, Terminal};
+use ferrite_netrom::{Node, Nodes, Out, Params as NodeParams};
+use tokio::sync::{mpsc, oneshot, watch};
+
+enum Cmd {
+    Connect {
+        user: Address,
+        dest: Address,
+        reply: oneshot::Sender<Result<CircuitTerminal, String>>,
+    },
+    Send {
+        circuit: u8,
+        data: Vec<u8>,
+    },
+    Close {
+        circuit: u8,
+    },
+}
+
+/// A handle for opening circuits.
+#[derive(Debug, Clone)]
+pub struct NodeHandle {
+    cmd: mpsc::Sender<Cmd>,
+    pub call: Address,
+}
+
+impl NodeHandle {
+    /// Opens a circuit from `user` to the node `dest`, waiting up to two
+    /// minutes for it to connect.
+    pub async fn connect(&self, user: Address, dest: Address) -> io::Result<CircuitTerminal> {
+        let (reply, wait) = oneshot::channel();
+        self.cmd
+            .send(Cmd::Connect { user, dest, reply })
+            .await
+            .map_err(|_| io::Error::other("node stopped"))?;
+        match tokio::time::timeout(Duration::from_secs(120), wait).await {
+            Ok(Ok(Ok(t))) => Ok(t),
+            Ok(Ok(Err(e))) => Err(io::Error::other(e)),
+            _ => Err(io::Error::new(io::ErrorKind::TimedOut, "circuit didn't connect")),
+        }
+    }
+}
+
+/// A NET/ROM circuit as a mailbox terminal. Packet radio text uses CR line
+/// endings; CR, LF, and CR LF all end a line on input.
+#[derive(Debug)]
+pub struct CircuitTerminal {
+    circuit: u8,
+    rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    cmd: mpsc::Sender<Cmd>,
+    buf: Vec<u8>,
+    peer: String,
+}
+
+impl CircuitTerminal {
+    async fn send(&self, data: Vec<u8>) -> io::Result<()> {
+        self.cmd
+            .send(Cmd::Send { circuit: self.circuit, data })
+            .await
+            .map_err(|_| io::Error::other("node stopped"))
+    }
+}
+
+impl Drop for CircuitTerminal {
+    fn drop(&mut self) {
+        let _ = self.cmd.try_send(Cmd::Close { circuit: self.circuit });
+    }
+}
+
+impl Terminal for CircuitTerminal {
+    async fn read_line(&mut self) -> io::Result<Option<String>> {
+        Ok(self.read_line_bytes().await?.map(|b| match String::from_utf8(b) {
+            Ok(s) => s,
+            Err(e) => e.into_bytes().iter().map(|&c| char::from(c)).collect(),
+        }))
+    }
+
+    async fn read_line_bytes(&mut self) -> io::Result<Option<Vec<u8>>> {
+        loop {
+            if let Some(i) = self.buf.iter().position(|&b| b == b'\r' || b == b'\n') {
+                let line = self.buf[..i].to_vec();
+                let mut end = i + 1;
+                if self.buf[i] == b'\r' && self.buf.get(end) == Some(&b'\n') {
+                    end += 1;
+                }
+                self.buf.drain(..end);
+                return Ok(Some(line));
+            }
+            match self.rx.recv().await {
+                Some(data) => self.buf.extend(data),
+                None => return Ok((!self.buf.is_empty()).then(|| std::mem::take(&mut self.buf))),
+            }
+        }
+    }
+
+    async fn write_text(&mut self, text: &str) -> io::Result<()> {
+        self.send(text.replace('\n', "\r").into_bytes()).await
+    }
+
+    async fn write_raw(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                out.push(b'\r');
+                i += 2;
+            } else {
+                out.push(if bytes[i] == b'\n' { b'\r' } else { bytes[i] });
+                i += 1;
+            }
+        }
+        self.send(out).await
+    }
+
+    fn peer(&self) -> String {
+        self.peer.clone()
+    }
+}
+
+struct Driver {
+    node: Node,
+    neighbors: Vec<(Address, String)>,
+    ports: Vec<Arc<Transport>>,
+    /// Which port reaches each neighbor.
+    port_of: HashMap<Address, usize>,
+    links: HashMap<Address, Link>,
+    link_params: HashMap<Address, LinkParams>,
+    circuits: HashMap<u8, mpsc::UnboundedSender<Vec<u8>>>,
+    connecting: HashMap<u8, (oneshot::Sender<Result<CircuitTerminal, String>>, CircuitTerminal)>,
+    cmd_tx: mpsc::Sender<Cmd>,
+    mailbox: Arc<Context>,
+    fwd: Arc<Forwarder>,
+}
+
+/// Starts the node if `[netrom] call` and at least one `[[axip]]` port are set.
+pub async fn start(
+    nr: &NetRom,
+    ports: &[Axip],
+    mailbox: Arc<Context>,
+    fwd: Arc<Forwarder>,
+    stop: watch::Receiver<bool>,
+) -> Option<NodeHandle> {
+    let call = Address::parse(nr.call.as_deref()?)?;
+    if ports.is_empty() {
+        tracing::warn!("netrom: a node call is set but there are no [[axip]] ports");
+        return None;
+    }
+    let params = NodeParams {
+        port_quality: nr.port_quality,
+        min_quality: nr.min_quality,
+        window: nr.window.clamp(1, 127),
+        ..Default::default()
+    };
+    let (cmd_tx, cmd_rx) = mpsc::channel(64);
+    let (frame_tx, frame_rx) = mpsc::channel::<(usize, Frame)>(256);
+    let mut driver = Driver {
+        node: Node::new(call.clone(), &nr.alias, params),
+        neighbors: Vec::new(),
+        ports: Vec::new(),
+        port_of: HashMap::new(),
+        links: HashMap::new(),
+        link_params: HashMap::new(),
+        circuits: HashMap::new(),
+        connecting: HashMap::new(),
+        cmd_tx: cmd_tx.clone(),
+        mailbox,
+        fwd,
+    };
+    for p in ports {
+        let Some(neighbor) = Address::parse(&p.neighbor) else {
+            tracing::error!(port = %p.name, neighbor = %p.neighbor, "axip: bad neighbor callsign; port skipped");
+            continue;
+        };
+        let transport = match open(p).await {
+            Ok(t) => Arc::new(t),
+            Err(e) => {
+                tracing::error!(port = %p.name, error = %e, "axip: port failed to open");
+                continue;
+            }
+        };
+        tracing::info!(port = %p.name, kind = ?p.kind, peer = %p.peer, %neighbor, "axip port open");
+        let idx = driver.ports.len();
+        driver.ports.push(transport.clone());
+        driver.port_of.insert(neighbor.clone(), idx);
+        driver.link_params.insert(
+            neighbor.clone(),
+            LinkParams {
+                window: p.maxframe.clamp(1, 7),
+                paclen: p.paclen.max(32),
+                ..Default::default()
+            },
+        );
+        let alias = p.neighbor_alias.clone().unwrap_or_default();
+        driver.node.add_neighbor(&neighbor, &alias);
+        driver.neighbors.push((neighbor, alias));
+        let tx = frame_tx.clone();
+        let name = p.name.clone();
+        tokio::spawn(async move {
+            loop {
+                match transport.recv().await {
+                    Ok(Received::Frame { frame, .. }) => {
+                        if tx.send((idx, frame)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(Received::Dropped { from, why }) => {
+                        tracing::debug!(port = %name, %from, why, "axip: dropped")
+                    }
+                    Err(e) => {
+                        tracing::warn!(port = %name, error = %e, "axip: receive failed");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        });
+    }
+    if driver.ports.is_empty() {
+        return None;
+    }
+    let every = Duration::from_secs(nr.broadcast_minutes.max(1) * 60);
+    tokio::spawn(driver.run(cmd_rx, frame_rx, every, stop));
+    Some(NodeHandle { cmd: cmd_tx, call })
+}
+
+/// Resolves once `stop` turns true; the borrow guard stays inside, so the
+/// driver future stays `Send`.
+async fn stopped(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|s| *s).await;
+}
+
+async fn open(p: &Axip) -> io::Result<Transport> {
+    match p.kind {
+        AxipKind::Ip => {
+            let ip = p
+                .peer
+                .parse()
+                .map_err(|_| io::Error::other(format!("bad peer address {}", p.peer)))?;
+            Transport::raw_ip(vec![ip])
+        }
+        AxipKind::Udp => {
+            let peer = tokio::net::lookup_host(&p.peer)
+                .await?
+                .next()
+                .ok_or_else(|| io::Error::other("peer didn't resolve"))?;
+            let bind = p.bind.unwrap_or_else(|| "0.0.0.0:10093".parse().expect("literal"));
+            Transport::udp(bind, vec![peer]).await
+        }
+    }
+}
+
+impl Driver {
+    async fn run(
+        mut self,
+        mut cmds: mpsc::Receiver<Cmd>,
+        mut frames: mpsc::Receiver<(usize, Frame)>,
+        every: Duration,
+        mut stop: watch::Receiver<bool>,
+    ) {
+        let mut broadcast = tokio::time::interval(every);
+        loop {
+            let deadline = self
+                .links
+                .values()
+                .filter_map(Link::next_deadline)
+                .chain(self.node.next_deadline())
+                .min()
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
+            tokio::select! {
+                Some((port, frame)) = frames.recv() => self.on_frame(port, frame).await,
+                Some(cmd) = cmds.recv() => self.on_cmd(cmd).await,
+                () = tokio::time::sleep_until(deadline.into()) => {
+                    let now = Instant::now();
+                    let neighbors: Vec<Address> = self.links.keys().cloned().collect();
+                    for n in neighbors {
+                        let evs = self.links.get_mut(&n).map(|l| l.tick(now)).unwrap_or_default();
+                        self.on_link_events(&n, evs).await;
+                    }
+                    let outs = self.node.tick(now);
+                    self.on_node(outs).await;
+                }
+                _ = broadcast.tick() => self.broadcast().await,
+                () = stopped(&mut stop) => return,
+            }
+        }
+    }
+
+    async fn transmit(&self, neighbor: &Address, frame: &Frame) {
+        let Some(&idx) = self.port_of.get(neighbor) else { return };
+        if let Err(e) = self.ports[idx].send(frame).await {
+            tracing::warn!(%neighbor, error = %e, "axip: send failed");
+        }
+    }
+
+    async fn broadcast(&mut self) {
+        // Keep configured neighbors in the table, then age the rest.
+        self.node.obsolesce();
+        for (n, alias) in self.neighbors.clone() {
+            self.node.add_neighbor(&n, &alias);
+        }
+        for info in self.node.nodes_broadcast() {
+            let frame = Frame {
+                dest: Address::parse("NODES").expect("literal"),
+                source: self.node.call.clone(),
+                digis: vec![],
+                command: true,
+                control: Control::U { kind: Unnumbered::Ui, pf: false },
+                pid: Some(PID_NETROM),
+                info,
+            };
+            for (n, _) in &self.neighbors {
+                self.transmit(n, &frame).await;
+            }
+        }
+    }
+
+    async fn on_frame(&mut self, port: usize, f: Frame) {
+        if f.dest.call() == "NODES"
+            && f.pid == Some(PID_NETROM)
+            && matches!(f.control, Control::U { kind: Unnumbered::Ui, .. })
+        {
+            if let Some(nodes) = Nodes::decode(&f.info) {
+                tracing::debug!(from = %f.source, entries = nodes.entries.len(), "netrom: NODES received");
+                self.port_of.entry(f.source.clone()).or_insert(port);
+                self.node.receive_nodes(&f.source, &nodes);
+            }
+            return;
+        }
+        if f.dest != self.node.call {
+            return;
+        }
+        let neighbor = f.source.clone();
+        self.port_of.entry(neighbor.clone()).or_insert(port);
+        let params = self.link_params.get(&neighbor).copied().unwrap_or_default();
+        let call = self.node.call.clone();
+        let link = self
+            .links
+            .entry(neighbor.clone())
+            .or_insert_with(|| Link::new(call, neighbor.clone(), params));
+        let evs = link.receive(&f, Instant::now());
+        self.on_link_events(&neighbor, evs).await;
+    }
+
+    async fn on_link_events(&mut self, neighbor: &Address, evs: Vec<Event>) {
+        for e in evs {
+            match e {
+                Event::Transmit(f) => self.transmit(neighbor, &f).await,
+                Event::Data { pid: PID_NETROM, data } => {
+                    let outs = self.node.receive(neighbor, &data, Instant::now());
+                    Box::pin(self.on_node(outs)).await;
+                }
+                Event::Data { pid, .. } => {
+                    tracing::debug!(%neighbor, pid, "ax25: data that isn't NET/ROM; ignored")
+                }
+                Event::Connected => tracing::info!(%neighbor, "ax25: link up"),
+                Event::Disconnected(why) => tracing::info!(%neighbor, why, "ax25: link down"),
+            }
+        }
+    }
+
+    async fn on_node(&mut self, outs: Vec<Out>) {
+        let now = Instant::now();
+        for o in outs {
+            match o {
+                Out::Send { neighbor, packet } => {
+                    let params = self.link_params.get(&neighbor).copied().unwrap_or_default();
+                    let call = self.node.call.clone();
+                    let link = self
+                        .links
+                        .entry(neighbor.clone())
+                        .or_insert_with(|| Link::new(call, neighbor.clone(), params));
+                    let mut evs = Vec::new();
+                    if link.state() == State::Disconnected {
+                        evs = link.connect(now);
+                    }
+                    evs.extend(link.send(PID_NETROM, &packet, now));
+                    Box::pin(self.on_link_events(&neighbor, evs)).await;
+                }
+                Out::Incoming { circuit, user, node } => {
+                    tracing::info!(circuit, %user, %node, "netrom: incoming circuit");
+                    let t = self.terminal(circuit, format!("netrom {user} via {node}"));
+                    self.spawn_session(t, user);
+                }
+                Out::Connected { circuit } => {
+                    if let Some((reply, t)) = self.connecting.remove(&circuit) {
+                        let _ = reply.send(Ok(t));
+                    }
+                }
+                Out::Data { circuit, data } => {
+                    if let Some(tx) = self.circuits.get(&circuit) {
+                        let _ = tx.send(data);
+                    }
+                }
+                Out::Closed { circuit, reason } => {
+                    tracing::info!(circuit, reason, "netrom: circuit closed");
+                    self.circuits.remove(&circuit);
+                    if let Some((reply, _)) = self.connecting.remove(&circuit) {
+                        let _ = reply.send(Err(reason.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    fn terminal(&mut self, circuit: u8, peer: String) -> CircuitTerminal {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.circuits.insert(circuit, tx);
+        CircuitTerminal { circuit, rx, cmd: self.cmd_tx.clone(), buf: Vec::new(), peer }
+    }
+
+    fn spawn_session(&self, mut t: CircuitTerminal, user: Address) {
+        let (cx, fwd) = (self.mailbox.clone(), self.fwd.clone());
+        tokio::spawn(async move {
+            let Ok(call) = user.to_string().parse::<ferrite_core::Callsign>() else {
+                let _ = t.write_text("Not a callsign.\n").await;
+                return;
+            };
+            match ferrite_mailbox::run(&mut t, &cx, Identity::Callsign(call)).await {
+                Ok(Ended::Forwarding { login, sid }) => {
+                    crate::forward::answer(&mut t, &fwd, &login, &sid).await
+                }
+                Ok(ended) => tracing::info!(%user, ?ended, "netrom session ended"),
+                Err(e) => tracing::debug!(%user, error = %e, "netrom session ended with an error"),
+            }
+        });
+    }
+
+    async fn on_cmd(&mut self, cmd: Cmd) {
+        let now = Instant::now();
+        match cmd {
+            Cmd::Connect { user, dest, reply } => match self.node.connect(&user, &dest, now) {
+                Ok((circuit, outs)) => {
+                    let t = self.terminal(circuit, format!("netrom {dest}"));
+                    self.connecting.insert(circuit, (reply, t));
+                    self.on_node(outs).await;
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(e.to_string()));
+                }
+            },
+            Cmd::Send { circuit, data } => {
+                let outs = self.node.send(circuit, &data, now);
+                self.on_node(outs).await;
+            }
+            Cmd::Close { circuit } => {
+                if self.circuits.contains_key(&circuit) {
+                    let outs = self.node.close(circuit, now);
+                    self.on_node(outs).await;
+                }
+            }
+        }
+    }
+}

@@ -34,6 +34,9 @@ ferrite-pop3.workspace = true
 ferrite-fwd.workspace = true
 ferrite-aprs.workspace = true
 ferrite-web.workspace = true
+ferrite-ax25.workspace = true
+ferrite-axip = { version = "0.1.0", path = "../axip" }
+ferrite-netrom = { version = "0.1.0", path = "../netrom" }
 
 [dev-dependencies]
 tempfile = "3.27.0"

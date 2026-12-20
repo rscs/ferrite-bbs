@@ -6,6 +6,7 @@ pub mod finger;
 pub mod forward;
 pub mod listen;
 pub mod logging;
+pub mod node;
 pub mod registry;
 pub mod route_cmd;
 pub mod telnet;
@@ -79,8 +80,17 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         hold_older_than: (config.forward.hold_older_than_days > 0)
             .then(|| std::time::Duration::from_secs(config.forward.hold_older_than_days * 86_400)),
     });
+    let node = node::start(
+        &config.netrom,
+        &config.axip,
+        mailbox.clone(),
+        forwarder.clone(),
+        stop_rx.clone(),
+    )
+    .await;
     tokio::spawn(forward::scheduler(
         forwarder.clone(),
+        node,
         mailbox.routes.partner.clone(),
         loaded.secrets.forward.clone(),
         std::time::Duration::from_secs(config.forward.interval_minutes.max(1) * 60),

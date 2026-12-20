@@ -104,5 +104,12 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
   cancel-safe telnet reader) that's not worth it yet.
 - **M8 (web UI and finger): done.** `[web]` and `[finger]` listeners; finger
   lives in the daemon (`finger.rs`).
-- **Next: M9.** AX.25 L2, AXIP (raw IP and UDP, plus `axip-bridge`), and
-  NET/ROM, with the forwarder running over L4.
+- **M9 (native stack): done.** AX.25 links, AXIP/AXUDP ports, and the
+  NET/ROM node run in one driver task (`daemon/src/node.rs`). Incoming circuits
+  get the mailbox, then forwarding on a SID. The scheduler forwards over
+  `connect = "netrom CALL-n"`. Tested between two daemons over AXUDP. Raw AXIP
+  is tested on Linux in `unshare -rn`. **Unverified against JNOS on the air.**
+- **What's left needs the user:** captures (AXIP with NODES, SMTP, convers),
+  the JNOS reference peer, then the Stage A and Stage B cutovers. Also
+  convers, FBB B1/B2 with LZHUF, and the license. See the hand-off in the
+  author's plan.
