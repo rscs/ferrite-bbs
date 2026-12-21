@@ -372,3 +372,22 @@ async fn sessions_follow_the_account() {
     let (_, home) = me.get("/").await;
     assert!(home.contains("name=\"password\""), "the session ended for good: {home}");
 }
+
+/// F110: the web takes roles as the CLI and SETROLE do. A bad set changes
+/// nothing; a good one is stored in the canonical form.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_web_parses_roles_like_everyone_else() {
+    let (addr, store) = server().await;
+    let op = Http::login(addr, "q1abc").await;
+    let roles = || async {
+        store.call(|s| s.user_by_login("Q3DEF")).await.unwrap().unwrap().unwrap().roles
+    };
+    for (form, status, after) in [
+        ("login=q3def&roles=user+sysop+bogus", 400, "user"),
+        ("login=q3def&roles=", 400, "user"),
+        ("login=q3def&roles=User%2C+SYSOP+user", 303, "user,sysop"),
+    ] {
+        assert_eq!(op.post("/sysop/users", form).await.0, status, "{form}");
+        assert_eq!(roles().await, after, "{form}");
+    }
+}

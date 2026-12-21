@@ -143,3 +143,31 @@ async fn a_failed_poll_isnt_an_empty_queue() {
     assert_eq!(c.poll().await, Ok(0), "empty, and said so");
     assert_eq!(c.uncertain().await, Ok(vec![]));
 }
+
+/// F110: the CLI takes roles as SETROLE and the web do.
+#[test]
+fn the_cli_parses_roles_like_everyone_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("station.db");
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ferrite-bbs"))
+            .args(["user"])
+            .args(args)
+            .args(["--db"])
+            .arg(&db)
+            .output()
+            .unwrap()
+    };
+    let out = cli(&["add", "Q3DEF", "--roles", "user"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let roles = || Store::open(&db).unwrap().user_by_login("Q3DEF").unwrap().unwrap().roles;
+    for (input, ok, after) in [
+        ("user sysop bogus", false, "user"),
+        ("", false, "user"),
+        ("User, SYSOP user", true, "user,sysop"),
+    ] {
+        let out = cli(&["roles", "Q3DEF", input]);
+        assert_eq!(out.status.success(), ok, "{input:?}: {}", text(&out));
+        assert_eq!(roles(), after, "{input:?}");
+    }
+}

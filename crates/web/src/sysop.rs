@@ -11,7 +11,7 @@ use serde::Deserialize;
 use crate::{Web, esc, page, seg};
 
 /// The roles an account can have, as `ferrite-bbs user roles` takes them.
-const ROLES: &[&str] = &["user", "sysop", "bbs", "no-send", "no-read", "disabled"];
+use ferrite_mailbox::auth::ROLES;
 
 pub(crate) async fn users(State(web): State<Web>, headers: HeaderMap) -> Response {
     let Some(me) = web.session(&headers).await.filter(|m| m.sysop) else {
@@ -66,23 +66,21 @@ pub(crate) async fn set_roles(
     let Some(me) = web.session(&headers).await.filter(|m| m.sysop) else {
         return Redirect::to("/").into_response();
     };
-    let roles: Vec<String> = f
-        .roles
-        .split([',', ' '])
-        .map(|r| r.trim().to_ascii_lowercase())
-        .filter(|r| !r.is_empty())
-        .collect();
-    if let Some(bad) = roles.iter().find(|r| !ROLES.contains(&r.as_str())) {
-        let body = format!("<p>Unknown role {}. Roles are {}.</p>", esc(bad), ROLES.join(", "));
-        return (StatusCode::BAD_REQUEST, page(&web, "Users", Some(&me), &body)).into_response();
-    }
+    // Parsed as every interface parses roles (F110).
+    let roles = match ferrite_mailbox::auth::parse_roles(&f.roles) {
+        Ok(r) => r,
+        Err(e) => {
+            let body = format!("<p>Not changed: {}.</p>", esc(&e));
+            return (StatusCode::BAD_REQUEST, page(&web, "Users", Some(&me), &body))
+                .into_response();
+        }
+    };
     let login = f.login.trim().to_uppercase();
-    if login.eq_ignore_ascii_case(&me.login) && !roles.iter().any(|r| r == "sysop") {
+    if login.eq_ignore_ascii_case(&me.login) && !roles.split(',').any(|r| r == "sysop") {
         let body = "<p>That would take away your own sysop role. Use another sysop account, \
                     or <code>ferrite-bbs user roles</code>.</p>";
         return (StatusCode::BAD_REQUEST, page(&web, "Users", Some(&me), body)).into_response();
     }
-    let roles = roles.join(",");
     let (l, r) = (login.clone(), roles.clone());
     let changed = web
         .store(move |s| {

@@ -9,13 +9,9 @@ use anyhow::bail;
 use ferrite_core::Callsign;
 use ferrite_store::{Store, UserRecord};
 
-const ROLES: &[&str] = &["user", "sysop", "bbs", "no-send", "no-read", "disabled"];
-
-fn check_roles(roles: &str) -> anyhow::Result<()> {
-    if let Some(bad) = roles.split(',').find(|r| !ROLES.contains(r)) {
-        bail!("unknown role {bad:?}; roles are {}", ROLES.join(", "));
-    }
-    Ok(())
+/// Roles as every interface takes them (`mailbox::auth::parse_roles`).
+fn check_roles(roles: &str) -> anyhow::Result<String> {
+    ferrite_mailbox::auth::parse_roles(roles).map_err(anyhow::Error::msg)
 }
 
 fn login(call: &str) -> anyhow::Result<String> {
@@ -24,7 +20,7 @@ fn login(call: &str) -> anyhow::Result<String> {
 }
 
 pub fn add(db: &Path, call: &str, roles: &str) -> anyhow::Result<()> {
-    check_roles(roles)?;
+    let roles = &check_roles(roles)?;
     let login = login(call)?;
     let mut store = Store::open(db)?;
     if store.user_by_login(&login)?.is_some() {
@@ -61,7 +57,7 @@ pub fn passwd(db: &Path, call: &str) -> anyhow::Result<()> {
 }
 
 pub fn set_roles(db: &Path, call: &str, roles: &str) -> anyhow::Result<()> {
-    check_roles(roles)?;
+    let roles = &check_roles(roles)?;
     let login = login(call)?;
     let mut store = Store::open(db)?;
     let Some(user) = store.user_by_login(&login)? else { bail!("no such user {login}") };

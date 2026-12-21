@@ -549,3 +549,23 @@ async fn hold_and_release_at_the_prompt() {
     let (_, out) = session(&cx, &["q1abc", "sysop-pw", "A tech", "RELEASE 1", "B"]).await;
     assert_eq!(queued().await, 1, "released: it goes: {out}");
 }
+
+/// F110: SETROLE takes everything after the call, parsed as every interface
+/// parses roles; anything wrong leaves the roles as they were.
+#[tokio::test]
+async fn setrole_parses_the_whole_line() {
+    let (cx, store) = context(vec![]);
+    let roles = || async {
+        store.call(|s| s.user_by_login("Q3DEF")).await.unwrap().unwrap().unwrap().roles
+    };
+    for (input, said, after) in [
+        ("SETROLE Q3DEF user sysop bogus", "Not changed: unknown role", "user"),
+        ("SETROLE Q3DEF", "Usage: SETROLE", "user"),
+        ("SETROLE Q3DEF User, SYSOP user", "Roles of Q3DEF: user,sysop.", "user,sysop"),
+        ("SETROLE Q1ABC user", "your own sysop role", "user,sysop"),
+    ] {
+        let (_, out) = session(&cx, &["q1abc", "sysop-pw", input, "B"]).await;
+        assert!(out.contains(said), "{input}: {out}");
+        assert_eq!(roles().await, after, "{input}");
+    }
+}

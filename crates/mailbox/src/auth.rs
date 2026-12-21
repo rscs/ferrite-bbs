@@ -33,6 +33,31 @@ pub async fn verify(store: &StoreHandle, login: &str, password: &str) -> Option<
     }
 }
 
+/// Every role an account can have, in the order they're stored.
+pub const ROLES: &[&str] = &["user", "sysop", "bbs", "no-send", "no-read", "disabled"];
+
+/// A set of roles as every interface takes it (the CLI, `SETROLE`, the web):
+/// names separated by commas or spaces, in any case; each must be one of
+/// [`ROLES`]; a name given twice counts once; at least one. Returns them as
+/// stored, in [`ROLES`] order (`user,sysop`). Any problem rejects the whole
+/// change, so the account keeps its roles (F110).
+pub fn parse_roles(input: &str) -> Result<String, String> {
+    let mut wanted: Vec<&str> = Vec::new();
+    for name in input.split([',', ' ', '\t']).map(str::trim).filter(|n| !n.is_empty()) {
+        let lower = name.to_ascii_lowercase();
+        let Some(role) = ROLES.iter().find(|r| **r == lower) else {
+            return Err(format!("unknown role {name:?}; roles are {}", ROLES.join(", ")));
+        };
+        if !wanted.contains(role) {
+            wanted.push(role);
+        }
+    }
+    if wanted.is_empty() {
+        return Err(format!("give at least one role: {}", ROLES.join(", ")));
+    }
+    Ok(ROLES.iter().filter(|r| wanted.contains(r)).copied().collect::<Vec<_>>().join(","))
+}
+
 /// SASL PLAIN (RFC 4616): base64 of `authzid NUL authcid NUL password`.
 /// Returns (authcid, password). An authzid other than the authcid isn't
 /// allowed (no proxy logins).
@@ -79,6 +104,23 @@ pub fn ssh_fingerprint(stored: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn roles_parse_the_same_everywhere() {
+        for (input, want) in [
+            ("user", Ok("user")),
+            ("user,sysop", Ok("user,sysop")),
+            ("user sysop", Ok("user,sysop")),
+            ("User, SYSOP", Ok("user,sysop")),
+            ("sysop,user,user", Ok("user,sysop")),
+            ("no-send  user", Ok("user,no-send")),
+        ] {
+            assert_eq!(parse_roles(input).as_deref(), want, "{input:?}");
+        }
+        for bad in ["", "  ,", "user sysop bogus", "admin"] {
+            assert!(parse_roles(bad).is_err(), "{bad:?}");
+        }
+    }
     use super::*;
     use ferrite_core::base64::encode;
 

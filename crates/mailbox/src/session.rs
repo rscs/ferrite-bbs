@@ -1140,18 +1140,28 @@ impl<'a> Session<'a> {
         t.write_text(&out).await
     }
 
+    /// `SETROLE call roles`: everything after the call is the roles, parsed
+    /// as everywhere else (F110). Nothing changes unless all of it is good.
     async fn set_role<T: Terminal>(&self, t: &mut T, rest: &str) -> io::Result<()> {
-        let mut parts = rest.split_whitespace();
-        let (Some(login), Some(roles)) = (parts.next(), parts.next()) else {
+        let rest = rest.trim();
+        let (login, roles) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        if login.is_empty() || roles.trim().is_empty() {
             return t
-                .write_text("Usage: SETROLE call user,sysop,bbs,no-send,no-read,disabled\n")
+                .write_text(&format!(
+                    "Usage: SETROLE call roles (any of {})\n",
+                    crate::auth::ROLES.join(", ")
+                ))
                 .await;
-        };
-        const KNOWN: &[&str] = &["user", "sysop", "bbs", "no-send", "no-read", "disabled"];
-        if let Some(bad) = roles.split(',').find(|r| !KNOWN.contains(r)) {
-            return t.write_text(&format!("Unknown role {bad}.\n")).await;
         }
-        let (l, r) = (login.to_uppercase(), roles.to_string());
+        let roles = match crate::auth::parse_roles(roles) {
+            Ok(r) => r,
+            Err(e) => return t.write_text(&format!("Not changed: {e}.\n")).await,
+        };
+        let login = login.to_uppercase();
+        if login.eq_ignore_ascii_case(&self.user.login) && !roles.split(',').any(|r| r == "sysop") {
+            return t.write_text("Not changed: that would take away your own sysop role.\n").await;
+        }
+        let (l, r) = (login.clone(), roles.clone());
         let done = self
             .store(move |s| {
                 let Some(u) = s.user_by_login(&l)? else { return Ok(false) };
@@ -1159,7 +1169,11 @@ impl<'a> Session<'a> {
                 Ok(true)
             })
             .await?;
-        t.write_text(if done { "Roles set.\n" } else { "No such user.\n" }).await
+        if done {
+            t.write_text(&format!("Roles of {login}: {roles}.\n")).await
+        } else {
+            t.write_text("No such user.\n").await
+        }
     }
 
     // ---- gateways ----
