@@ -40,8 +40,14 @@ pub fn translate_jnos(dir: &Path, output: &Path, station: &Station) -> anyhow::R
         &f.areas,
     );
     let text = translate::render(&t, &dir.display().to_string());
-    // Prove the output loads before writing it.
-    Routes::parse(&output.display().to_string(), &text).context("the translation doesn't load")?;
+    // Prove the output loads before writing it; if it doesn't, the notes say
+    // why (a malformed forwarding schedule, say).
+    if let Err(e) = Routes::parse(&output.display().to_string(), &text) {
+        for n in &t.notes {
+            eprintln!("{}: {}", n.source, n.message);
+        }
+        return Err(anyhow::anyhow!(e).context("the translation doesn't load"));
+    }
     std::fs::write(output, &text).with_context(|| format!("writing {}", output.display()))?;
     println!(
         "{} rewrite rules: {} dropped as built in, {} rule copies placed; {} aliases; {} partners",

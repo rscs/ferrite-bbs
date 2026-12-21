@@ -343,6 +343,8 @@ impl Router {
         fields: &Fields,
     ) -> Option<(&'r Rule, Vec<String>, Fields, usize)> {
         let from = from.map(str::to_lowercase);
+        // System mail skips sender rules, in whichever section they sit.
+        let system = from.as_deref().is_some_and(|f| self.is_system_sender(f));
         let section = match class {
             Class::Local => &self.routes.local_rules,
             Class::Flood => &self.routes.flood,
@@ -351,9 +353,12 @@ impl Router {
             Class::Nts => &self.routes.nts,
             Class::Internet => &self.routes.internet,
         };
-        section.iter().enumerate().find_map(|(i, r)| {
-            self.rule_matches(r, to, from.as_deref(), fields).map(|c| (r, c, fields.clone(), i + 1))
-        })
+        section.iter().enumerate().filter(|(_, r)| !(system && r.from.is_some())).find_map(
+            |(i, r)| {
+                self.rule_matches(r, to, from.as_deref(), fields)
+                    .map(|c| (r, c, fields.clone(), i + 1))
+            },
+        )
     }
 
     /// Captures from `to` if every condition of `rule` holds.
@@ -452,32 +457,48 @@ impl Router {
                 .push(format!("resolve: !ng!{target} (newsgroup gateway) unsupported; skipped"));
             return;
         }
-        if !visiting.contains(&name)
-            && let Some(targets) = self.routes.alias.get(&name)
-        {
-            ctx.trace.push(format!("resolve: alias {name} -> {}", targets.join(", ")));
-            // A target naming the alias itself (`all -> all`) skips the alias step
-            // on the way down, because `visiting` holds the name. It is then a
-            // partner queue or an area like any other name.
-            visiting.push(name.clone());
-            for t in targets {
-                self.resolve(t, hold, input, ctx, depth, visiting);
+        if let Some(targets) = self.routes.alias.get(&name) {
+            match visiting.iter().position(|v| *v == name) {
+                None => {
+                    ctx.trace.push(format!("resolve: alias {name} -> {}", targets.join(", ")));
+                    visiting.push(name.clone());
+                    for t in targets {
+                        self.resolve(t, hold, input, ctx, depth, visiting);
+                    }
+                    visiting.pop();
+                    return;
+                }
+                // A target naming the alias itself (`all -> all`) skips the
+                // alias step on the way down. It is then a partner queue or an
+                // area like any other name.
+                Some(i) if i + 1 == visiting.len() => {}
+                // A longer loop (`team -> group -> team`) is an error, not a
+                // filing under whichever name it came back to (F93).
+                Some(i) => {
+                    let path = format!("{} -> {name}", visiting[i..].join(" -> "));
+                    ctx.trace.push(format!("resolve: alias loop {path}"));
+                    ctx.failed = Some(format!("alias loop: {path}"));
+                    return;
+                }
             }
-            visiting.pop();
-            return;
         }
-        if let Some(p) = self
+        // A queue several partners list goes to each of them (F92).
+        let owners: Vec<String> = self
             .routes
             .partner
             .iter()
-            .find(|p| p.queues.iter().any(|q| q.eq_ignore_ascii_case(&name)))
-        {
-            let d = ctx.delivery(&p.call.to_uppercase(), hold);
-            ctx.trace.push(match &d.to {
-                Some(a) => format!("resolve: {name} is the queue for partner {}, to {a}", p.call),
-                None => format!("resolve: {name} is the queue for partner {}", p.call),
-            });
-            add_delivery(&mut ctx.queued, d);
+            .filter(|p| p.queues.iter().any(|q| q.eq_ignore_ascii_case(&name)))
+            .map(|p| p.call.to_uppercase())
+            .collect();
+        if !owners.is_empty() {
+            for call in owners {
+                let d = ctx.delivery(&call, hold);
+                ctx.trace.push(match &d.to {
+                    Some(a) => format!("resolve: {name} is a queue for partner {call}, to {a}"),
+                    None => format!("resolve: {name} is a queue for partner {call}"),
+                });
+                add_delivery(&mut ctx.queued, d);
+            }
             return;
         }
         self.file(&name, hold, ctx);

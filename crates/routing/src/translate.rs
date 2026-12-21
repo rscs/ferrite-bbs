@@ -11,10 +11,19 @@
 //! - `forward.bbs`: partner blocks separated by `---`. Each has `CALL hhhh`, a
 //!   connect line, then the mailboxes forwarded to that partner.
 //!
-//! Each rewrite rule is placed into every section whose class of address it can
-//! match, in its original order, so JNOS's first-match behavior is preserved
-//! within each class. Rules that match both bulletins and personal mail are
+//! Each rewrite rule, sender rules included, is placed into every section whose
+//! class of address it can match, in its original order, so the first matching
+//! line wins as in the file (F86). Placement errs toward more sections: a name
+//! without `@` that could be local or bare goes in all of the local, bare, and
+//! hierarchical sections, since which one an address falls in depends on the
+//! directory (F87). Rules that match both bulletins and personal mail are
 //! flagged for review, because that is how `*@*noam*`-style accidents happen.
+//!
+//! A rule is dropped as built in only when what's built in does the same:
+//! `*@host $1 r` (the host is this station), `*%*@host $1@$2 r` (the route
+//! hack), a sender rule for this station's system mail (`mailer-daemon` or
+//! `postmaster`), and `CALL-* CALL r` (this station's SSIDs). Anything
+//! narrower stays a rule (F88, F89, F90).
 
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
@@ -106,10 +115,26 @@ pub fn translate(files: &JnosFiles<'_>, station: &Station, areas: &HashSet<Strin
         let (n0, head) = &b[0];
         let mut head_tokens = head.split_whitespace();
         let call = head_tokens.next().unwrap_or_default().to_uppercase();
-        let hours = head_tokens.next().and_then(|h| {
-            (h.len() == 4 && h.bytes().all(|c| c.is_ascii_digit()))
-                .then(|| format!("{}-{}", &h[..2], &h[2..]))
-        });
+        // `hhhh`, or nothing for any time. Anything else is kept as written, so
+        // the rules don't load until a person fixes it: a typo mustn't become
+        // "call at any hour" (F91).
+        let hours = match head_tokens.next() {
+            None => None,
+            Some(h) if h.len() == 4 && h.bytes().all(|c| c.is_ascii_digit()) => {
+                Some(format!("{}-{}", &h[..2], &h[2..]))
+            }
+            Some(h) => {
+                note(
+                    &mut notes,
+                    format!("forward.bbs:{n0}"),
+                    format!(
+                        "{call}: hours {h:?} aren't hhhh (e.g. 0023); kept as written, so \
+                         the rules won't load until it's fixed"
+                    ),
+                );
+                Some(h.to_string())
+            }
+        };
         if call.parse::<ferrite_core::Callsign>().is_err() {
             note(
                 &mut notes,
@@ -144,6 +169,31 @@ pub fn translate(files: &JnosFiles<'_>, station: &Station, areas: &HashSet<Strin
             );
         }
         routes.partner.push(p);
+    }
+    // A queue listed for several partners goes to all of them (F92): say so.
+    let mut queues: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+    for p in &routes.partner {
+        for q in &p.queues {
+            queues.entry(q).or_default().push(&p.call);
+        }
+    }
+    for (q, owners) in queues.iter().filter(|(_, o)| o.len() > 1) {
+        notes.push(Note {
+            source: "forward.bbs".into(),
+            message: format!(
+                "queue {q} is listed for {}; mail for it goes to each of them",
+                owners.join(" and ")
+            ),
+        });
+    }
+    // Alias loops longer than a name naming itself fail when routed (F93).
+    for name in routes.alias.keys() {
+        if let Some(path) = alias_loop(&routes.alias, name) {
+            notes.push(Note {
+                source: "alias".into(),
+                message: format!("{path} is a loop; mail to {name} will fail to route"),
+            });
+        }
     }
 
     // rewrite, first pass: rules that only say "this host is us".
@@ -188,8 +238,19 @@ pub fn translate(files: &JnosFiles<'_>, station: &Station, areas: &HashSet<Strin
     for (source, to, from, repl, again) in parsed {
         let refers_to_us = to.contains(&own)
             || routes.local.hosts.iter().any(|h| to.contains(h.trim_start_matches("*.")));
-        let normalizes = again && (repl == "$1" || repl == "$1@$2");
-        if normalizes && refers_to_us {
+        // The whole user carried over: `*@host $1`, or `*%*@host $1@$2`. A
+        // narrower user (`desk*@host`) is a real transform, kept (F88).
+        let user = to.split_once('@').map_or("", |(u, _)| u);
+        let normalizes =
+            again && ((repl == "$1" && user == "*") || (repl == "$1@$2" && user == "*%*"));
+        // Built in for system mail only: the sender must be this station's
+        // mailer-daemon or postmaster, as the engine exempts (F89).
+        let system_sender = from.as_deref().is_some_and(|f| {
+            let (u, h) = f.split_once('@').unwrap_or((f, ""));
+            matches!(u, "mailer-daemon" | "postmaster")
+                && (h.is_empty() || h.trim_end_matches('*').starts_with(&own) || h.contains(&own))
+        });
+        if normalizes && refers_to_us && (from.is_none() || system_sender) {
             match &from {
                 Some(_) => note(
                     &mut notes,
@@ -216,7 +277,9 @@ pub fn translate(files: &JnosFiles<'_>, station: &Station, areas: &HashSet<Strin
             dropped += 1;
             continue;
         }
-        if again && to.starts_with(&format!("{own}-")) {
+        // This station's SSIDs going to its call is built in; an SSID with
+        // its own destination is a rule (F90).
+        if again && to.starts_with(&format!("{own}-")) && repl == own {
             note(&mut notes, source, "SSIDs of this station's call; built in".into());
             dropped += 1;
             continue;
@@ -255,14 +318,11 @@ pub fn translate(files: &JnosFiles<'_>, station: &Station, areas: &HashSet<Strin
             rule.deliver = vec![repl.clone()];
         }
 
-        if let Some(f) = from {
-            // `to` stays exactly as JNOS had it: `*@*` doesn't match an address
-            // without an @, and the translation keeps that.
-            rule.from = Some(f);
-            routes.sender.push(rule);
-            placed += 1;
-            continue;
-        }
+        // A sender rule goes in the class sections too, in its place in the
+        // file, so it can't jump ahead of an earlier rule (F86). `to` stays
+        // exactly as JNOS had it: `*@*` doesn't match an address without an @.
+        let sender = from.is_some();
+        rule.from = from;
 
         let (classes, plain_flood) = classes_for(&probe, &to);
         if classes.is_empty() {
@@ -279,7 +339,7 @@ pub fn translate(files: &JnosFiles<'_>, station: &Station, areas: &HashSet<Strin
             .any(|c| matches!(c, Class::Hierarchical | Class::Bare | Class::Internet));
         let any_user_wild_host =
             to.split_once('@').is_some_and(|(user, host)| user == "*" && host.contains('*'));
-        if plain_flood && personal && any_user_wild_host {
+        if plain_flood && personal && any_user_wild_host && !sender {
             note(
                 &mut notes,
                 source.clone(),
@@ -314,10 +374,62 @@ fn lines(text: Option<&str>) -> impl Iterator<Item = (usize, &str)> {
         .filter(|(_, l)| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
 }
 
+/// A loop through `name` in `alias` longer than `name` naming itself, as a
+/// path (`team -> group -> team`).
+fn alias_loop(
+    alias: &std::collections::BTreeMap<String, Vec<String>>,
+    name: &str,
+) -> Option<String> {
+    fn walk(
+        alias: &std::collections::BTreeMap<String, Vec<String>>,
+        name: &str,
+        start: &str,
+        path: &mut Vec<String>,
+    ) -> bool {
+        for t in alias.get(name).into_iter().flatten() {
+            if t == start && path.len() > 1 {
+                path.push(t.clone());
+                return true;
+            }
+            if t == name || path.contains(t) {
+                continue;
+            }
+            if alias.contains_key(t) {
+                path.push(t.clone());
+                if walk(alias, t, start, path) {
+                    return true;
+                }
+                path.pop();
+            }
+        }
+        false
+    }
+    let mut path = vec![name.to_string()];
+    walk(alias, name, name, &mut path).then(|| path.join(" -> "))
+}
+
 /// The classes of address a JNOS pattern can match, found by filling each `*`
-/// with sample text and classifying the results for every message type.
-/// Also returns whether any flood match had an undotted designator.
+/// (and `?`, with a letter and a digit) with sample text and classifying the
+/// results for every message type. Also returns whether any flood match had
+/// an undotted designator.
 fn classes_for(router: &Router, pattern: &str) -> (BTreeSet<Class>, bool) {
+    let mut out = BTreeSet::new();
+    let mut plain_flood = false;
+    for q in ["x", "2"] {
+        let (c, f) = classes_with(router, &pattern.replace('?', q));
+        out.extend(c);
+        plain_flood |= f;
+    }
+    // Whether a name without @ is local, bare, or (by White Pages) remote
+    // depends on the directory when the mail arrives, not now: place it in
+    // all three (F87).
+    if !pattern.contains('@') && (out.contains(&Class::Local) || out.contains(&Class::Bare)) {
+        out.extend([Class::Local, Class::Bare, Class::Hierarchical]);
+    }
+    (out, plain_flood)
+}
+
+fn classes_with(router: &Router, pattern: &str) -> (BTreeSet<Class>, bool) {
     const FILL: &[&str] = &["", "q9zzz", "x", "x.y"];
     // Without an @ in the pattern, a `*` can also swallow an @host.
     const SPAN: &[&str] = &["x@ww", "x@q9zzz", "x@q9zzz.#r.ny.usa.noam", "x@mail.example.org"];
@@ -339,7 +451,6 @@ fn classes_for(router: &Router, pattern: &str) -> (BTreeSet<Class>, bool) {
             s.push_str(fills[index[i - 1]]);
             s.push_str(piece);
         }
-        let s = s.replace('?', "x");
         for kind in [
             Some(MessageType::Personal),
             Some(MessageType::Bulletin),
@@ -439,8 +550,11 @@ jnos*@ww tcpip
         let r = &t.routes;
         assert_eq!(r.local.hosts, vec!["q1abc.example.org", "*.q1abc.example.org"]);
         assert_eq!(t.rules_dropped, 5, "{:#?}", t.notes);
-        assert_eq!(r.sender.len(), 2);
-        assert_eq!(r.sender[1].hold.as_deref(), Some("rewrite:5: sender rule"));
+        // Sender rules sit in the class sections, in file order (F86).
+        assert!(r.sender.is_empty());
+        let spam = r.flood.iter().find(|x| x.source.as_deref() == Some("rewrite:5")).unwrap();
+        assert_eq!(spam.hold.as_deref(), Some("rewrite:5: sender rule"));
+        assert_eq!(spam.from.as_deref(), Some("spam"));
         assert_eq!(r.partner[0].call, "Q2XYZ");
         assert_eq!(r.partner[0].hours.as_deref(), Some("00-23"));
         assert_eq!(r.partner[0].connect.as_deref(), Some("netrom Q2XYZ-7"));
