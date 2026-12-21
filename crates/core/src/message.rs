@@ -99,9 +99,59 @@ impl fmt::Display for Bid {
     }
 }
 
+/// A stored message's body: everything after the blank line that ends the
+/// header, whether lines end in CRLF or (in some imported or gatewayed mail)
+/// bare LF; the first blank line of either kind counts. A message with no
+/// blank line is all body, so nothing is hidden.
+pub fn body_of(raw: &[u8]) -> &[u8] {
+    let blank = |rest: &'_ [u8]| -> Option<usize> {
+        if rest.starts_with(b"\r\n") {
+            Some(2)
+        } else if rest.starts_with(b"\n") {
+            Some(1)
+        } else {
+            None
+        }
+    };
+    if let Some(n) = blank(raw) {
+        return &raw[n..];
+    }
+    for (i, _) in raw.iter().enumerate().filter(|(_, b)| **b == b'\n') {
+        if let Some(n) = blank(&raw[i + 1..]) {
+            return &raw[i + 1 + n..];
+        }
+    }
+    raw
+}
+
+/// Stored text for display: UTF-8 if it is, otherwise Latin-1, which older
+/// packet software sends. Never lossy.
+pub fn decode_text(b: &[u8]) -> String {
+    match std::str::from_utf8(b) {
+        Ok(s) => s.to_string(),
+        Err(_) => b.iter().map(|&c| char::from(c)).collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bodies_and_text() {
+        assert_eq!(body_of(b"Subject: x\r\n\r\nhello\r\n"), b"hello\r\n");
+        assert_eq!(body_of(b"Subject: x\n\nhello\n"), b"hello\n", "bare LF");
+        assert_eq!(
+            body_of(b"Subject: x\n\nA\r\n\r\nB\r\n"),
+            b"A\r\n\r\nB\r\n",
+            "the first blank line"
+        );
+        assert_eq!(body_of(b"Subject: x\r\n\r\nA\n\nB\n"), b"A\n\nB\n");
+        assert_eq!(body_of(b"\r\nbody only"), b"body only");
+        assert_eq!(body_of(b"no headers at all"), b"no headers at all");
+        assert_eq!(decode_text("Café".as_bytes()), "Café");
+        assert_eq!(decode_text(b"Caf\xe9"), "Café", "Latin-1");
+    }
 
     #[test]
     fn message_type_letters_round_trip() {

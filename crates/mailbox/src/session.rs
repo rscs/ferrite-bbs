@@ -666,7 +666,7 @@ impl<'a> Session<'a> {
             }
             head.push('\n');
             t.write_text(&head).await?;
-            t.write_raw(body_of(&raw.raw)).await?;
+            t.write_raw(ferrite_core::message::body_of(&raw.raw)).await?;
         }
         t.write_text("\n").await?;
         // Stopped partway (Q at the more-prompt, a timeout, a disconnect):
@@ -1343,16 +1343,6 @@ fn list_line(e: &ListEntry) -> String {
     )
 }
 
-/// The body: everything after the header block.
-fn body_of(raw: &[u8]) -> &[u8] {
-    for (sep, len) in [(&b"\r\n\r\n"[..], 4), (&b"\n\n"[..], 2)] {
-        if let Some(i) = raw.windows(sep.len()).position(|w| w == sep) {
-            return &raw[i + len..];
-        }
-    }
-    raw
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1378,8 +1368,5 @@ mod tests {
     }
 
     #[test]
-    fn body_after_headers() {
-        assert_eq!(body_of(b"Subject: x\r\n\r\nhello\r\n"), b"hello\r\n");
-        assert_eq!(body_of(b"no headers at all"), b"no headers at all");
-    }
+    fn body_after_headers() {}
 }

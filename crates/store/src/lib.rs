@@ -439,7 +439,28 @@ impl Tx<'_> {
         )?)
     }
 
-    /// Marks every message currently in `area_id` as read for `user_id`.
+    /// Marks read, for `user_id`, the live messages in `area_id` the user can
+    /// see: all of them with `held_too`, otherwise those not held. A held
+    /// message keeps its state, so once released it shows as new (F35).
+    /// Returns how many were marked.
+    pub fn mark_visible_read(&self, user_id: i64, area_id: i64, held_too: bool) -> Result<usize> {
+        let uids: Vec<i64> = {
+            let mut stmt = self.tx.prepare(
+                "SELECT uid FROM message_areas
+                 WHERE area_id = ?1 AND killed_at IS NULL AND (?2 OR hold_reason IS NULL)
+                 ORDER BY uid",
+            )?;
+            let rows = stmt.query_map(params![area_id, held_too], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for &uid in &uids {
+            self.mark_read(user_id, area_id, uid)?;
+        }
+        Ok(uids.len())
+    }
+
+    /// Marks every message currently in `area_id` as read for `user_id`, held
+    /// or not: for the importer, carrying over what was read in JNOS.
     pub fn mark_area_read(&self, user_id: i64, area_id: i64) -> Result<()> {
         self.tx.execute(
             "INSERT INTO read_marks (user_id, area_id, high_water_uid)

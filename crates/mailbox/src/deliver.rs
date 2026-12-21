@@ -167,7 +167,7 @@ fn prepare(
     let to_wp = filings.iter().any(|f| crate::wp::SINKS.contains(&f.area.as_str()));
     filings.retain(|f| !crate::wp::SINKS.contains(&f.area.as_str()));
     let wp_updates = if to_wp {
-        let body = p.raw.map_or(p.body, body_of);
+        let body = p.raw.map_or(p.body, ferrite_core::message::body_of);
         crate::wp::parse_body(body)
     } else {
         Vec::new()
@@ -317,14 +317,6 @@ fn wrap_raw(p: &Post<'_>, raw: &[u8], bid: &str, own: &str) -> Vec<u8> {
         out.extend_from_slice(b"\r\n");
     }
     out
-}
-
-/// The body: everything after the header block.
-fn body_of(raw: &[u8]) -> &[u8] {
-    match raw.windows(4).position(|w| w == b"\r\n\r\n") {
-        Some(i) => &raw[i + 4..],
-        None => raw,
-    }
 }
 
 /// Upper-case base 36, so a counter stays short inside a 12-character BID.

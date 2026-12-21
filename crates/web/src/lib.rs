@@ -523,11 +523,9 @@ async fn feed(State(web): State<Web>, headers: HeaderMap, Path(name): Path<Strin
         seg(&name)
     );
     for (e, raw) in &entries {
-        let body = match raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            Some(i) => &raw[i + 4..],
-            None => &raw[..],
-        };
-        let text = String::from_utf8_lossy(body).replace("\r\n", "\n");
+        // The body only, decoded as the web reader does (F36).
+        let body = ferrite_core::message::body_of(raw);
+        let text = ferrite_core::message::decode_text(body).replace("\r\n", "\n");
         let _ = write!(
             x,
             "<entry>\n<title>{}</title>\n<id>tag:{},2026:area/{}/{}</id>\n\
@@ -705,9 +703,11 @@ async fn read_all(
         Ok(None) => return (StatusCode::NOT_FOUND, "no such area").into_response(),
         Err(r) => return r,
     };
-    let uid = me.user_id;
-    match web.store(move |s| s.transaction(|tx| tx.mark_area_read(uid, id))).await {
-        Ok(()) => {
+    // What this user sees: held messages are hidden from all but sysops, and
+    // stay unread until they can be seen (F35).
+    let (uid, held_too) = (me.user_id, me.sysop);
+    match web.store(move |s| s.transaction(|tx| tx.mark_visible_read(uid, id, held_too))).await {
+        Ok(_) => {
             Redirect::to(&format!("/area/{}", seg(&name.to_ascii_lowercase()))).into_response()
         }
         Err(r) => r,
@@ -839,7 +839,7 @@ async fn read(
         return (StatusCode::NOT_FOUND, "no such message").into_response();
     };
     let _ = web.store(move |s| s.transaction(|tx| tx.mark_read(uid, id, n))).await;
-    let text = decode(&raw.raw);
+    let text = ferrite_core::message::decode_text(&raw.raw);
     let mut actions = String::from("<div class=\"actions\">");
     if let Some(p) = prev {
         let _ = write!(actions, "<a href=\"/area/{}/{p}\">&larr; Previous</a> ", seg(&name));
@@ -919,14 +919,6 @@ async fn kill(
             Redirect::to(&format!("/area/{}", seg(&name))).into_response()
         }
         Err(r) => r,
-    }
-}
-
-/// UTF-8 if valid, otherwise Latin-1.
-fn decode(b: &[u8]) -> String {
-    match std::str::from_utf8(b) {
-        Ok(s) => s.to_string(),
-        Err(_) => b.iter().map(|&c| char::from(c)).collect(),
     }
 }
 

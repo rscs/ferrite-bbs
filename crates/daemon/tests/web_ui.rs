@@ -218,3 +218,90 @@ async fn user_and_sysop_pages() {
     let (_, r) = op.get("/sysop/queue").await;
     assert!(r.contains("Nothing is waiting"), "{r}");
 }
+
+/// Holds (or releases, with `None`) tech's message `uid`.
+async fn hold(store: &StoreHandle, uid: i64, hold: Option<ferrite_store::Hold>) {
+    let area = store.call(|s| s.area_id("tech")).await.unwrap().unwrap().unwrap();
+    let done = store
+        .call(move |s| s.transaction(|tx| tx.set_hold(area, uid, hold.as_ref())))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(done);
+}
+
+/// F35: Mark all read marks what the user can see. A message held at the
+/// time stays unread, so it shows as new once released. A sysop sees held
+/// messages, so theirs are marked too.
+#[tokio::test(flavor = "multi_thread")]
+async fn mark_all_read_spares_what_was_hidden() {
+    let (addr, store) = server().await;
+    let me = Http::login(addr, "q3def").await;
+    hold(&store, 2, Some(ferrite_store::Hold::Manual)).await;
+    let (_, list) = me.get("/area/tech").await;
+    assert!(list.contains("Ohms law") && !list.contains("Feedline loss"));
+    assert_eq!(me.post("/area/tech/read", "").await.0, 303);
+    let (_, list) = me.get("/area/tech").await;
+    assert!(!list.contains("<strong>new</strong>"), "what was shown is read: {list}");
+    hold(&store, 2, None).await;
+    let (_, list) = me.get("/area/tech").await;
+    assert!(list.contains("Feedline loss"));
+    assert_eq!(list.matches("<strong>new</strong>").count(), 1, "the released one is new: {list}");
+
+    let op = Http::login(addr, "q1abc").await;
+    hold(&store, 2, Some(ferrite_store::Hold::Manual)).await;
+    assert_eq!(op.post("/area/tech/read", "").await.0, 303);
+    hold(&store, 2, None).await;
+    let (_, list) = op.get("/area/tech").await;
+    assert!(!list.contains("<strong>new</strong>"), "the sysop saw it held: {list}");
+}
+
+/// F36: a feed entry is the body only, decoded as the web reader decodes it,
+/// for CRLF and bare-LF mail, in UTF-8 and in Latin-1.
+#[tokio::test(flavor = "multi_thread")]
+async fn atom_shows_the_body_in_any_line_ending_and_charset() {
+    let cases: [(&str, &[u8]); 4] = [
+        ("crlf-utf8", "Subject: crlf-utf8\r\n\r\nCafé\r\n".as_bytes()),
+        ("crlf-latin1", b"Subject: crlf-latin1\r\n\r\nCaf\xe9\r\n"),
+        ("lf-utf8", "Subject: lf-utf8\n\nCafé\n".as_bytes()),
+        ("lf-latin1", b"Subject: lf-latin1\n\nCaf\xe9\n"),
+    ];
+    let (addr, store) = server().await;
+    let me = Http::login(addr, "q3def").await;
+    for (subject, raw) in cases {
+        let raw = raw.to_vec();
+        store
+            .call(move |s| {
+                let area = s.area_id("tech")?.unwrap();
+                s.transaction(|tx| {
+                    let m = tx.insert_message(&NewMessage {
+                        kind: Some('B'),
+                        subject: Some(subject.into()),
+                        origin: "test".into(),
+                        raw,
+                        ..Default::default()
+                    })?;
+                    tx.add_to_area(m, area, None)
+                })
+            })
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let (status, atom) = me.get("/feed/tech").await;
+    assert_eq!(status, 200);
+    for (subject, _) in cases {
+        let entry = atom
+            .split("<entry>")
+            .find(|e| e.contains(&format!("<title>{subject}</title>")))
+            .unwrap_or_else(|| panic!("{subject}: {atom}"));
+        let content = entry
+            .split("<content type=\"text\">")
+            .nth(1)
+            .unwrap()
+            .split("</content>")
+            .next()
+            .unwrap();
+        assert_eq!(content, "Café\n", "{subject}");
+    }
+}
