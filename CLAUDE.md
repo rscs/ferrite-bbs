@@ -44,7 +44,7 @@ Front ends never depend on each other (test-only dependencies are fine).
 Shared account logic, such as passwords and SSH keys, lives in
 `mailbox::auth`.
 
-`packaging/` holds the example config and the systemd unit. The production target is
+`packaging/` holds the example config, the systemd unit, and `install.sh` (install, upgrade, rollback; no RPM, by decision). `docs/cutover.md` is the install and cutover runbook. The production target is
 Fedora x86-64 under systemd, running as an unprivileged user with
 `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW`.
 
@@ -146,5 +146,4 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
 - Slack notifications for new NTS traffic and personal mail. Each user chooses which
   mailboxes and areas notify them. Webhook URL in the secrets file.
 - NTS traffic desk: outstanding traffic by ZIP and age, and marking it handled.
-- `.rpm` package and a cutover runbook.
 - FBB B1/B2 compressed forwarding (needs a capture to verify).
