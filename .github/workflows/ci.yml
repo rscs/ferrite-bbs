@@ -18,6 +18,8 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked
+      # The installer's upgrade, recovery, and rollback, against a scratch root.
+      - run: bash packaging/test-install.sh
 
   test:
     strategy:

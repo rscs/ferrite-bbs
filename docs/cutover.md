@@ -178,7 +178,7 @@ server before using it for the real cutover:
 ```sh
 sudo systemctl stop ferrite-bbs
 sudo rm -f /var/lib/ferrite-bbs/ferrite.db /var/lib/ferrite-bbs/ferrite.db-wal     /var/lib/ferrite-bbs/ferrite.db-shm
-sudo rm -rf /var/lib/ferrite-bbs/backups/*
+sudo rm -rf /var/lib/ferrite-bbs/backups/*   # beside the database, if data_dir is elsewhere
 ```
 
 Then copy the JNOS files again and import, as above. Keep
@@ -288,11 +288,14 @@ sudo packaging/install.sh
 ```
 
 The script checks the new binary against your config before changing
-anything. It then stops the service, backs up the database to
-`/var/lib/ferrite-bbs/backups/` (keeping the last five), and keeps the old
-binary as `/usr/bin/ferrite-bbs.previous`. Finally it installs the new one
-and starts the service again. If the new binary doesn't start, the old binary
-and the database backup are put back automatically.
+anything, and asks it where the database is (`check-config --database`). It
+then stops the service; if the service won't stop, the script stops there,
+having changed nothing. Next it backs up the database to `backups/` beside
+it, keeping the last five. Each backup has a manifest naming the database and
+the two binaries, and checksums. The script keeps the old binary as
+`/usr/bin/ferrite-bbs.previous`, installs the new one, and starts the service
+again. If the new binary doesn't start, the old binary and this upgrade's
+own backup are put back automatically.
 
 To go back later:
 
@@ -303,8 +306,16 @@ sudo packaging/install.sh rollback --database   # ...and the backup from that up
 
 The database only migrates forward. A binary older than the database refuses
 to start, and the log says it's too new. That's when `--database` is
-needed. It loses any mail that arrived after that backup, so roll back soon
-or not at all.
+needed. It restores only the backup taken when the current binary replaced
+the previous one, and refuses if there is none. The backup is copied and
+checked before the service is stopped or anything else is changed. The
+database it replaces goes to `backups/replaced-*`, so mail that arrived
+after the backup isn't lost, but it isn't in the restored database either.
+Roll back soon or not at all.
+
+`packaging/test-install.sh` rehearses all of this (a failed stop, a failed
+backup, a failed start, a damaged or missing backup, a restore that can't be
+copied) against a scratch directory, without root. CI runs it.
 
 ## 9. Changing the configuration
 

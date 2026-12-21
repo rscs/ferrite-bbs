@@ -25,7 +25,12 @@ enum Command {
     /// Run the daemon in the foreground.
     Run,
     /// Check the config file and exit: 0 if it is valid, 1 if not.
-    CheckConfig,
+    CheckConfig {
+        /// Print only the database's path, as the daemon would use it (for
+        /// scripts, such as the installer's backups).
+        #[arg(long)]
+        database: bool,
+    },
     /// Show what a running daemon is doing.
     Status {
         /// The admin socket or pipe. Defaults to the one named in the config.
@@ -208,7 +213,7 @@ fn main() -> ExitCode {
     let config_path = cli.config.unwrap_or_else(ferrite_config::default_config_path);
     let result = match cli.command {
         Command::Run => run(config_path),
-        Command::CheckConfig => check_config(config_path),
+        Command::CheckConfig { database } => check_config(config_path, database),
         Command::Status { socket, json } => status(config_path, socket, json),
         Command::ImportJnos { dir, db, unread } => import_jnos(dir, db, unread),
         Command::TranslateJnos { dir, output, callsign } => {
@@ -253,8 +258,12 @@ fn run(config_path: PathBuf) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn check_config(config_path: PathBuf) -> anyhow::Result<ExitCode> {
+fn check_config(config_path: PathBuf, database: bool) -> anyhow::Result<ExitCode> {
     match ferrite_config::load(&config_path) {
+        Ok(loaded) if database => {
+            println!("{}", loaded.config.paths.database().display());
+            Ok(ExitCode::SUCCESS)
+        }
         Ok(loaded) => {
             for w in &loaded.warnings {
                 eprintln!("warning: {w}");

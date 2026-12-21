@@ -7,17 +7,25 @@
 #   sudo packaging/install.sh rollback          go back to the previous binary
 #   sudo packaging/install.sh rollback --database
 #                                               ...and the database backup
-#                                               taken at the last upgrade
+#                                               taken when it was replaced
 #
 # What it does:
 # - First time: makes the `ferrite` system user, /etc/ferrite-bbs (with the
 #   example config, to edit), /var/lib/ferrite-bbs, and the systemd unit.
 #   It doesn't start the service.
 # - Every time: checks the new binary against the config before touching
-#   anything, stops the service, backs up the database, keeps the old binary
-#   as ferrite-bbs.previous, installs the new one, and starts the service
-#   again if it was running. If it then fails to start, the old binary and the
-#   database backup are put back.
+#   anything, stops the service (and stops there if it won't stop), backs up
+#   the database the config names, keeps the old binary as
+#   ferrite-bbs.previous, installs the new one, and starts the service again
+#   if it was running. If it then fails to start, the old binary and this
+#   upgrade's own database backup are put back.
+#
+# Backups go in backups/ beside the database. Each has a manifest naming the
+# database and the binaries it was taken between, and checksums. A restore
+# uses only a backup that matches: the one this upgrade made, or for a manual
+# rollback, one taken when the current binary replaced the previous one. It
+# is copied and checked before anything is replaced, and the database it
+# replaces is kept in backups/ (it has any mail newer than the backup).
 #
 # Config files that exist are never overwritten. The database only migrates
 # forward: an older binary refuses a newer database, which is why rollback
@@ -25,20 +33,38 @@
 
 set -euo pipefail
 
-BIN=/usr/bin/ferrite-bbs
-ETC=/etc/ferrite-bbs
-DATA=/var/lib/ferrite-bbs
-BACKUPS=$DATA/backups
-UNIT=/etc/systemd/system/ferrite-bbs.service
+# Everything is under $ROOT, normally /. The installer's tests point it at a
+# scratch directory, with stand-ins for systemctl and the rest on PATH.
+ROOT=${FERRITE_INSTALL_ROOT:-}
+BIN=$ROOT/usr/bin/ferrite-bbs
+ETC=$ROOT/etc/ferrite-bbs
+DATA=$ROOT/var/lib/ferrite-bbs
+UNIT=$ROOT/etc/systemd/system/ferrite-bbs.service
 SERVICE=ferrite-bbs
 KEEP=5
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 say() { echo "==> $*"; }
-die() { echo "install.sh: $*" >&2; exit 1; }
 
-[[ $(id -u) -eq 0 ]] || die "run as root (sudo)"
+# On the way out after a failure: remove what was staged, and if the service
+# was stopped for a change that didn't happen, start it again (the old binary
+# is still in place).
+STAGED=()
+RESTART=no
+die() {
+    echo "install.sh: $*" >&2
+    if (( ${#STAGED[@]} )); then rm -f "${STAGED[@]}"; fi
+    if [[ $RESTART == yes ]]; then
+        if systemctl start "$SERVICE"; then
+            echo "install.sh: started $SERVICE again, unchanged" >&2
+        fi
+    fi
+    exit 1
+}
+
+[[ -n $ROOT || $(id -u) -eq 0 ]] || die "run as root (sudo)"
 command -v systemctl >/dev/null || die "needs systemd"
+command -v sha256sum >/dev/null || die "needs sha256sum (coreutils)"
 
 relabel() {
     # SELinux: give the file the label its location calls for.
@@ -49,39 +75,139 @@ check_config() {
     runuser -u ferrite -- "$1" --config "$ETC/ferrite.toml" check-config
 }
 
+# The database the daemon uses, from the same config, as binary $1 reads it.
+database_of() {
+    local db
+    db=$(runuser -u ferrite -- "$1" --config "$ETC/ferrite.toml" check-config --database) ||
+        die "$1 couldn't say where the database is (check-config --database)"
+    [[ $db == /* ]] || die "the database path isn't absolute: $db"
+    echo "$db"
+}
+
+sum_of() { sha256sum < "$1" | cut -d' ' -f1; }
+
 started() {
     systemctl start "$SERVICE" || true
-    sleep 5
+    sleep "${FERRITE_START_WAIT:-5}"
     systemctl is-active --quiet "$SERVICE"
 }
 
-backup_database() {
-    [[ -f $DATA/ferrite.db ]] || return 0
-    local to
-    to=$BACKUPS/$(date -u +%Y%m%dT%H%M%SZ)
-    mkdir -p "$to"
-    for f in ferrite.db ferrite.db-wal ferrite.db-shm; do
-        if [[ -f $DATA/$f ]]; then cp -a "$DATA/$f" "$to/"; fi
+# Stops the service and makes sure it stopped: a database can't be copied or
+# replaced safely under a running daemon.
+stop_service() {
+    systemctl stop "$SERVICE" || die "couldn't stop $SERVICE; $1"
+    if systemctl is-active --quiet "$SERVICE"; then
+        die "$SERVICE is still running; $1"
+    fi
+}
+
+# The database's files that matter: the file itself and an unmerged log.
+# (-shm is rebuilt on open.)
+database_files() {
+    local f
+    for f in "$1" "$1-wal"; do
+        if [[ -f $f ]]; then echo "$f"; fi
     done
-    chown -R ferrite:ferrite "$BACKUPS"
-    chmod 0750 "$BACKUPS" "$to"
-    say "database backed up to $to"
-    # Keep the newest $KEEP.
-    find "$BACKUPS" -mindepth 1 -maxdepth 1 -type d | sort | head -n -"$KEEP" | xargs -r rm -rf
 }
 
-latest_backup() {
-    find "$BACKUPS" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort | tail -n 1
+# Backs up database $1, between binaries with sums $2 (being replaced; "none"
+# the first time) and $3 (the new one). Sets BACKUP to the backup made, or
+# leaves it empty if there was no database yet.
+BACKUP=
+backup_database() {
+    local db=$1 previous=$2 upgrade=$3 dir f
+    if [[ ! -f $db ]]; then
+        say "no database at $db yet: nothing to back up"
+        return 0
+    fi
+    dir=$(dirname "$db")/backups/$(date -u +%Y%m%dT%H%M%SZ)
+    local n=0 base=$dir
+    while [[ -e $dir ]]; do dir=$base-$((++n)); done
+    mkdir -p "$dir"
+    : > "$dir/SHA256SUMS"
+    while read -r f; do
+        cp -a "$f" "$dir/" || die "couldn't copy $f to $dir; nothing was changed"
+        echo "$(sum_of "$f")  $(basename "$f")" >> "$dir/SHA256SUMS"
+    done < <(database_files "$db")
+    (cd "$dir" && sha256sum --quiet -c SHA256SUMS) ||
+        die "the backup in $dir doesn't match the database; nothing was changed"
+    cat > "$dir/manifest" <<EOF
+database=$db
+previous=$previous
+upgrade=$upgrade
+taken=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+EOF
+    chown -R ferrite:ferrite "$(dirname "$dir")"
+    chmod 0750 "$(dirname "$dir")" "$dir"
+    BACKUP=$dir
+    say "database backed up to $dir"
+    # Keep the newest $KEEP upgrade backups (not the replaced-* copies).
+    find "$(dirname "$dir")" -mindepth 1 -maxdepth 1 -type d -name '2*' | sort |
+        head -n -"$KEEP" | xargs -r rm -rf
 }
 
-restore_database() {
-    local from
-    from=$(latest_backup)
-    [[ -n $from && -f $from/ferrite.db ]] || die "no database backup in $BACKUPS"
-    rm -f "$DATA/ferrite.db" "$DATA/ferrite.db-wal" "$DATA/ferrite.db-shm"
-    cp -a "$from"/ferrite.db* "$DATA/"
-    chown ferrite:ferrite "$DATA"/ferrite.db*
-    say "database restored from $from"
+manifest() { sed -n "s/^$2=//p" "$1/manifest"; }
+
+# The newest backup of database $1 taken when binary $3 replaced binary $2
+# (by their sums), if any.
+matching_backup() {
+    local db=$1 previous=$2 upgrade=$3 dir found=
+    for dir in "$(dirname "$db")"/backups/2*/; do
+        dir=${dir%/}
+        [[ -f $dir/manifest ]] || continue
+        if [[ $(manifest "$dir" database) == "$db" && $(manifest "$dir" previous) == "$previous" &&
+              $(manifest "$dir" upgrade) == "$upgrade" ]]; then
+            found=$dir
+        fi
+    done
+    echo "$found"
+}
+
+# Restoring backup $1 is two steps. First it's copied beside its database
+# (as .restoring) and the copy checked against the backup's sums; this changes
+# nothing, so it's done before stopping anything.
+stage_restore() {
+    local dir=$1 db name stage
+    db=$(manifest "$dir" database)
+    name=$(basename "$db")
+    [[ -f $dir/$name ]] || die "the backup in $dir has no $name; $2"
+    (cd "$dir" && sha256sum --quiet -c SHA256SUMS) || die "the backup in $dir is damaged; $2"
+    stage=$db.restoring
+    STAGED+=("$stage" "$stage-wal")
+    rm -f "$stage" "$stage-wal"
+    cp -a "$dir/$name" "$stage" || die "couldn't copy the backup; $2"
+    if [[ -f $dir/$name-wal ]]; then
+        cp -a "$dir/$name-wal" "$stage-wal" || die "couldn't copy the backup; $2"
+    fi
+    while read -r sum file; do
+        [[ $(sum_of "$stage${file#"$name"}") == "$sum" ]] ||
+            die "the copy of the backup doesn't match it; $2"
+    done < "$dir/SHA256SUMS"
+}
+
+# Then, with the service stopped, the current database is moved aside (kept
+# in backups/replaced-*: it has any mail newer than the backup) and the
+# checked copy moved into place. If that fails, the current one goes back.
+commit_restore() {
+    local dir=$1 db stage kept f
+    db=$(manifest "$dir" database)
+    stage=$db.restoring
+    kept=$(dirname "$db")/backups/replaced-$(date -u +%Y%m%dT%H%M%SZ)
+    mkdir -p "$kept"
+    for f in "$db" "$db-wal" "$db-shm"; do
+        if [[ -f $f ]]; then mv "$f" "$kept/"; fi
+    done
+    if ! { mv "$stage" "$db" && { [[ ! -f $stage-wal ]] || mv "$stage-wal" "$db-wal"; }; }; then
+        rm -f "$db" "$db-wal"
+        for f in "$kept"/*; do
+            if [[ -f $f ]]; then mv "$f" "$(dirname "$db")/"; fi
+        done
+        die "couldn't put the backup in place; the database is as it was"
+    fi
+    STAGED=()
+    while read -r f; do chown ferrite:ferrite "$f"; done < <(database_files "$db")
+    say "database restored from $dir"
+    say "the database it replaced is kept in $kept"
 }
 
 install_files() {
@@ -92,7 +218,7 @@ install_files() {
         say "made the ferrite system user"
     fi
     install -d -m 0750 -o root -g ferrite "$ETC"
-    install -d -m 0750 -o ferrite -g ferrite "$DATA" "$BACKUPS"
+    install -d -m 0750 -o ferrite -g ferrite "$DATA"
     for f in ferrite.toml routes.toml; do
         if [[ ! -e $ETC/$f ]]; then
             install -m 0640 -o root -g ferrite "$HERE/$f.example" "$ETC/$f"
@@ -117,6 +243,7 @@ cmd_install() {
 
     # Stage the new binary where the ferrite user can run it, and check it
     # against the config before changing anything.
+    STAGED+=("$BIN.new")
     install -m 0755 "$new" "$BIN.new"
     relabel "$BIN.new"
     say "new: $("$BIN.new" --version)"
@@ -124,19 +251,28 @@ cmd_install() {
         rm -f "$BIN.new"
         die "the new binary rejects $ETC/ferrite.toml; nothing was changed"
     fi
+    local db
+    db=$(database_of "$BIN.new")
 
     local running=no
     if systemctl is-active --quiet "$SERVICE"; then
         running=yes
         say "stopping $SERVICE"
-        systemctl stop "$SERVICE"
+        stop_service "nothing was changed"
+        # From here until the new binary is in place, a failure starts the
+        # old one again.
+        RESTART=yes
     fi
-    backup_database
+    local previous=none
+    if [[ -e $BIN ]]; then previous=$(sum_of "$BIN"); fi
+    backup_database "$db" "$previous" "$(sum_of "$BIN.new")"
     if [[ -e $BIN ]]; then
         cp -a "$BIN" "$BIN.previous"
         say "kept the old binary as $BIN.previous ($("$BIN" --version))"
     fi
     mv -f "$BIN.new" "$BIN"
+    STAGED=()
+    RESTART=no
     relabel "$BIN"
 
     if [[ $first == yes ]]; then
@@ -160,12 +296,19 @@ EOF
     fi
     echo "install.sh: $SERVICE didn't start with the new binary:" >&2
     journalctl -u "$SERVICE" -n 30 --no-pager >&2 || true
-    say "putting the old binary and the database back"
-    systemctl stop "$SERVICE" || true
+    say "putting the old binary back"
+    if [[ -n $BACKUP ]]; then
+        stage_restore "$BACKUP" "the new binary is still installed; see $0 rollback"
+    fi
+    stop_service "the new binary is still installed; see $0 rollback"
     cp -a "$BIN" "$BIN.failed"
     cp -a "$BIN.previous" "$BIN"
     relabel "$BIN"
-    if [[ -n $(latest_backup) ]]; then restore_database; fi
+    if [[ -n $BACKUP ]]; then
+        commit_restore "$BACKUP"
+    else
+        say "this upgrade made no database backup (there was no database), so none is restored"
+    fi
     if started; then
         die "rolled back; running the old version again. The failed binary is $BIN.failed"
     fi
@@ -176,15 +319,24 @@ cmd_rollback() {
     local database=no
     if [[ ${1:-} == --database ]]; then database=yes; fi
     [[ -x $BIN.previous ]] || die "no previous binary ($BIN.previous)"
+    local backup=
+    if [[ $database == yes ]]; then
+        # Find the backup before changing anything: the one taken when this
+        # binary replaced the previous one, of the database the config names.
+        local db
+        db=$(database_of "$BIN")
+        backup=$(matching_backup "$db" "$(sum_of "$BIN.previous")" "$(sum_of "$BIN")")
+        [[ -n $backup ]] || die "no backup of $db was taken when $BIN replaced $BIN.previous; nothing was changed"
+        stage_restore "$backup" "nothing was changed"
+    fi
     say "stopping $SERVICE"
-    systemctl stop "$SERVICE" || true
+    stop_service "nothing was changed"
     cp -a "$BIN" "$BIN.rolled-back"
     cp -a "$BIN.previous" "$BIN"
     relabel "$BIN"
     say "binary: $("$BIN" --version) (the newer one is $BIN.rolled-back)"
-    if [[ $database == yes ]]; then
-        restore_database
-        echo "    Mail that arrived since that backup is in the newer database only." >&2
+    if [[ -n $backup ]]; then
+        commit_restore "$backup"
     fi
     if started; then
         say "running"
@@ -199,6 +351,6 @@ cmd_rollback() {
 
 case ${1:-} in
     rollback) shift; cmd_rollback "$@" ;;
-    -h | --help) sed -n '2,25p' "$0" ;;
+    -h | --help) sed -n '2,32p' "$0" ;;
     *) cmd_install "$@" ;;
 esac
