@@ -131,8 +131,8 @@ guest_login = true
 # at = "02:15"
 
 [aprs]
-# The APRS-IS client. Put `aprs_passcode = NNNNN` in the secrets file; without
-# it the client logs in receive-only and sends no beacons.
+# The APRS-IS client. The passcode is computed from the callsign, as JNOS
+# does; to give one instead, put `aprs_passcode = NNNNN` in the secrets file.
 # server = "rotate.aprs2.net:14580"
 # callsign = "Q1ABC-4"
 # filter = "r/41.05/-73.80/50"
