@@ -148,8 +148,18 @@ impl Client {
         let hosts = match &self.smarthost {
             Some(h) => vec![h.clone()],
             None => match mx_hosts(domain).await {
-                Ok(h) if !h.is_empty() => h.into_iter().map(|h| format!("{h}:25")).collect(),
-                Ok(_) => return Attempt::Permanent(format!("{domain}: no mail servers")),
+                Ok(MailHosts::Hosts(h)) if !h.is_empty() => {
+                    h.into_iter().map(|h| format!("{h}:25")).collect()
+                }
+                Ok(MailHosts::Hosts(_)) => {
+                    return Attempt::Permanent(format!("{domain}: no mail servers"));
+                }
+                Ok(MailHosts::NullMx) => {
+                    return Attempt::Permanent(format!("{domain} accepts no mail (null MX)"));
+                }
+                Ok(MailHosts::NoDomain) => {
+                    return Attempt::Permanent(format!("{domain}: no such domain"));
+                }
                 Err(e) => return Attempt::Temporary(format!("{domain}: DNS: {e}")),
             },
         };
@@ -165,9 +175,21 @@ impl Client {
     }
 }
 
-/// MX hosts for `domain`, lowest preference first. With no MX records, the
-/// domain itself (RFC 5321 section 5.1).
-pub async fn mx_hosts(domain: &str) -> Result<Vec<String>, String> {
+/// Where mail for a domain goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MailHosts {
+    /// MX hosts, lowest preference first; with no MX records, the domain
+    /// itself (RFC 5321 section 5.1).
+    Hosts(Vec<String>),
+    /// The domain says it accepts no mail: an MX of `.` (RFC 7505).
+    NullMx,
+    /// The domain doesn't exist (NXDOMAIN).
+    NoDomain,
+}
+
+/// Where mail for `domain` goes. An `Err` is temporary (a DNS failure or
+/// timeout): try again later.
+pub async fn mx_hosts(domain: &str) -> Result<MailHosts, String> {
     use hickory_resolver::TokioResolver;
     use hickory_resolver::proto::rr::RData;
     let resolver = TokioResolver::builder_tokio()
@@ -175,34 +197,51 @@ pub async fn mx_hosts(domain: &str) -> Result<Vec<String>, String> {
         .build()
         .map_err(|e| e.to_string())?;
     match resolver.mx_lookup(format!("{domain}.")).await {
-        Ok(lookup) => {
-            let mut mx: Vec<(u16, String)> = lookup
+        Ok(lookup) => Ok(choose(
+            domain,
+            lookup
                 .answers()
                 .iter()
                 .filter_map(|r| match &r.data {
-                    RData::MX(mx) => Some((
-                        mx.preference,
-                        mx.exchange.to_string().trim_end_matches('.').to_string(),
-                    )),
+                    RData::MX(mx) => Some((mx.preference, mx.exchange.to_string())),
                     _ => None,
                 })
-                .collect();
-            mx.sort();
-            if mx.is_empty() {
-                Ok(vec![domain.to_string()])
-            } else {
-                Ok(mx.into_iter().map(|(_, h)| h).collect())
-            }
-        }
-        // No MX records at all: fall back to the domain's own address.
-        Err(e) if e.to_string().to_ascii_lowercase().contains("no record") => {
-            Ok(vec![domain.to_string()])
-        }
-        Err(e) => Err(e.to_string()),
+                .collect(),
+        )),
+        Err(e) => classify(domain, &e),
     }
 }
 
-/// One SMTP transaction with `host` (`name:port`).
+/// From MX records (preference, exchange as written, e.g. `mx.example.org.`
+/// or `.`): where mail goes.
+fn choose(domain: &str, mut mx: Vec<(u16, String)>) -> MailHosts {
+    if mx.iter().any(|(_, h)| h.trim_end_matches('.').is_empty()) {
+        return MailHosts::NullMx;
+    }
+    if mx.is_empty() {
+        return MailHosts::Hosts(vec![domain.to_string()]);
+    }
+    mx.sort();
+    MailHosts::Hosts(mx.into_iter().map(|(_, h)| h.trim_end_matches('.').to_string()).collect())
+}
+
+/// A failed MX lookup, by its type rather than its wording: no MX records on
+/// a domain that exists means the domain itself takes mail; NXDOMAIN means
+/// there's no such domain; anything else is temporary.
+fn classify(domain: &str, e: &hickory_resolver::net::NetError) -> Result<MailHosts, String> {
+    use hickory_resolver::net::{DnsError, NetError};
+    use hickory_resolver::proto::op::ResponseCode;
+    match e {
+        NetError::Dns(DnsError::NoRecordsFound(n)) if n.response_code == ResponseCode::NXDomain => {
+            Ok(MailHosts::NoDomain)
+        }
+        NetError::Dns(DnsError::NoRecordsFound(_)) => {
+            Ok(MailHosts::Hosts(vec![domain.to_string()]))
+        }
+        other => Err(other.to_string()),
+    }
+}
+
 pub async fn send_to(host: &str, helo: &str, from: &str, to: &str, raw: &[u8]) -> Attempt {
     let work = async {
         let stream = TcpStream::connect(host)
@@ -210,13 +249,25 @@ pub async fn send_to(host: &str, helo: &str, from: &str, to: &str, raw: &[u8]) -
             .map_err(|e| Attempt::Temporary(format!("{host}: {e}")))?;
         let (r, mut w) = stream.into_split();
         let mut r = BufReader::new(r);
-        expect(&mut r, 220).await?;
-        command(&mut w, &mut r, &format!("EHLO {helo}"), 250)
+        expect(&mut r, &[220]).await?;
+        // EHLO; a server that doesn't know it gets HELO (RFC 5321 4.1.4).
+        match command(&mut w, &mut r, &format!("EHLO {helo}"), &[250]).await {
+            Ok(()) => {}
+            Err(Reply::Code(500 | 502 | 504, _)) => {
+                command(&mut w, &mut r, &format!("HELO {helo}"), &[250])
+                    .await
+                    .map_err(Attempt::from)?;
+            }
+            Err(e) => return Err(Attempt::from(e)),
+        }
+        command(&mut w, &mut r, &format!("MAIL FROM:<{from}>"), &[250])
             .await
-            .or(Err(Attempt::Temporary("EHLO refused".into())))?;
-        command(&mut w, &mut r, &format!("MAIL FROM:<{from}>"), 250).await?;
-        command(&mut w, &mut r, &format!("RCPT TO:<{to}>"), 250).await?;
-        command(&mut w, &mut r, "DATA", 354).await?;
+            .map_err(Attempt::from)?;
+        // 251: "not local; will forward" is a success too (RFC 5321 3.4).
+        command(&mut w, &mut r, &format!("RCPT TO:<{to}>"), &[250, 251])
+            .await
+            .map_err(Attempt::from)?;
+        command(&mut w, &mut r, "DATA", &[354]).await.map_err(Attempt::from)?;
         let mut data = Vec::with_capacity(raw.len() + 16);
         for line in raw.split_inclusive(|&b| b == b'\n') {
             if line.starts_with(b".") {
@@ -229,7 +280,7 @@ pub async fn send_to(host: &str, helo: &str, from: &str, to: &str, raw: &[u8]) -
         }
         data.extend_from_slice(b".\r\n");
         w.write_all(&data).await.map_err(|e| Attempt::Temporary(e.to_string()))?;
-        expect(&mut r, 250).await?;
+        expect(&mut r, &[250]).await?;
         let _ = w.write_all(b"QUIT\r\n").await;
         Ok::<_, Attempt>(())
     };
@@ -240,42 +291,152 @@ pub async fn send_to(host: &str, helo: &str, from: &str, to: &str, raw: &[u8]) -
     }
 }
 
+/// A reply that wasn't one of the codes wanted, or no reply at all.
+#[derive(Debug)]
+enum Reply {
+    Code(u16, String),
+    Failed(String),
+}
+
+impl From<Reply> for Attempt {
+    fn from(r: Reply) -> Self {
+        match r {
+            Reply::Code(400..=499, line) => Attempt::Temporary(line),
+            Reply::Code(500..=599, line) => Attempt::Permanent(line),
+            Reply::Code(_, line) => Attempt::Temporary(format!("unexpected reply: {line}")),
+            Reply::Failed(e) => Attempt::Temporary(e),
+        }
+    }
+}
+
 async fn command<W: AsyncWriteExt + Unpin, R: AsyncBufReadExt + Unpin>(
     w: &mut W,
     r: &mut R,
     line: &str,
-    want: u16,
-) -> Result<(), Attempt> {
+    want: &[u16],
+) -> Result<(), Reply> {
     w.write_all(format!("{line}\r\n").as_bytes())
         .await
-        .map_err(|e| Attempt::Temporary(e.to_string()))?;
-    expect(r, want).await
+        .map_err(|e| Reply::Failed(e.to_string()))?;
+    reply(r, want).await
 }
 
-/// Reads a (possibly multi-line) reply and checks its code.
-async fn expect<R: AsyncBufReadExt + Unpin>(r: &mut R, want: u16) -> Result<(), Attempt> {
+/// Reads a (possibly multi-line) reply and checks its code is one of `want`.
+async fn reply<R: AsyncBufReadExt + Unpin>(r: &mut R, want: &[u16]) -> Result<(), Reply> {
     loop {
         let mut line = String::new();
-        let n = r.read_line(&mut line).await.map_err(|e| Attempt::Temporary(e.to_string()))?;
+        let n = r.read_line(&mut line).await.map_err(|e| Reply::Failed(e.to_string()))?;
         if n == 0 {
-            return Err(Attempt::Temporary("connection closed".into()));
+            return Err(Reply::Failed("connection closed".into()));
         }
-        let code: u16 = line.get(..3).and_then(|c| c.parse().ok()).unwrap_or(0);
         if line.as_bytes().get(3) == Some(&b'-') {
             continue;
         }
-        return match code {
-            c if c == want => Ok(()),
-            400..=499 => Err(Attempt::Temporary(line.trim().to_string())),
-            500..=599 => Err(Attempt::Permanent(line.trim().to_string())),
-            _ => Err(Attempt::Temporary(format!("unexpected reply: {}", line.trim()))),
+        let code: u16 = line.get(..3).and_then(|c| c.parse().ok()).unwrap_or(0);
+        return if want.contains(&code) {
+            Ok(())
+        } else {
+            Err(Reply::Code(code, line.trim().to_string()))
         };
     }
+}
+
+async fn expect<R: AsyncBufReadExt + Unpin>(r: &mut R, want: &[u16]) -> Result<(), Attempt> {
+    reply(r, want).await.map_err(Attempt::from)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mx_records_and_null_mx() {
+        let mx = |v: &[(u16, &str)]| v.iter().map(|(p, h)| (*p, h.to_string())).collect();
+        assert_eq!(
+            choose("example.org", mx(&[(20, "b.example.org."), (10, "a.example.org.")])),
+            MailHosts::Hosts(vec!["a.example.org".into(), "b.example.org".into()])
+        );
+        assert_eq!(choose("example.org", vec![]), MailHosts::Hosts(vec!["example.org".into()]));
+        assert_eq!(choose("example.org", mx(&[(0, ".")])), MailHosts::NullMx, "RFC 7505");
+    }
+
+    #[test]
+    fn dns_failures_by_type() {
+        use hickory_resolver::net::{DnsError, NetError, NoRecords};
+        use hickory_resolver::proto::op::{Query, ResponseCode};
+        use hickory_resolver::proto::rr::{Name, RecordType};
+        let none = |code| {
+            let q = Query::query(Name::from_ascii("example.org.").unwrap(), RecordType::MX);
+            NetError::Dns(DnsError::NoRecordsFound(NoRecords::new(q, code)))
+        };
+        assert_eq!(classify("example.org", &none(ResponseCode::NXDomain)), Ok(MailHosts::NoDomain));
+        assert_eq!(
+            classify("example.org", &none(ResponseCode::NoError)),
+            Ok(MailHosts::Hosts(vec!["example.org".into()])),
+            "no MX on a domain that exists: the domain itself"
+        );
+        assert!(classify("example.org", &NetError::Busy).is_err(), "anything else: try later");
+    }
+
+    /// A server that knows only HELO (502 to EHLO) and answers RCPT with 251
+    /// ("will forward"): the message still goes (F09, F10).
+    #[tokio::test]
+    async fn helo_fallback_and_251() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (r, mut w) = sock.into_split();
+            let mut r = BufReader::new(r);
+            w.write_all(b"220 old.example.org\r\n").await.unwrap();
+            let mut seen = Vec::new();
+            let mut in_data = false;
+            loop {
+                let mut line = String::new();
+                if r.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                let line = line.trim_end().to_string();
+                if in_data {
+                    if line == "." {
+                        in_data = false;
+                        w.write_all(b"250 queued\r\n").await.unwrap();
+                    }
+                    continue;
+                }
+                let reply: &[u8] = match line.split(' ').next().unwrap_or("") {
+                    "EHLO" => b"502 command not implemented\r\n",
+                    "HELO" => b"250 old.example.org\r\n",
+                    "MAIL" => b"250 ok\r\n",
+                    "RCPT" => b"251 user not local; will forward\r\n",
+                    "DATA" => {
+                        in_data = true;
+                        b"354 go ahead\r\n"
+                    }
+                    "QUIT" => b"221 bye\r\n",
+                    _ => b"500 what\r\n",
+                };
+                seen.push(line.split(' ').next().unwrap_or("").to_string());
+                w.write_all(reply).await.unwrap();
+                if seen.last().is_some_and(|c| c == "QUIT") {
+                    break;
+                }
+            }
+            seen
+        });
+        let result = send_to(
+            &addr,
+            "q1abc.example.org",
+            "q3def@q1abc.example.org",
+            "pat@example.org",
+            b"Subject: x\r\n\r\nhi\r\n",
+        )
+        .await;
+        assert_eq!(result, Attempt::Sent);
+        let seen = server.await.unwrap();
+        assert_eq!(&seen[..5], ["EHLO", "HELO", "MAIL", "RCPT", "DATA"]);
+    }
 
     #[test]
     fn backoff_grows_and_caps() {
