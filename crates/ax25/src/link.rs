@@ -5,9 +5,18 @@
 //! happened. The caller owns all I/O and timers, so the logic (sequence numbers,
 //! acknowledgements, retransmission, window) can be tested deterministically.
 //!
-//! Simplifications, chosen for interop with a single well-behaved neighbor:
-//! every in-sequence I frame is acknowledged at once with RR, and T1 expiry
-//! retransmits every unacknowledged frame (go-back-N).
+//! Follows the SDL of the AX.25 v2.2 specification (TAPR, July 1998, Appendix
+//! C4) for states 0 to 4: disconnected, awaiting connection, awaiting release,
+//! connected, and timer recovery. When T1 runs out, the link asks (RR, P set)
+//! and resends from the N(R) of the answer; after N2 tries it sends DM.
+//!
+//! Left out, on purpose or for now: modulo 128, SABME (refused with DM), XID,
+//! SREJ, and segmenting (v2.2 only, and JNOS runs v2.0); T2 delayed
+//! acknowledgement (each in-sequence frame gets an RR at once); T3 idle polling;
+//! an adaptive T1 (fixed); our own busy condition (RNR). Where the SDL
+//! re-establishes the link (FRMR, DM, an unexpected UA, an N(R) out of range),
+//! this link disconnects, or ignores the frame, and leaves recovery to the layer
+//! above. Over AXIP, a stale or reordered frame is the likely cause.
 //!
 //! Receiving is more forgiving than v2.0 asks, because AXIP over the internet
 //! reorders: a capture of the live link showed frames arriving in the same
@@ -16,9 +25,12 @@
 //! - a frame ahead of sequence is held, not dropped, and REJ waits
 //!   [`REJ_HOLD`] for the missing one. If it comes, everything held is
 //!   delivered and one RR acknowledges it all (a cumulative N(R) is always
-//!   valid). If not, one REJ asks for it.
-//! - a duplicate (a frame already delivered, sent again) is dropped and
-//!   answered with RR, never REJ.
+//!   valid). If not, one REJ asks for it. This is what the SDL does with SREJ,
+//!   without needing the peer to support it.
+//! - a duplicate (a copy of any of the last [`HISTORY`] frames delivered) is
+//!   dropped and answered with RR, never REJ. A frame is held only if it isn't
+//!   such a copy: when in doubt, it's discarded, as v2.0 does, and the peer
+//!   resends it. Modulo 8 can't tell a stale copy from a new frame by number.
 //!
 //! The peer sees only standard frames; nothing here needs it to cooperate.
 
@@ -55,6 +67,9 @@ pub enum State {
     Disconnected,
     AwaitingConnection,
     Connected,
+    /// T1 ran out: an enquiry (RR, P set) is out, and nothing new is sent
+    /// until the peer answers it (SDL state 4).
+    TimerRecovery,
     AwaitingRelease,
 }
 
@@ -87,19 +102,25 @@ pub struct Link {
     /// Waiting for window space: (pid, data).
     pending: VecDeque<(u8, Vec<u8>)>,
     t1_deadline: Option<Instant>,
+    /// T1 expiries in a row: the SDL's RC.
     retries: u32,
+    /// A REJ is outstanding (the reject exception).
     rej_sent: bool,
     /// When to send REJ if a gap is still open.
     rej_deadline: Option<Instant>,
     /// Frames received ahead of sequence, by N(S): (pid, info).
     held: [Option<(u8, Vec<u8>)>; 8],
-    /// The info of the last frame delivered with each N(S), to recognize a
-    /// resent one.
-    delivered: [Option<Vec<u8>>; 8],
+    /// The info of the last [`HISTORY`] frames delivered, newest last, to
+    /// recognize a resent or stale copy.
+    recent: VecDeque<Vec<u8>>,
     /// An RR already answers the current run of duplicates.
     dup_answered: bool,
     peer_busy: bool,
 }
+
+/// How many delivered frames are remembered. A copy of any of them that
+/// turns up out of sequence is a duplicate, however late it is.
+pub const HISTORY: usize = 32;
 
 impl Link {
     pub fn new(local: Address, remote: Address, params: Params) -> Self {
@@ -118,7 +139,7 @@ impl Link {
             rej_sent: false,
             rej_deadline: None,
             held: Default::default(),
-            delivered: Default::default(),
+            recent: VecDeque::new(),
             dup_answered: false,
             peer_busy: false,
         }
@@ -148,6 +169,18 @@ impl Link {
         }
     }
 
+    fn u(&self, command: bool, kind: Unnumbered, pf: bool) -> Event {
+        Event::Transmit(self.frame(command, Control::U { kind, pf }, None, vec![]))
+    }
+
+    fn s(&self, command: bool, kind: Supervisory, pf: bool) -> Event {
+        Event::Transmit(self.frame(command, Control::S { kind, nr: self.vr, pf }, None, vec![]))
+    }
+
+    fn rr(&self, pf: bool) -> Event {
+        self.s(false, Supervisory::Rr, pf)
+    }
+
     fn reset(&mut self) {
         self.vs = 0;
         self.vr = 0;
@@ -157,28 +190,32 @@ impl Link {
         self.rej_sent = false;
         self.rej_deadline = None;
         self.held = Default::default();
-        self.delivered = Default::default();
+        self.recent.clear();
         self.dup_answered = false;
         self.peer_busy = false;
         self.t1_deadline = None;
     }
 
-    fn rr(&self, pf: bool) -> Event {
-        Event::Transmit(self.frame(
-            false,
-            Control::S { kind: Supervisory::Rr, nr: self.vr, pf },
-            None,
-            vec![],
-        ))
+    /// The link is gone: queued data goes with it (the SDL discards the I
+    /// frame queue), and the layer above is told.
+    fn down(&mut self, why: &'static str, out: &mut Vec<Event>) {
+        self.state = State::Disconnected;
+        self.t1_deadline = None;
+        self.rej_deadline = None;
+        self.pending.clear();
+        self.unacked.clear();
+        out.push(Event::Disconnected(why));
     }
 
     /// Delivers the in-sequence frame and any held ones that follow it.
     fn deliver(&mut self, pid: u8, data: Vec<u8>, out: &mut Vec<Event>) {
         let (mut pid, mut data) = (pid, data);
         loop {
-            let ns = usize::from(self.vr);
-            self.held[ns] = None;
-            self.delivered[ns] = Some(data.clone());
+            self.held[usize::from(self.vr)] = None;
+            if self.recent.len() == HISTORY {
+                self.recent.pop_front();
+            }
+            self.recent.push_back(data.clone());
             out.push(Event::Data { pid, data });
             self.vr = (self.vr + 1) & 7;
             self.dup_answered = false;
@@ -194,12 +231,7 @@ impl Link {
         self.reset();
         self.state = State::AwaitingConnection;
         self.t1_deadline = Some(now + self.params.t1);
-        vec![Event::Transmit(self.frame(
-            true,
-            Control::U { kind: Unnumbered::Sabm, pf: true },
-            None,
-            vec![],
-        ))]
+        vec![self.u(true, Unnumbered::Sabm, true)]
     }
 
     /// Starts an orderly disconnect.
@@ -209,13 +241,9 @@ impl Link {
         }
         self.state = State::AwaitingRelease;
         self.retries = 0;
+        self.rej_deadline = None;
         self.t1_deadline = Some(now + self.params.t1);
-        vec![Event::Transmit(self.frame(
-            true,
-            Control::U { kind: Unnumbered::Disc, pf: true },
-            None,
-            vec![],
-        ))]
+        vec![self.u(true, Unnumbered::Disc, true)]
     }
 
     /// Queues data, split at `paclen`, and sends what the window allows.
@@ -236,6 +264,8 @@ impl Link {
         self.vs.wrapping_sub(self.va) & 7
     }
 
+    /// Sends new I frames while the window allows. Not in timer recovery:
+    /// the SDL holds new frames until the peer has answered the enquiry.
     fn pump(&mut self, now: Instant) -> Vec<Event> {
         let mut out = Vec::new();
         if self.state != State::Connected || self.peer_busy {
@@ -260,151 +290,182 @@ impl Link {
         out
     }
 
-    /// Acknowledges everything before `nr`.
+    /// Acknowledges everything before `nr`. An N(R) outside V(A)..V(S) is
+    /// ignored: the SDL re-establishes the link, but over AXIP a reordered,
+    /// stale RR is the likely cause, and ignoring it is safe.
     fn ack(&mut self, nr: u8, now: Instant) {
-        // Only accept N(R) within the outstanding range.
         let valid = (nr.wrapping_sub(self.va) & 7) <= self.outstanding();
-        if !valid {
+        if !valid || nr == self.va {
             return;
         }
         while self.va != nr {
             self.unacked.pop_front();
             self.va = (self.va + 1) & 7;
-            self.retries = 0;
         }
-        self.t1_deadline = if self.unacked.is_empty() { None } else { Some(now + self.params.t1) };
+        // In timer recovery T1 times the enquiry; only its answer stops it.
+        if self.state == State::Connected {
+            self.retries = 0;
+            // While the peer is busy, T1 keeps running so it gets polled.
+            self.t1_deadline = if self.unacked.is_empty() && !self.peer_busy {
+                None
+            } else {
+                Some(now + self.params.t1)
+            };
+        }
     }
 
     /// Handles a received frame addressed to this link.
     pub fn receive(&mut self, f: &Frame, now: Instant) -> Vec<Event> {
         let mut out = Vec::new();
+        let up = matches!(self.state, State::Connected | State::TimerRecovery);
         match (self.state, f.control) {
-            (_, Control::U { kind: Unnumbered::Sabm | Unnumbered::Sabme, pf }) => {
-                // A new connection, or the peer resetting the link.
-                let was_up = self.state == State::Connected;
+            // While releasing, a new connection waits (SDL C4.3).
+            (State::AwaitingRelease, Control::U { kind: Unnumbered::Sabm, pf }) => {
+                out.push(self.u(false, Unnumbered::Dm, pf));
+            }
+            // Modulo 128 isn't offered: refuse it, as the SDL says (C4.1).
+            (_, Control::U { kind: Unnumbered::Sabme, pf }) => {
+                out.push(self.u(false, Unnumbered::Dm, pf));
+            }
+            (_, Control::U { kind: Unnumbered::Sabm, pf }) => {
+                // A new connection, a collision with our own SABM, or the peer
+                // resetting the link.
                 self.reset();
                 self.state = State::Connected;
-                out.push(Event::Transmit(self.frame(
-                    false,
-                    Control::U { kind: Unnumbered::Ua, pf },
-                    None,
-                    vec![],
-                )));
-                if !was_up {
+                out.push(self.u(false, Unnumbered::Ua, pf));
+                if !up {
                     out.push(Event::Connected);
                 }
                 out.extend(self.pump(now));
             }
-            (State::AwaitingConnection, Control::U { kind: Unnumbered::Ua, .. }) => {
+            (State::AwaitingConnection, Control::U { kind: Unnumbered::Ua, pf: true }) => {
                 self.state = State::Connected;
                 self.t1_deadline = None;
                 self.retries = 0;
                 out.push(Event::Connected);
                 out.extend(self.pump(now));
             }
-            (State::AwaitingConnection, Control::U { kind: Unnumbered::Dm, .. }) => {
-                self.state = State::Disconnected;
-                self.t1_deadline = None;
-                out.push(Event::Disconnected("connection refused"));
+            (State::AwaitingConnection, Control::U { kind: Unnumbered::Dm, pf: true }) => {
+                self.down("connection refused", &mut out);
             }
-            (State::AwaitingRelease, Control::U { kind: Unnumbered::Ua | Unnumbered::Dm, .. }) => {
-                self.state = State::Disconnected;
-                self.t1_deadline = None;
-                out.push(Event::Disconnected("disconnected"));
+            // DISC while connecting: refuse it and keep trying (SDL C4.2).
+            (State::AwaitingConnection, Control::U { kind: Unnumbered::Disc, pf }) => {
+                out.push(self.u(false, Unnumbered::Dm, pf));
             }
-            (_, Control::U { kind: Unnumbered::Disc, pf }) => {
-                let resp =
-                    if self.state == State::Disconnected { Unnumbered::Dm } else { Unnumbered::Ua };
-                out.push(Event::Transmit(self.frame(
-                    false,
-                    Control::U { kind: resp, pf },
-                    None,
-                    vec![],
-                )));
-                if self.state != State::Disconnected {
-                    self.state = State::Disconnected;
-                    self.t1_deadline = None;
-                    out.push(Event::Disconnected("disconnected by peer"));
+            (
+                State::AwaitingRelease,
+                Control::U { kind: Unnumbered::Ua | Unnumbered::Dm, pf: true },
+            ) => {
+                self.down("disconnected", &mut out);
+            }
+            // DISC while releasing: both want it; answer and keep waiting for
+            // our own answer (SDL C4.3).
+            (State::AwaitingRelease, Control::U { kind: Unnumbered::Disc, pf }) => {
+                out.push(self.u(false, Unnumbered::Ua, pf));
+            }
+            (State::Disconnected, Control::U { kind: Unnumbered::Disc, pf }) => {
+                out.push(self.u(false, Unnumbered::Dm, pf));
+            }
+            (_, Control::U { kind: Unnumbered::Disc, pf }) if up => {
+                out.push(self.u(false, Unnumbered::Ua, pf));
+                self.down("disconnected by peer", &mut out);
+            }
+            // The SDL re-establishes the link after FRMR, and on DM; this
+            // station leaves that to the layer above.
+            (_, Control::U { kind: Unnumbered::Dm | Unnumbered::Frmr, .. }) if up => {
+                self.down("link reset by peer", &mut out);
+            }
+            (_, Control::I { ns, nr, poll }) if up => {
+                if !f.command {
+                    // An I frame must be a command (SDL error S): ignore it.
+                    return out;
                 }
-            }
-            (State::Connected, Control::U { kind: Unnumbered::Dm | Unnumbered::Frmr, .. }) => {
-                self.state = State::Disconnected;
-                self.t1_deadline = None;
-                out.push(Event::Disconnected("link reset by peer"));
-            }
-            (State::Connected, Control::I { ns, nr, poll }) => {
                 self.ack(nr, now);
-                let pid = f.pid.unwrap_or(crate::frame::PID_NONE);
-                if ns == self.vr {
-                    self.deliver(pid, f.info.clone(), &mut out);
-                    if self.held.iter().all(Option::is_none) {
-                        // The gap, if there was one, is closed.
-                        self.rej_sent = false;
-                        self.rej_deadline = None;
-                    } else if !self.rej_sent && self.rej_deadline.is_none() {
-                        self.rej_deadline = Some(now + REJ_HOLD);
-                    }
-                    out.push(self.rr(poll));
-                } else if self.delivered[usize::from(ns)].as_deref() == Some(&f.info[..]) {
-                    // Sent again, but we have it. One RR per run of these tells
-                    // the peer where we are; REJ would make it resend again.
-                    if poll || !self.dup_answered {
-                        self.dup_answered = true;
-                        out.push(self.rr(poll));
-                    }
-                } else {
-                    // Ahead of sequence: keep it, in case the missing one is
-                    // only late.
-                    self.held[usize::from(ns)] = Some((pid, f.info.clone()));
-                    if !self.rej_sent && self.rej_deadline.is_none() {
-                        self.rej_deadline = Some(now + REJ_HOLD);
-                    }
-                    if poll {
-                        out.push(self.rr(true));
-                    }
-                }
+                self.receive_i(f, ns, poll, now, &mut out);
                 out.extend(self.pump(now));
             }
-            (State::Connected, Control::S { kind, nr, pf }) => {
+            (_, Control::S { kind, nr, pf }) if up => {
+                let answer_poll = f.command && pf;
+                let enquiry_answered = self.state == State::TimerRecovery && !f.command && pf;
                 self.ack(nr, now);
-                match kind {
-                    Supervisory::Rnr => self.peer_busy = true,
-                    Supervisory::Rej => {
-                        self.peer_busy = false;
+                self.peer_busy = kind == Supervisory::Rnr;
+                // A poll is answered before anything is resent (6.4.7).
+                if answer_poll {
+                    out.push(self.rr(true));
+                }
+                if enquiry_answered {
+                    // The answer to our enquiry says where the peer is: resend
+                    // from there, and carry on (SDL C4.5).
+                    self.state = State::Connected;
+                    self.retries = 0;
+                    self.t1_deadline = None;
+                    if !self.peer_busy {
                         out.extend(self.retransmit(now));
                     }
-                    _ => self.peer_busy = false,
-                }
-                if f.command && pf {
-                    // A poll: answer with our state.
-                    out.push(Event::Transmit(self.frame(
-                        false,
-                        Control::S { kind: Supervisory::Rr, nr: self.vr, pf: true },
-                        None,
-                        vec![],
-                    )));
+                    if self.t1_deadline.is_none() && self.peer_busy {
+                        self.t1_deadline = Some(now + self.params.t1);
+                    }
+                } else if kind == Supervisory::Rej {
+                    out.extend(self.retransmit(now));
                 }
                 out.extend(self.pump(now));
             }
-            // I or S frames on a link that isn't up: tell the peer.
-            (State::Disconnected, Control::I { .. } | Control::S { .. }) if f.command => {
-                out.push(Event::Transmit(self.frame(
-                    false,
-                    Control::U { kind: Unnumbered::Dm, pf: true },
-                    None,
-                    vec![],
-                )));
+            // A command on a link that isn't up: DM, its F bit copied from P
+            // (SDL C4.1). In awaiting release, only a poll gets one (C4.3).
+            (State::Disconnected, Control::I { poll: pf, .. } | Control::S { pf, .. })
+                if f.command =>
+            {
+                out.push(self.u(false, Unnumbered::Dm, pf));
+            }
+            (
+                State::AwaitingRelease,
+                Control::I { poll: true, .. } | Control::S { pf: true, .. },
+            ) if f.command => {
+                out.push(self.u(false, Unnumbered::Dm, true));
             }
             _ => {}
         }
         out
     }
 
-    /// Resends every unacknowledged frame, the first with a poll.
+    fn receive_i(&mut self, f: &Frame, ns: u8, poll: bool, now: Instant, out: &mut Vec<Event>) {
+        let pid = f.pid.unwrap_or(crate::frame::PID_NONE);
+        if ns == self.vr {
+            self.deliver(pid, f.info.clone(), out);
+            // The reject exception clears with each frame in sequence; if a
+            // further gap is already known, it gets its own hold and REJ.
+            self.rej_sent = false;
+            self.rej_deadline = (!self.held.iter().all(Option::is_none)).then(|| now + REJ_HOLD);
+            out.push(self.rr(poll));
+        } else if self.recent.iter().any(|r| *r == f.info) {
+            // Sent again, or a stale copy: we have it. One RR per run of these
+            // tells the peer where we are; REJ would make it resend again.
+            if poll || !self.dup_answered {
+                self.dup_answered = true;
+                out.push(self.rr(poll));
+            }
+        } else {
+            // Ahead of sequence: keep it, in case the missing one is only
+            // late. (A frame identical to one delivered recently is never
+            // held: when in doubt, it's discarded, as v2.0 does, and the peer
+            // resends it.)
+            self.held[usize::from(ns)] = Some((pid, f.info.clone()));
+            if poll {
+                // A poll wants an answer now: REJ, F set (SDL C4.4).
+                self.rej_sent = true;
+                self.rej_deadline = None;
+                out.push(self.s(false, Supervisory::Rej, true));
+            } else if !self.rej_sent && self.rej_deadline.is_none() {
+                self.rej_deadline = Some(now + REJ_HOLD);
+            }
+        }
+    }
+
+    /// Resends every unacknowledged frame.
     fn retransmit(&mut self, now: Instant) -> Vec<Event> {
         let mut out = Vec::new();
-        for (i, (ns, pid, data)) in self.unacked.iter().enumerate() {
-            let control = Control::I { ns: *ns, nr: self.vr, poll: i == 0 };
+        for (ns, pid, data) in &self.unacked {
+            let control = Control::I { ns: *ns, nr: self.vr, poll: false };
             out.push(Event::Transmit(self.frame(true, control, Some(*pid), data.clone())));
         }
         if !self.unacked.is_empty() {
@@ -418,14 +479,10 @@ impl Link {
         let mut out = Vec::new();
         if self.rej_deadline.is_some_and(|d| now >= d) {
             self.rej_deadline = None;
-            if self.state == State::Connected && !self.rej_sent {
+            let up = matches!(self.state, State::Connected | State::TimerRecovery);
+            if up && !self.rej_sent && self.held.iter().any(Option::is_some) {
                 self.rej_sent = true;
-                out.push(Event::Transmit(self.frame(
-                    false,
-                    Control::S { kind: Supervisory::Rej, nr: self.vr, pf: false },
-                    None,
-                    vec![],
-                )));
+                out.push(self.s(false, Supervisory::Rej, false));
             }
         }
         match self.t1_deadline {
@@ -437,50 +494,34 @@ impl Link {
     }
 
     fn t1_expired(&mut self, now: Instant) -> Vec<Event> {
+        let mut out = Vec::new();
         self.retries += 1;
         if self.retries > self.params.n2 {
-            let was = self.state;
-            self.state = State::Disconnected;
-            self.t1_deadline = None;
-            let mut out = Vec::new();
-            if was == State::Connected {
-                out.push(Event::Transmit(self.frame(
-                    true,
-                    Control::U { kind: Unnumbered::Disc, pf: true },
-                    None,
-                    vec![],
-                )));
+            match self.state {
+                State::AwaitingConnection => self.down("no answer", &mut out),
+                State::AwaitingRelease => self.down("disconnected (no answer)", &mut out),
+                _ => {
+                    // The SDL sends DM, not DISC, after N2 (C4.5).
+                    out.push(self.u(false, Unnumbered::Dm, false));
+                    self.down("link failed: too many retries", &mut out);
+                }
             }
-            out.push(Event::Disconnected(match was {
-                State::AwaitingConnection => "no answer",
-                _ => "link failed: too many retries",
-            }));
             return out;
         }
         self.t1_deadline = Some(now + self.params.t1);
         match self.state {
-            State::AwaitingConnection => {
-                vec![Event::Transmit(self.frame(
-                    true,
-                    Control::U { kind: Unnumbered::Sabm, pf: true },
-                    None,
-                    vec![],
-                ))]
+            State::AwaitingConnection => out.push(self.u(true, Unnumbered::Sabm, true)),
+            State::AwaitingRelease => out.push(self.u(true, Unnumbered::Disc, true)),
+            State::Connected | State::TimerRecovery
+                if !self.unacked.is_empty() || self.peer_busy =>
+            {
+                // Ask where the peer is before resending anything (6.4.11).
+                self.state = State::TimerRecovery;
+                out.push(self.s(true, Supervisory::Rr, true));
             }
-            State::AwaitingRelease => {
-                vec![Event::Transmit(self.frame(
-                    true,
-                    Control::U { kind: Unnumbered::Disc, pf: true },
-                    None,
-                    vec![],
-                ))]
-            }
-            State::Connected if !self.unacked.is_empty() => self.retransmit(now),
-            _ => {
-                self.t1_deadline = None;
-                vec![]
-            }
+            _ => self.t1_deadline = None,
         }
+        out
     }
 }
 
@@ -697,6 +738,158 @@ mod tests {
             seen.extend(kinds(&b.receive(&i_frame(&b, ns, d.as_bytes()), now)));
         }
         assert_eq!(seen, ["data b", "data c", "data d", "Rr 4", "Rr 4"]);
+    }
+
+    /// Connected pair, with `b`'s side driven by hand.
+    fn connected() -> (Link, Link, Instant) {
+        let (mut a, mut b) = pair();
+        let now = Instant::now();
+        let evs = a.connect(now);
+        run(&mut a, &mut b, evs, now, &mut |_| false);
+        (a, b, now)
+    }
+
+    fn frames(evs: &[Event]) -> Vec<Frame> {
+        evs.iter()
+            .filter_map(|e| match e {
+                Event::Transmit(f) => Some(f.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A copy of a frame from a full sequence cycle ago turns up late. It
+    /// must not be held and later passed up as new data.
+    #[test]
+    fn a_stale_copy_from_a_cycle_ago_is_never_delivered() {
+        let (_, mut b, now) = connected();
+        let mut got = Vec::new();
+        for (i, d) in ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8"].iter().enumerate() {
+            let evs = b.receive(&i_frame(&b, (i & 7) as u8, d.as_bytes()), now);
+            got.extend(kinds(&evs).into_iter().filter(|k| k.starts_with("data")));
+        }
+        // V(R) is now 1. A late copy of f2 (N(S) 2) arrives: it's stale, not
+        // the next frame after the coming N(S) 1.
+        let evs = b.receive(&i_frame(&b, 2, b"f2"), now);
+        assert!(kinds(&evs).iter().all(|k| !k.starts_with("data")), "{:?}", kinds(&evs));
+        // Then the real N(S) 1 and 2.
+        for (ns, d) in [(1, "f9"), (2, "f10")] {
+            let evs = b.receive(&i_frame(&b, ns, d.as_bytes()), now);
+            got.extend(kinds(&evs).into_iter().filter(|k| k.starts_with("data")));
+        }
+        let want: Vec<String> = (0..=10).map(|i| format!("data f{i}")).collect();
+        assert_eq!(got, want);
+    }
+
+    /// T1 runs out: the SDL asks (RR, P set) before resending, sends nothing
+    /// new meanwhile, and resends only what the answer shows is missing.
+    #[test]
+    fn t1_expiry_asks_before_resending() {
+        let (mut a, _, mut now) = connected();
+        let evs = a.send(PID_NONE, b"aaaabbbbcccc", now);
+        assert_eq!(frames(&evs).len(), 3);
+        now += Duration::from_secs(3);
+        let evs = a.tick(now);
+        let f = frames(&evs);
+        assert_eq!(f.len(), 1);
+        assert!(f[0].command);
+        assert!(matches!(f[0].control, Control::S { kind: Supervisory::Rr, pf: true, .. }));
+        assert_eq!(a.state(), State::TimerRecovery);
+        // Nothing new goes out while waiting.
+        assert!(frames(&a.send(PID_NONE, b"dddd", now)).is_empty());
+        // The answer: the peer has frames 0 and 1.
+        let answer = Frame {
+            dest: a.local.clone(),
+            source: a.remote.clone(),
+            digis: vec![],
+            command: false,
+            control: Control::S { kind: Supervisory::Rr, nr: 2, pf: true },
+            pid: None,
+            info: vec![],
+        };
+        let f = frames(&a.receive(&answer, now));
+        assert_eq!(a.state(), State::Connected);
+        let sent: Vec<(u8, Vec<u8>)> = f
+            .iter()
+            .filter_map(|f| match f.control {
+                Control::I { ns, .. } => Some((ns, f.info.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [(2, b"cccc".to_vec()), (3, b"dddd".to_vec())], "only 2 again, then 3");
+    }
+
+    #[test]
+    fn no_answer_to_enquiries_ends_with_dm() {
+        let (mut a, _, mut now) = connected();
+        a.send(PID_NONE, b"x", now);
+        let mut last = Vec::new();
+        for _ in 0..4 {
+            now += Duration::from_secs(3);
+            last = a.tick(now);
+        }
+        assert!(matches!(
+            frames(&last)[..],
+            [Frame { control: Control::U { kind: Unnumbered::Dm, .. }, .. }]
+        ));
+        assert!(last.contains(&Event::Disconnected("link failed: too many retries")));
+        assert_eq!(a.backlog(), 0, "the queue goes with the link");
+    }
+
+    #[test]
+    fn a_polled_rej_is_answered_before_the_resend() {
+        let (mut a, _, now) = connected();
+        a.send(PID_NONE, b"aaaabbbb", now);
+        let rej = Frame {
+            dest: a.local.clone(),
+            source: a.remote.clone(),
+            digis: vec![],
+            command: true,
+            control: Control::S { kind: Supervisory::Rej, nr: 0, pf: true },
+            pid: None,
+            info: vec![],
+        };
+        let f = frames(&a.receive(&rej, now));
+        assert!(matches!(f[0].control, Control::S { kind: Supervisory::Rr, pf: true, .. }));
+        assert!(!f[0].command);
+        assert!(matches!(f[1].control, Control::I { ns: 0, poll: false, .. }));
+        assert!(matches!(f[2].control, Control::I { ns: 1, .. }));
+    }
+
+    #[test]
+    fn a_polled_frame_out_of_sequence_gets_rej_at_once() {
+        let (_, mut b, now) = connected();
+        let mut f = i_frame(&b, 1, b"b");
+        f.control = Control::I { ns: 1, nr: 0, poll: true };
+        let evs = b.receive(&f, now);
+        assert_eq!(kinds(&evs), ["Rej 0"]);
+        assert!(matches!(frames(&evs)[0].control, Control::S { pf: true, .. }));
+        // The held frame still comes out once 0 arrives.
+        assert_eq!(kinds(&b.receive(&i_frame(&b, 0, b"a"), now)), ["data a", "data b", "Rr 2"]);
+    }
+
+    #[test]
+    fn dm_copies_the_poll_bit_and_disc_while_connecting_is_refused() {
+        let (mut a, b) = pair();
+        let now = Instant::now();
+        // Disconnected: a command without P gets DM with F clear.
+        let mut c = Link::new(b.local.clone(), b.remote.clone(), Params::default());
+        let f = frames(&c.receive(&i_frame(&c, 0, b"x"), now));
+        assert!(matches!(f[0].control, Control::U { kind: Unnumbered::Dm, pf: false }));
+        // Connecting: DISC gets DM, and the SABM keeps going.
+        a.connect(now);
+        let disc = Frame {
+            dest: a.local.clone(),
+            source: a.remote.clone(),
+            digis: vec![],
+            command: true,
+            control: Control::U { kind: Unnumbered::Disc, pf: true },
+            pid: None,
+            info: vec![],
+        };
+        let f = frames(&a.receive(&disc, now));
+        assert!(matches!(f[0].control, Control::U { kind: Unnumbered::Dm, pf: true }));
+        assert_eq!(a.state(), State::AwaitingConnection);
     }
 
     #[test]
