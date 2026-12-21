@@ -1,6 +1,6 @@
 [package]
 name = "ferrite-web"
-description = "Web interface: areas, reading, posting, the sysop hold queue, and /health"
+description = "Web interface: reading, search, sending, settings, sysop pages, feeds, and /health"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -21,6 +21,7 @@ getrandom = "0.4.4"
 tracing = "0.1.45"
 jiff = "1.1.1"
 ferrite-tls = { version = "0.1.0", path = "../tls" }
+ferrite-ssh = { version = "0.1.0", path = "../ssh" }
 
 [dev-dependencies]
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros"] }

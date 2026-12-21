@@ -1,6 +1,8 @@
-//! The web interface (basic): log in, list areas, read, post, and, for
-//! sysops, the hold queue. Plus `/health` for monitoring, and an Atom feed
-//! per area at `/feed/{area}`.
+//! The web interface: log in; list, filter, and page through areas; search
+//! everything; read with previous/next, reply, and kill (as the BBS allows);
+//! send; mark an area read; settings (registration, password, SSH keys). For
+//! sysops: the hold queue, accounts and roles, and the forward queue. Plus
+//! `/health` for monitoring, and an Atom feed per area at `/feed/{area}`.
 //!
 //! Server-rendered HTML with no scripts. Everything shown is escaped. Sessions
 //! are a random token in an `HttpOnly`, `SameSite=Strict` cookie. Accounts and
@@ -15,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::Router;
-use axum::extract::{ConnectInfo, Form, Path, Request, State};
+use axum::extract::{ConnectInfo, Form, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -26,6 +28,9 @@ use ferrite_mailbox::{Context, Post};
 use ferrite_store::{AreaKind, Hold, ListEntry};
 use serde::Deserialize;
 
+mod account;
+mod sysop;
+
 const SESSION_COOKIE: &str = "ferrite_session";
 const SESSION_LIFETIME: Duration = Duration::from_secs(12 * 3600);
 
@@ -35,6 +40,8 @@ struct Login {
     login: String,
     sysop: bool,
     can_send: bool,
+    /// The `no-read` role: only their own mailbox.
+    no_read: bool,
     expires: Instant,
 }
 
@@ -74,8 +81,18 @@ impl Web {
             .route("/login", post(login))
             .route("/logout", post(logout))
             .route("/area/{name}", get(area))
+            .route("/area/{name}/read", post(read_all))
             .route("/area/{name}/{uid}", get(read))
+            .route("/area/{name}/{uid}/kill", post(kill))
+            .route("/search", get(search))
             .route("/post", get(post_form).post(post_submit))
+            .route("/settings", get(account::settings))
+            .route("/settings/profile", post(account::profile))
+            .route("/settings/password", post(account::password))
+            .route("/settings/keys/add", post(account::key_add))
+            .route("/settings/keys/remove", post(account::key_remove))
+            .route("/sysop/users", get(sysop::users).post(sysop::set_roles))
+            .route("/sysop/queue", get(sysop::queue))
             .route("/feed/{name}", get(feed))
             .route("/sysop/held", get(held))
             .route("/sysop/held", post(held_action))
@@ -95,6 +112,18 @@ impl Web {
         let now = Instant::now();
         sessions.retain(|_, s| s.expires > now);
         sessions.get(&token).cloned()
+    }
+
+    /// After a sysop changes an account's roles, its open sessions follow.
+    fn refresh_sessions(&self, user_id: i64, roles: &str) {
+        let has = |r: &str| roles.split(',').any(|x| x == r);
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.retain(|_, l| !(l.user_id == user_id && has("disabled")));
+        for l in sessions.values_mut().filter(|l| l.user_id == user_id) {
+            l.sysop = has("sysop");
+            l.can_send = !has("no-send");
+            l.no_read = has("no-read");
+        }
     }
 
     async fn store<R: Send + 'static>(
@@ -245,11 +274,16 @@ fn page(web: &Web, title: &str, who: Option<&Login>, body: &str) -> Html<String>
             "<a href=\"/\">Areas</a> · <a href=\"/area/{}\">My mail</a>",
             seg(&l.login.to_ascii_lowercase())
         );
+        nav.push_str(" · <a href=\"/search\">Search</a>");
         if l.can_send {
             nav.push_str(" · <a href=\"/post\">Send</a>");
         }
+        nav.push_str(" · <a href=\"/settings\">Settings</a>");
         if l.sysop {
-            nav.push_str(" · <a href=\"/sysop/held\">Hold queue</a>");
+            nav.push_str(
+                " · <a href=\"/sysop/held\">Hold queue</a> · <a href=\"/sysop/users\">Users</a> \
+                 · <a href=\"/sysop/queue\">Forward queue</a>",
+            );
         }
         let _ = write!(
             nav,
@@ -261,7 +295,9 @@ fn page(web: &Web, title: &str, who: Option<&Login>, body: &str) -> Html<String>
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{} - {}</title>\
          <style>body{{font-family:sans-serif;max-width:60em;margin:1em auto;padding:0 1em}}\
          table{{border-collapse:collapse}}td,th{{padding:.2em .6em;text-align:left}}\
-         pre{{white-space:pre-wrap;background:#f4f4f4;padding:1em}}</style></head>\
+         pre{{white-space:pre-wrap;background:#f4f4f4;padding:1em}}\
+         tr:nth-child(even){{background:#f8f8f8}}.notice{{background:#eef6ee;padding:.5em}}\
+         .actions form{{display:inline;margin-right:.5em}}</style></head>\
          <body><header><strong>{} BBS</strong> {nav}</header><hr><h1>{}</h1>{body}</body></html>",
         esc(title),
         esc(&own),
@@ -296,7 +332,7 @@ async fn home(State(web): State<Web>, headers: HeaderMap) -> Response {
     let mine = me.login.to_ascii_lowercase();
     for a in areas {
         let visible = me.sysop
-            || (a.kind == AreaKind::Public && (a.listed || a.messages > 0))
+            || (a.kind == AreaKind::Public && !me.no_read && (a.listed || a.messages > 0))
             || a.name == mine;
         if !visible {
             continue;
@@ -355,6 +391,7 @@ async fn login(State(web): State<Web>, Form(f): Form<LoginForm>) -> Response {
         login: u.login.clone(),
         sysop: u.is_sysop(),
         can_send: !u.has_role("no-send"),
+        no_read: u.has_role("no-read"),
         expires: Instant::now() + SESSION_LIFETIME,
     };
     web.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(token.clone(), session);
@@ -401,6 +438,7 @@ async fn feed_login(web: &Web, headers: &HeaderMap) -> Option<Login> {
         login: u.login.clone(),
         sysop: u.is_sysop(),
         can_send: !u.has_role("no-send"),
+        no_read: u.has_role("no-read"),
         expires: Instant::now(),
     })
 }
@@ -521,11 +559,60 @@ async fn readable(web: &Web, me: &Login, name: &str) -> Result<Option<i64>, Resp
             Ok(Some((id, kind)))
         })
         .await?;
-    Ok(found.filter(|(_, kind)| me.sysop || mine || *kind == AreaKind::Public).map(|(id, _)| id))
+    Ok(found
+        .filter(|(_, kind)| me.sysop || mine || (*kind == AreaKind::Public && !me.no_read))
+        .map(|(id, _)| id))
 }
 
-async fn area(State(web): State<Web>, headers: HeaderMap, Path(name): Path<String>) -> Response {
+/// Messages per page of an area listing.
+const PAGE: usize = 100;
+
+#[derive(Deserialize, Default)]
+struct ListQuery {
+    #[serde(default)]
+    page: Option<usize>,
+    /// Filter: subject, from, or to containing this.
+    #[serde(default)]
+    q: Option<String>,
+}
+
+fn matches(e: &ListEntry, q: &str) -> bool {
+    let q = q.to_lowercase();
+    [&e.subject, &e.from_addr, &e.to_addr]
+        .iter()
+        .any(|f| f.as_deref().is_some_and(|v| v.to_lowercase().contains(&q)))
+}
+
+/// One row of a message table; `area` is shown when listing several areas.
+fn row(out: &mut String, area_name: &str, e: &ListEntry, show_area: bool) {
+    let _ = write!(
+        out,
+        "<tr><td>{}</td>{}<td>{}{}</td><td>{}</td><td>{}</td><td>{}</td><td><a href=\"/area/{}/{}\">{}</a></td></tr>",
+        e.uid,
+        if show_area {
+            format!("<td><a href=\"/area/{}\">{}</a></td>", seg(area_name), esc(area_name))
+        } else {
+            String::new()
+        },
+        if e.read { "" } else { "<strong>new</strong> " },
+        e.held.as_ref().map(|h| format!("held: {}", esc(h))).unwrap_or_default(),
+        esc(e.from_addr.as_deref().unwrap_or("")),
+        esc(e.to_addr.as_deref().unwrap_or("")),
+        date(e),
+        seg(area_name),
+        e.uid,
+        esc(e.subject.as_deref().filter(|s| !s.is_empty()).unwrap_or("(no subject)"))
+    );
+}
+
+async fn area(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(q): Query<ListQuery>,
+) -> Response {
     let Some(me) = web.session(&headers) else { return Redirect::to("/").into_response() };
+    let name = name.to_ascii_lowercase();
     let id = match readable(&web, &me, &name).await {
         Ok(Some(id)) => id,
         Ok(None) => {
@@ -546,26 +633,150 @@ async fn area(State(web): State<Web>, headers: HeaderMap, Path(name): Path<Strin
     if !me.sysop {
         list.retain(|e| e.held.is_none());
     }
-    let mut body = String::from(
-        "<table><tr><th>#</th><th></th><th>From</th><th>To</th><th>Date</th><th>Subject</th></tr>",
+    let filter = q.q.as_deref().map(str::trim).filter(|f| !f.is_empty());
+    if let Some(f) = filter {
+        list.retain(|e| matches(e, f));
+    }
+    list.reverse(); // newest first
+    let pages = list.len().div_ceil(PAGE).max(1);
+    let page_no = q.page.unwrap_or(1).clamp(1, pages);
+    let unread = list.iter().filter(|e| !e.read).count();
+
+    let mut body = format!(
+        "<div class=\"actions\"><form method=\"get\" action=\"/area/{0}\"><input name=\"q\" value=\"{1}\" \
+         placeholder=\"subject, from, or to\"> <button>Filter</button></form>\
+         <a href=\"/feed/{0}\">Atom feed</a>",
+        seg(&name),
+        esc(filter.unwrap_or(""))
     );
-    for e in list.iter().rev() {
+    if unread > 0 {
         let _ = write!(
             body,
-            "<tr><td>{}</td><td>{}{}</td><td>{}</td><td>{}</td><td>{}</td><td><a href=\"/area/{}/{}\">{}</a></td></tr>",
-            e.uid,
-            if e.read { "" } else { "<strong>new</strong> " },
-            e.held.as_ref().map(|h| format!("held: {}", esc(h))).unwrap_or_default(),
-            esc(e.from_addr.as_deref().unwrap_or("")),
-            esc(e.to_addr.as_deref().unwrap_or("")),
-            date(e),
-            seg(&name.to_ascii_lowercase()),
-            e.uid,
-            esc(e.subject.as_deref().filter(|s| !s.is_empty()).unwrap_or("(no subject)"))
+            " <form method=\"post\" action=\"/area/{}/read\"><button>Mark all read</button></form>",
+            seg(&name)
         );
     }
+    body.push_str("</div>");
+    if list.is_empty() {
+        body.push_str(if filter.is_some() {
+            "<p>Nothing matches.</p>"
+        } else {
+            "<p>No messages.</p>"
+        });
+        return page(&web, &name, Some(&me), &body).into_response();
+    }
+    body.push_str(
+        "<table><tr><th>#</th><th></th><th>From</th><th>To</th><th>Date</th><th>Subject</th></tr>",
+    );
+    for e in list.iter().skip((page_no - 1) * PAGE).take(PAGE) {
+        row(&mut body, &name, e, false);
+    }
     body.push_str("</table>");
-    page(&web, &name.to_ascii_lowercase(), Some(&me), &body).into_response()
+    if pages > 1 {
+        let qs = filter.map(|f| format!("&amp;q={}", seg(f))).unwrap_or_default();
+        body.push_str("<p>Page ");
+        for p in 1..=pages {
+            if p == page_no {
+                let _ = write!(body, "<strong>{p}</strong> ");
+            } else {
+                let _ = write!(body, "<a href=\"/area/{}?page={p}{qs}\">{p}</a> ", seg(&name));
+            }
+        }
+        body.push_str("</p>");
+    }
+    page(&web, &name, Some(&me), &body).into_response()
+}
+
+async fn read_all(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let Some(me) = web.session(&headers) else { return Redirect::to("/").into_response() };
+    let id = match readable(&web, &me, &name).await {
+        Ok(Some(id)) => id,
+        Ok(None) => return (StatusCode::NOT_FOUND, "no such area").into_response(),
+        Err(r) => return r,
+    };
+    let uid = me.user_id;
+    match web.store(move |s| s.transaction(|tx| tx.mark_area_read(uid, id))).await {
+        Ok(()) => {
+            Redirect::to(&format!("/area/{}", seg(&name.to_ascii_lowercase()))).into_response()
+        }
+        Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+}
+
+/// The most results a search shows.
+const SEARCH_LIMIT: usize = 200;
+
+async fn search(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Query(q): Query<SearchQuery>,
+) -> Response {
+    let Some(me) = web.session(&headers) else { return Redirect::to("/").into_response() };
+    let text = q.q.trim().to_string();
+    let mut body = format!(
+        "<form method=\"get\" action=\"/search\"><input name=\"q\" value=\"{}\" size=\"40\" autofocus \
+         placeholder=\"subject, from, or to\"> <button>Search</button></form>",
+        esc(&text)
+    );
+    if text.is_empty() {
+        return page(&web, "Search", Some(&me), &body).into_response();
+    }
+    let (uid, sysop, no_read, mine) =
+        (me.user_id, me.sysop, me.no_read, me.login.to_ascii_lowercase());
+    let t = text.clone();
+    let hits = match web
+        .store(move |s| {
+            let mut hits = Vec::new();
+            for a in s.areas(uid)? {
+                let visible = sysop || a.name == mine || (a.kind == AreaKind::Public && !no_read);
+                if !visible {
+                    continue;
+                }
+                for e in s.list_area(a.id, uid)? {
+                    if (e.held.is_none() || sysop) && matches(&e, &t) {
+                        hits.push((a.name.clone(), e));
+                    }
+                }
+            }
+            Ok(hits)
+        })
+        .await
+    {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    let mut hits = hits;
+    hits.sort_by_key(|(_, e)| std::cmp::Reverse(e.received_at.or(e.date_sent)));
+    let _ = write!(
+        body,
+        "<p>{} found{}.</p>",
+        hits.len(),
+        if hits.len() > SEARCH_LIMIT {
+            format!(", the newest {SEARCH_LIMIT} shown")
+        } else {
+            String::new()
+        }
+    );
+    if !hits.is_empty() {
+        body.push_str(
+            "<table><tr><th>#</th><th>Area</th><th></th><th>From</th><th>To</th><th>Date</th><th>Subject</th></tr>",
+        );
+        for (area, e) in hits.iter().take(SEARCH_LIMIT) {
+            row(&mut body, area, e, true);
+        }
+        body.push_str("</table>");
+    }
+    page(&web, "Search", Some(&me), &body).into_response()
 }
 
 fn date(e: &ListEntry) -> String {
@@ -576,38 +787,132 @@ fn date(e: &ListEntry) -> String {
         .unwrap_or_default()
 }
 
+/// Whether `me` may kill a message in `area` from `from`, as at the BBS.
+fn may_kill(me: &Login, area: &str, from: Option<&str>) -> bool {
+    me.sysop
+        || area.eq_ignore_ascii_case(&me.login)
+        || ferrite_mailbox::access::sender(from) == me.login.to_ascii_lowercase()
+}
+
 async fn read(
     State(web): State<Web>,
     headers: HeaderMap,
     Path((name, n)): Path<(String, i64)>,
 ) -> Response {
     let Some(me) = web.session(&headers) else { return Redirect::to("/").into_response() };
+    let name = name.to_ascii_lowercase();
+    let id = match readable(&web, &me, &name).await {
+        Ok(Some(id)) => id,
+        Ok(None) => return (StatusCode::NOT_FOUND, "no such area").into_response(),
+        Err(r) => return r,
+    };
+    let (uid, sysop) = (me.user_id, me.sysop);
+    let got = match web
+        .store(move |s| {
+            let m = s.read_message(id, n, uid)?;
+            // Neighbors, for previous and next links.
+            let list: Vec<i64> = s
+                .list_area(id, uid)?
+                .into_iter()
+                .filter(|e| e.held.is_none() || sysop)
+                .map(|e| e.uid)
+                .collect();
+            let pos = list.iter().position(|&u| u == n);
+            let prev = pos.and_then(|p| p.checked_sub(1)).map(|p| list[p]);
+            let next = pos.and_then(|p| list.get(p + 1).copied());
+            Ok((m, prev, next))
+        })
+        .await
+    {
+        Ok(g) => g,
+        Err(r) => return r,
+    };
+    let (got, prev, next) = got;
+    let Some((e, raw)) = got.filter(|(e, _)| e.held.is_none() || me.sysop) else {
+        return (StatusCode::NOT_FOUND, "no such message").into_response();
+    };
+    let _ = web.store(move |s| s.transaction(|tx| tx.mark_read(uid, id, n))).await;
+    let text = decode(&raw.raw);
+    let mut actions = String::from("<div class=\"actions\">");
+    if let Some(p) = prev {
+        let _ = write!(actions, "<a href=\"/area/{}/{p}\">&larr; Previous</a> ", seg(&name));
+    }
+    if let Some(x) = next {
+        let _ = write!(actions, "<a href=\"/area/{}/{x}\">Next &rarr;</a> ", seg(&name));
+    }
+    if me.can_send {
+        let subject = e.subject.as_deref().unwrap_or("");
+        let subject = if subject.to_ascii_lowercase().starts_with("re:") {
+            subject.to_string()
+        } else {
+            format!("Re: {subject}")
+        };
+        // A bulletin's reply goes to the same area and distribution; personal
+        // mail goes back to its sender.
+        let (kind, to) = match e.kind {
+            Some('B') => ("B", e.to_addr.clone().unwrap_or_default()),
+            _ => ("P", e.from_addr.clone().unwrap_or_default()),
+        };
+        let _ = write!(
+            actions,
+            "<a href=\"/post?kind={kind}&amp;to={}&amp;subject={}\">Reply</a> ",
+            seg(&to),
+            seg(&subject)
+        );
+    }
+    if may_kill(&me, &name, e.from_addr.as_deref()) {
+        let _ = write!(
+            actions,
+            "<form method=\"post\" action=\"/area/{}/{n}/kill\"><button>Kill</button></form>",
+            seg(&name)
+        );
+    }
+    let _ = write!(actions, "<a href=\"/area/{}\">Back to {}</a></div>", seg(&name), esc(&name));
+    let body = format!(
+        "{actions}<p>From: {}<br>To: {}<br>Date: {}<br>BID: {}{}</p><pre>{}</pre>",
+        esc(e.from_addr.as_deref().unwrap_or("")),
+        esc(e.to_addr.as_deref().unwrap_or("")),
+        date(&e),
+        esc(e.bid.as_deref().unwrap_or("")),
+        e.held
+            .as_deref()
+            .map(|h| format!("<br><strong>Held: {}</strong>", esc(h)))
+            .unwrap_or_default(),
+        esc(&text),
+    );
+    page(&web, e.subject.as_deref().unwrap_or("(no subject)"), Some(&me), &body).into_response()
+}
+
+async fn kill(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Path((name, n)): Path<(String, i64)>,
+) -> Response {
+    let Some(me) = web.session(&headers) else { return Redirect::to("/").into_response() };
+    let name = name.to_ascii_lowercase();
     let id = match readable(&web, &me, &name).await {
         Ok(Some(id)) => id,
         Ok(None) => return (StatusCode::NOT_FOUND, "no such area").into_response(),
         Err(r) => return r,
     };
     let uid = me.user_id;
-    let got = match web.store(move |s| s.read_message(id, n, uid)).await {
-        Ok(g) => g,
+    let found = match web.store(move |s| s.read_message(id, n, uid)).await {
+        Ok(f) => f,
         Err(r) => return r,
     };
-    let Some((e, raw)) = got.filter(|(e, _)| e.held.is_none() || me.sysop) else {
+    let Some((e, _)) = found.filter(|(e, _)| e.held.is_none() || me.sysop) else {
         return (StatusCode::NOT_FOUND, "no such message").into_response();
     };
-    let _ = web.store(move |s| s.transaction(|tx| tx.mark_read(uid, id, n))).await;
-    let text = decode(&raw.raw);
-    let body = format!(
-        "<p>From: {}<br>To: {}<br>Date: {}<br>BID: {}</p><pre>{}</pre><p><a href=\"/area/{}\">Back to {}</a></p>",
-        esc(e.from_addr.as_deref().unwrap_or("")),
-        esc(e.to_addr.as_deref().unwrap_or("")),
-        date(&e),
-        esc(e.bid.as_deref().unwrap_or("")),
-        esc(&text),
-        seg(&name.to_ascii_lowercase()),
-        esc(&name.to_ascii_lowercase())
-    );
-    page(&web, e.subject.as_deref().unwrap_or("(no subject)"), Some(&me), &body).into_response()
+    if !may_kill(&me, &name, e.from_addr.as_deref()) {
+        return (StatusCode::FORBIDDEN, "that message isn't yours to kill").into_response();
+    }
+    match web.store(move |s| s.transaction(|tx| tx.kill(id, n))).await {
+        Ok(_) => {
+            tracing::info!(user = %me.login, area = %name, n, "web: killed");
+            Redirect::to(&format!("/area/{}", seg(&name))).into_response()
+        }
+        Err(r) => r,
+    }
 }
 
 /// UTF-8 if valid, otherwise Latin-1.
@@ -618,19 +923,44 @@ fn decode(b: &[u8]) -> String {
     }
 }
 
-async fn post_form(State(web): State<Web>, headers: HeaderMap) -> Response {
+#[derive(Deserialize, Default)]
+struct Prefill {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    to: String,
+    #[serde(default)]
+    subject: String,
+}
+
+async fn post_form(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Query(f): Query<Prefill>,
+) -> Response {
     let Some(me) = web.session(&headers) else { return Redirect::to("/").into_response() };
     if !me.can_send {
         return page(&web, "Send", Some(&me), "<p>This account can't send messages.</p>")
             .into_response();
     }
-    let body = "<form method=\"post\" action=\"/post\">\
-        <p><label>Type <select name=\"kind\"><option value=\"P\">Personal</option>\
-        <option value=\"B\">Bulletin</option><option value=\"T\">NTS traffic</option></select></label></p>\
-        <p><label>To <input name=\"to\" size=\"40\" placeholder=\"q3def@q2xyz or tech@ww\"></label></p>\
-        <p><label>Subject <input name=\"subject\" size=\"60\"></label></p>\
-        <p><textarea name=\"body\" rows=\"15\" cols=\"80\"></textarea></p><p><button>Send</button></p></form>";
-    page(&web, "Send a message", Some(&me), body).into_response()
+    let option = |v: &str, label: &str| {
+        let sel = if f.kind.eq_ignore_ascii_case(v) { " selected" } else { "" };
+        format!("<option value=\"{v}\"{sel}>{label}</option>")
+    };
+    let body = format!(
+        "<form method=\"post\" action=\"/post\">\
+         <p><label>Type <select name=\"kind\">{}{}{}</select></label></p>\
+         <p><label>To <input name=\"to\" size=\"40\" value=\"{}\" placeholder=\"q3def@q2xyz or tech@ww\"></label></p>\
+         <p><label>Subject <input name=\"subject\" size=\"60\" value=\"{}\"></label></p>\
+         <p><textarea name=\"body\" rows=\"15\" cols=\"80\"{}></textarea></p><p><button>Send</button></p></form>",
+        option("P", "Personal"),
+        option("B", "Bulletin"),
+        option("T", "NTS traffic"),
+        esc(&f.to),
+        esc(&f.subject),
+        if f.to.is_empty() { "" } else { " autofocus" }
+    );
+    page(&web, "Send a message", Some(&me), &body).into_response()
 }
 
 #[derive(Deserialize)]

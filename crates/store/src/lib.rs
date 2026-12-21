@@ -446,6 +446,12 @@ impl Tx<'_> {
              ON CONFLICT (user_id, area_id) DO UPDATE SET high_water_uid = excluded.high_water_uid",
             params![user_id, area_id],
         )?;
+        // Everything is at or below the mark now; an unread exception would
+        // keep a message unread.
+        self.tx.execute(
+            "DELETE FROM read_exceptions WHERE user_id = ?1 AND area_id = ?2",
+            params![user_id, area_id],
+        )?;
         Ok(())
     }
 

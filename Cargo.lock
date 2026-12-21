@@ -941,6 +941,7 @@ dependencies = [
  "ferrite-config",
  "ferrite-core",
  "ferrite-mailbox",
+ "ferrite-ssh",
  "ferrite-store",
  "ferrite-tls",
  "getrandom 0.4.4",
