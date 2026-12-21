@@ -888,6 +888,14 @@ impl Session {
             .unwrap_or_default()
     }
 
+    /// Follows a change of the account's `no-send` role made while it's
+    /// connected (F125).
+    pub fn set_no_send(&self, no_send: bool) {
+        if let Some(l) = self.hub.lock().locals.get_mut(&self.id) {
+            l.no_send = no_send;
+        }
+    }
+
     /// Whether this session's messages reach channels: false for accounts
     /// that can only read.
     pub fn may_send(&self) -> Result<(), Refused> {

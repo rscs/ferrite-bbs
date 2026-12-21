@@ -11,6 +11,14 @@ pub fn may_read(user: &User, area: &str, kind: AreaKind) -> bool {
         || area.eq_ignore_ascii_case(&user.login)
 }
 
+/// Whether `user` may submit mail, by any interface: the BBS's send
+/// commands, an NNTP POST, and authenticated SMTP (F126). Not `no-send`, not
+/// disabled. Mail arriving for local users from elsewhere isn't submission
+/// and doesn't ask this.
+pub fn may_send(user: &User) -> bool {
+    !user.has_role("no-send") && !user.has_role("disabled")
+}
+
 /// Whether `user` sees held messages.
 pub fn sees_held(user: &User) -> bool {
     user.is_sysop()

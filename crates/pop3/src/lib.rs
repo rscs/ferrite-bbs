@@ -68,6 +68,8 @@ impl Drop for Lease {
 }
 
 struct Mailbox {
+    /// The account, as of its last command (F125).
+    user: ferrite_store::User,
     user_id: i64,
     area_id: Option<i64>,
     messages: Vec<ListEntry>,
@@ -205,7 +207,24 @@ impl Server {
                 continue;
             };
 
-            // Transaction state.
+            // Transaction state. The account as it is now, before each
+            // command but QUIT (F125): a disabled one ends the session
+            // without applying its deletions.
+            if cmd != "QUIT" {
+                match ferrite_mailbox::auth::current(&self.store, &mb.user).await {
+                    Ok(Some(fresh)) => mb.user = fresh,
+                    Ok(None) => {
+                        tracing::info!(user = %mb.user.login, "pop3: account disabled or removed; session ended");
+                        send(io.get_mut(), "-ERR [AUTH] this account is no longer active").await?;
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        send(io.get_mut(), "-ERR [SYS/TEMP] the account can't be checked just now")
+                            .await?;
+                        continue;
+                    }
+                }
+            }
             let num = |arg: &str, mb: &Mailbox| -> Option<usize> {
                 let n: usize = arg.split_whitespace().next()?.parse().ok()?;
                 (n >= 1 && n <= mb.messages.len() && !mb.deleted[n - 1]).then_some(n - 1)
@@ -383,7 +402,7 @@ impl Server {
             .map_err(io::Error::other)?
             .map_err(io::Error::other)?;
         let deleted = vec![false; messages.len()];
-        Ok(Ok(Mailbox { user_id, area_id, messages, deleted, _lease: lease }))
+        Ok(Ok(Mailbox { user: u.clone(), user_id, area_id, messages, deleted, _lease: lease }))
     }
 }
 

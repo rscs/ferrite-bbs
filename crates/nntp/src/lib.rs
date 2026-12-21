@@ -237,6 +237,36 @@ impl Session {
         let mut words = line.split_whitespace();
         let cmd = words.next().unwrap_or_default().to_ascii_uppercase();
         let args: Vec<&str> = words.collect();
+        // The account as it is now, before each command but QUIT (F125).
+        if cmd != "QUIT"
+            && let Some(old) = self.user.clone()
+        {
+            match ferrite_mailbox::auth::current(&self.server.mailbox.store, &old).await {
+                Ok(Some(fresh)) => {
+                    if fresh.roles != old.roles {
+                        tracing::info!(user = %fresh.login, roles = %fresh.roles, "nntp: roles changed during the session");
+                        // A selected group the account may no longer read is
+                        // let go: the next article command needs a GROUP.
+                        if let Some(name) = self.selected.as_ref().map(|s| s.group.name.clone())
+                            && !self.groups(&fresh).await?.iter().any(|g| g.name == name)
+                        {
+                            self.selected = None;
+                        }
+                    }
+                    self.user = Some(fresh);
+                }
+                Ok(None) => {
+                    tracing::info!(user = %old.login, "nntp: account disabled or removed; session ended");
+                    reply(io, "400 this account is no longer active".into()).await?;
+                    return Ok(false);
+                }
+                Err(_) => {
+                    return reply(io, "403 the account can't be checked just now".into())
+                        .await
+                        .map(|_| true);
+                }
+            }
+        }
         match cmd.as_str() {
             "" => return reply(io, "500 empty command".into()).await.map(|_| true),
             "QUIT" => {
@@ -265,7 +295,7 @@ impl Session {
                 send(io, &lines_block("101 capabilities", &caps)).await?;
             }
             "MODE" if args.first().is_some_and(|a| a.eq_ignore_ascii_case("READER")) => {
-                let posting = self.user.as_ref().is_none_or(|u| !u.has_role("no-send"));
+                let posting = self.user.as_ref().is_none_or(access::may_send);
                 let code = if posting { "200 posting allowed" } else { "201 no posting" };
                 reply(io, code.into()).await?;
             }
@@ -819,7 +849,7 @@ impl Session {
     }
 
     async fn post(&mut self, io: &mut Io, user: &User) -> io::Result<()> {
-        if user.has_role("no-send") {
+        if !access::may_send(user) {
             return send(io, b"440 this account can't post\r\n").await;
         }
         send(io, b"340 send the article, end with a dot\r\n").await?;

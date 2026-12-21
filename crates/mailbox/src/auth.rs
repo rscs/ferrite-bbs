@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use ferrite_store::{StoreHandle, User};
+use ferrite_store::{StoreGone, StoreHandle, User};
 
 /// The account for `login` if `password` is right and the account isn't
 /// disabled. A failure waits a second, to slow guessing.
@@ -33,8 +33,38 @@ pub async fn verify(store: &StoreHandle, login: &str, password: &str) -> Option<
     }
 }
 
+/// The account a session logged in as, as it is now (F125). `Some` with
+/// the fresh record if it's the same account (same id) and isn't disabled;
+/// `None` if it was disabled, removed, or replaced. `Err` if the store
+/// didn't answer: the caller refuses the command rather than use stale
+/// rights.
+///
+/// Every interface calls this before each command (the BBS prompt, IMAP,
+/// NNTP, POP3, SMTP's MAIL, IRC), as the web does per request: a role change
+/// applies from the next command, the one under way finishing with the roles
+/// it started with, and a disabled account's sessions end at their next
+/// command. Changes made by another process (`ferrite-bbs user`) count the
+/// same, since this reads the database.
+pub async fn current(store: &StoreHandle, user: &User) -> Result<Option<User>, StoreGone> {
+    let (login, id) = (user.login.clone(), user.id);
+    match store.read(move |s| s.user_by_login(&login)).await? {
+        Ok(u) => Ok(u.filter(|u| u.id == id && !u.has_role("disabled"))),
+        Err(_) => Err(StoreGone),
+    }
+}
+
 /// Every role an account can have, in the order they're stored.
 pub const ROLES: &[&str] = &["user", "sysop", "bbs", "no-send", "no-read", "disabled"];
+
+/// What each role means, everywhere (F126), for the account editors.
+pub const ROLE_MEANINGS: &[(&str, &str)] = &[
+    ("user", "an ordinary account"),
+    ("sysop", "every area and command, held mail, and accounts"),
+    ("bbs", "may log in to forward mail"),
+    ("no-send", "can't send: no BBS send commands, NNTP POST, SMTP submission, or chat messages"),
+    ("no-read", "only its own mailbox, no public areas"),
+    ("disabled", "can't log in"),
+];
 
 /// A set of roles as every interface takes it (the CLI, `SETROLE`, the web):
 /// names separated by commas or spaces, in any case; each must be one of

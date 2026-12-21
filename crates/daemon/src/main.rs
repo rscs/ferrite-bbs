@@ -133,13 +133,15 @@ enum UserCommand {
     /// Create an account.
     Add {
         call: String,
-        /// Comma-separated: user, sysop, bbs, no-send, no-read, disabled.
+        /// Comma-separated: user, sysop, bbs, no-send (can't send by any
+        /// interface), no-read (own mailbox only), disabled (can't log in).
         #[arg(long, default_value = "user")]
         roles: String,
     },
     /// Set a password, read from the first line of standard input.
     Passwd { call: String },
-    /// Replace an account's roles.
+    /// Replace an account's roles. Its open sessions, on every interface,
+    /// follow at their next command; a disabled account's end there.
     Roles { call: String, roles: String },
     /// List accounts.
     List,

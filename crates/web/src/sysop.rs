@@ -48,7 +48,13 @@ pub(crate) async fn users(State(web): State<Web>, headers: HeaderMap) -> Respons
             esc(&u.roles)
         );
     }
-    body.push_str("</table>");
+    body.push_str("</table><dl>");
+    for (role, meaning) in ferrite_mailbox::auth::ROLE_MEANINGS {
+        let _ = write!(body, "<dt>{role}</dt><dd>{meaning}</dd>");
+    }
+    body.push_str(
+        "</dl><p>A change applies to the account's open sessions at their next command,          on every interface; a disabled account's sessions end there.</p>",
+    );
     page(&web, "Users", Some(&me), &body).into_response()
 }
 

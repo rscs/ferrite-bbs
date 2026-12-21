@@ -889,6 +889,7 @@ dependencies = [
 name = "ferrite-pop3"
 version = "0.1.0"
 dependencies = [
+ "ferrite-mailbox",
  "ferrite-store",
  "ferrite-tls",
  "tokio",

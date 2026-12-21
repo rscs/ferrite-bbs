@@ -21,7 +21,7 @@ pub async fn answer<T: Terminal>(t: &mut T, fwd: &Forwarder, login: &str, sid: &
     let l = login.to_string();
     let is_bbs = matches!(
         fwd.store.read(move |s| s.user_by_login(&l)).await,
-        Ok(Ok(Some(u))) if u.has_role("bbs")
+        Ok(Ok(Some(u))) if u.has_role("bbs") && !u.has_role("disabled")
     );
     if !is_bbs {
         tracing::warn!(%login, %sid, "forwarding refused: account doesn't have the bbs role");

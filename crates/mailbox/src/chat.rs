@@ -111,6 +111,20 @@ pub(crate) async fn run<T: Terminal>(
                 if line.is_empty() {
                     continue;
                 }
+                // The account as it is now, before each line (F125).
+                match crate::auth::current(&cx.store, user).await {
+                    Ok(Some(fresh)) => session.set_no_send(!crate::access::may_send(&fresh)),
+                    Ok(None) => {
+                        session.quit("");
+                        t.write_text("*** This account is no longer active. 73.\n").await?;
+                        return Ok(Some(Ended::Revoked));
+                    }
+                    Err(_) => {
+                        t.write_text("*** Your account can't be checked just now; try again.\n")
+                            .await?;
+                        continue;
+                    }
+                }
                 if let Some(text) = line.strip_prefix("//") {
                     say(t, &session, here, &format!("/{text}")).await?;
                 } else if let Some(cmd) = line.strip_prefix('/') {

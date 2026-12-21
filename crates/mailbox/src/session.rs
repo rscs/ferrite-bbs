@@ -129,6 +129,8 @@ pub enum Ended {
     Disconnected,
     LoginFailed,
     IdleTimeout,
+    /// The account was disabled or removed during the session (F125).
+    Revoked,
     /// The far end sent a forwarding SID: hand the connection to the forwarder.
     Forwarding {
         login: String,
@@ -366,9 +368,60 @@ impl<'a> Session<'a> {
             if line.is_empty() {
                 continue;
             }
+            // The account as it is now, before each command (F125).
+            match self.refresh_account(t).await? {
+                Some(Flow::Continue) => continue,
+                Some(Flow::End(e)) => return Ok(e),
+                None => {}
+            }
             match self.command(t, line).await? {
                 Flow::Continue => {}
                 Flow::End(e) => return Ok(e),
+            }
+        }
+    }
+
+    /// Takes the account as it is now (see [`crate::auth::current`]). `None`
+    /// to go on with the command; `Some` to skip it (the store didn't
+    /// answer) or end the session (the account was disabled or removed). If
+    /// the roles changed and the current area is no longer readable, the
+    /// user is moved to their own mailbox.
+    async fn refresh_account<T: Terminal>(&mut self, t: &mut T) -> io::Result<Option<Flow>> {
+        match crate::auth::current(&self.cx.store, &self.user).await {
+            Ok(Some(fresh)) => {
+                let changed = fresh.roles != self.user.roles;
+                self.user = fresh;
+                if changed {
+                    tracing::info!(user = %self.user.login, roles = %self.user.roles, "mailbox: roles changed during the session");
+                    let (uid, area) = (self.user.id, self.area.clone());
+                    let kind = self
+                        .read_store(move |s| {
+                            Ok(s.areas(uid)?
+                                .into_iter()
+                                .find(|a| a.name.eq_ignore_ascii_case(&area))
+                                .map(|a| a.kind))
+                        })
+                        .await?;
+                    if let Some(kind) = kind
+                        && !self.can_read_area(&self.area.clone(), kind)
+                    {
+                        let mine = self.user.login.to_ascii_lowercase();
+                        self.select_area(&mine).await?;
+                        t.write_text(&format!("Your access has changed: you're in {mine} now.\n"))
+                            .await?;
+                    }
+                }
+                Ok(None)
+            }
+            Ok(None) => {
+                tracing::info!(user = %self.user.login, "mailbox: account disabled or removed; session ended");
+                t.write_text("This account is no longer active. 73.\n").await?;
+                Ok(Some(Flow::End(Ended::Revoked)))
+            }
+            Err(_) => {
+                t.write_text("Your account can't be checked just now; try again shortly.\n")
+                    .await?;
+                Ok(Some(Flow::Continue))
             }
         }
     }
@@ -727,7 +780,7 @@ impl<'a> Session<'a> {
         rest: &str,
         subject: Option<String>,
     ) -> io::Result<()> {
-        if self.user.has_role("no-send") {
+        if !crate::access::may_send(&self.user) {
             return t.write_text("Sorry, this account can't send messages. Ask the sysop.\n").await;
         }
         let kind = match cmd {

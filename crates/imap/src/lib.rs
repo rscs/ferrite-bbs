@@ -110,6 +110,16 @@ struct Session {
     selected: Option<Selected>,
 }
 
+/// What [`Session::recheck_account`] found.
+enum Account {
+    /// Logged in (or not yet), and the record is current.
+    Fine,
+    /// The store didn't answer: refuse this command.
+    Unavailable,
+    /// End the session, saying this.
+    End(&'static str),
+}
+
 type Io = BufReader<BoxIo>;
 
 impl Server {
@@ -295,6 +305,21 @@ impl Session {
         let ok = |what: &str| format!("{tag} OK {what} completed\r\n");
         let bad = |why: &str| format!("{tag} BAD {why}\r\n");
         let no = |why: &str| format!("{tag} NO {why}\r\n");
+        // The account as it is now, before each command but these (F125).
+        if !matches!(name, "LOGOUT" | "CAPABILITY" | "ID") {
+            match self.recheck_account().await? {
+                Account::Fine => {}
+                Account::Unavailable => {
+                    send(io, no("[UNAVAILABLE] the account can't be checked just now").as_bytes())
+                        .await?;
+                    return Ok(Flow::Continue);
+                }
+                Account::End(why) => {
+                    send(io, format!("* BYE {why}\r\n").as_bytes()).await?;
+                    return Ok(Flow::Logout);
+                }
+            }
+        }
         // Commands for any state.
         match name {
             "CAPABILITY" => {
@@ -798,6 +823,35 @@ impl Session {
     /// Picks up changes made elsewhere (new mail, kills, read state) and
     /// returns the untagged responses for them. EXPUNGE responses only when
     /// `expunges` (not during FETCH, STORE, or SEARCH: RFC 3501 7.4.1).
+    /// Takes the logged-in account as it is now ([`auth::current`]). With
+    /// changed roles, a selected mailbox the account may no longer open ends
+    /// the session; otherwise the next refresh shows the new view (held
+    /// messages a former sysop saw are expunged, say).
+    ///
+    /// [`auth::current`]: ferrite_mailbox::auth::current
+    async fn recheck_account(&mut self) -> io::Result<Account> {
+        let Some(old) = self.user.clone() else { return Ok(Account::Fine) };
+        let fresh = match ferrite_mailbox::auth::current(&self.server.store, &old).await {
+            Ok(Some(u)) => u,
+            Ok(None) => {
+                tracing::info!(user = %old.login, "imap: account disabled or removed; session ended");
+                return Ok(Account::End("this account is no longer active"));
+            }
+            Err(_) => return Ok(Account::Unavailable),
+        };
+        let changed = fresh.roles != old.roles;
+        self.user = Some(fresh.clone());
+        if changed {
+            tracing::info!(user = %fresh.login, roles = %fresh.roles, "imap: roles changed during the session");
+            if let Some(name) = self.selected.as_ref().map(|s| s.folder.name.clone())
+                && self.folder(&fresh, &name).await?.is_none()
+            {
+                return Ok(Account::End("access to this mailbox has been withdrawn"));
+            }
+        }
+        Ok(Account::Fine)
+    }
+
     async fn refresh(&mut self, expunges: bool) -> io::Result<Vec<u8>> {
         let (Some(user), Some(sel)) = (self.user.clone(), self.selected.as_ref()) else {
             return Ok(Vec::new());
@@ -872,6 +926,15 @@ impl Session {
                 Ev::Input(true) => return Ok(Flow::Logout),
                 Ev::Input(false) => break,
                 Ev::Tick => {
+                    // An idle session follows the account too (F125).
+                    match self.recheck_account().await? {
+                        Account::Fine => {}
+                        Account::Unavailable => continue,
+                        Account::End(why) => {
+                            send(io, format!("* BYE {why}\r\n").as_bytes()).await?;
+                            return Ok(Flow::Logout);
+                        }
+                    }
                     let out = self.refresh(true).await?;
                     if !out.is_empty() {
                         send(io, &out).await?;

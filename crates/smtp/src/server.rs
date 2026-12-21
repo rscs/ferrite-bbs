@@ -155,7 +155,8 @@ impl Server {
         let mut esmtp = false;
         let mut sender: Option<String> = None;
         let mut rcpts: Vec<Recipient> = Vec::new();
-        let mut authed: Option<String> = None;
+        // The authenticated account, rechecked at each MAIL (F125, F126).
+        let mut authed: Option<ferrite_store::User> = None;
         let mut counter = 0u32;
 
         loop {
@@ -225,9 +226,9 @@ impl Server {
                         continue;
                     }
                     match self.authenticate(&mut io, &arg).await? {
-                        Some(login) => {
-                            tracing::info!(%peer, user = %login, "smtp: authenticated");
-                            authed = Some(login);
+                        Some(user) => {
+                            tracing::info!(%peer, user = %user.login, "smtp: authenticated");
+                            authed = Some(user);
                             reply(io.get_mut(), "235 2.7.0 authenticated".into()).await?;
                         }
                         None => {
@@ -249,6 +250,31 @@ impl Server {
                     {
                         reply(w, "552 5.3.4 message too large".into()).await?;
                         continue;
+                    }
+                    // Submission by an account: as it is now, and allowed to
+                    // send, as at the BBS prompt and in NNTP (F125, F126).
+                    // Mail without AUTH is inbound mail, and isn't asked.
+                    if let Some(old) = authed.clone() {
+                        match ferrite_mailbox::auth::current(&self.mailbox.store, &old).await {
+                            Ok(Some(fresh)) if !ferrite_mailbox::access::may_send(&fresh) => {
+                                authed = Some(fresh);
+                                reply(w, "550 5.7.1 this account can't send mail".into()).await?;
+                                continue;
+                            }
+                            Ok(Some(fresh)) => authed = Some(fresh),
+                            Ok(None) => {
+                                tracing::info!(%peer, user = %old.login, "smtp: account disabled or removed; authentication dropped");
+                                authed = None;
+                                reply(w, "530 5.7.0 this account is no longer active".into())
+                                    .await?;
+                                continue;
+                            }
+                            Err(_) => {
+                                reply(w, "454 4.7.0 the account can't be checked just now".into())
+                                    .await?;
+                                continue;
+                            }
+                        }
                     }
                     sender = Some(addr);
                     rcpts.clear();
@@ -319,7 +345,7 @@ impl Server {
                             &body,
                             &received,
                             peer,
-                            authed.as_deref(),
+                            authed.as_ref().map(|u| u.login.as_str()),
                         )
                         .await;
                     reply(io.get_mut(), result).await?;
@@ -355,7 +381,7 @@ impl Server {
         &self,
         io: &mut BufReader<ferrite_tls::BoxIo>,
         arg: &str,
-    ) -> std::io::Result<Option<String>> {
+    ) -> std::io::Result<Option<ferrite_store::User>> {
         let mut words = arg.split_whitespace();
         let mech = words.next().unwrap_or_default().to_ascii_uppercase();
         let initial = words.next().map(String::from);
@@ -402,9 +428,7 @@ impl Server {
             }
             _ => return Ok(None),
         };
-        Ok(ferrite_mailbox::auth::verify(&self.mailbox.store, &login, &password)
-            .await
-            .map(|u| u.login))
+        Ok(ferrite_mailbox::auth::verify(&self.mailbox.store, &login, &password).await)
     }
 
     async fn deliver(

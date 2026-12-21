@@ -261,6 +261,35 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Conn<'_, S> {
         rx: &mut Option<mpsc::Receiver<Event>>,
     ) -> io::Result<Flow> {
         let registered = self.session.is_some();
+        // The account as it is now, before each command but keepalives and
+        // QUIT (F125).
+        if registered
+            && !matches!(msg.command.as_str(), "PING" | "PONG" | "QUIT")
+            && let Some(old) = self.account.clone()
+        {
+            match ferrite_mailbox::auth::current(&self.server.store, &old).await {
+                Ok(Some(fresh)) => {
+                    if let Some(s) = &self.session {
+                        s.set_no_send(!ferrite_mailbox::access::may_send(&fresh));
+                    }
+                    self.account = Some(fresh);
+                }
+                Ok(None) => {
+                    tracing::info!(user = %old.login, "irc: account disabled or removed; closing");
+                    self.send("ERROR :Closing link: this account is no longer active").await?;
+                    return Ok(Flow::Close);
+                }
+                Err(_) => {
+                    let me = self.me();
+                    self.send(&format!(
+                        ":{} NOTICE {me} :Your account can't be checked just now; try again",
+                        self.server.hostname
+                    ))
+                    .await?;
+                    return Ok(Flow::Continue);
+                }
+            }
+        }
         match msg.command.as_str() {
             "CAP" => {
                 self.cap(&msg).await?;
