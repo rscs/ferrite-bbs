@@ -229,3 +229,124 @@ async fn a_read_mark_that_fails_doesnt_break_retrieval() {
         .unwrap();
     assert!(unread, "not claimed read");
 }
+
+/// A tagged IMAP command over `io`: the untagged lines, and the tagged reply.
+async fn imap(
+    io: &mut BufReader<tokio::io::DuplexStream>,
+    tag: &str,
+    c: &str,
+) -> (Vec<String>, String) {
+    io.get_mut().write_all(format!("{tag} {c}\r\n").as_bytes()).await.unwrap();
+    let mut untagged = Vec::new();
+    loop {
+        let mut l = String::new();
+        io.read_line(&mut l).await.unwrap();
+        assert!(!l.is_empty(), "IMAP closed after {untagged:?}");
+        let l = l.trim_end().to_string();
+        if let Some(rest) = l.strip_prefix(&format!("{tag} ")) {
+            return (untagged, rest.to_string());
+        }
+        untagged.push(l);
+    }
+}
+
+/// IMAP and POP3 on one mailbox at once. POP3 works on its login snapshot: a
+/// message IMAP expunges meanwhile is "gone" to RETR, and deleting it again is
+/// harmless. POP3's deletions reach the IMAP session at QUIT, and so does what
+/// it read.
+#[tokio::test(flavor = "multi_thread")]
+async fn imap_and_pop3_on_one_mailbox() {
+    let f = fixture();
+    f.store
+        .call(|s| {
+            s.transaction(|tx| {
+                let area = tx.ensure_area("q3def", None, AreaKind::Private, false)?;
+                for body in ["Two.", "Three."] {
+                    let m = tx.insert_message(&NewMessage {
+                        kind: Some('P'),
+                        raw: format!("Subject: {body}\r\n\r\n{body}\r\n").into_bytes(),
+                        origin: "test".into(),
+                        ..Default::default()
+                    })?;
+                    tx.add_to_area(m, area, None)?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut pop = plain(&f, LOCAL);
+    first(&mut pop, "").await;
+    first(&mut pop, "USER q3def").await;
+    assert!(first(&mut pop, "PASS pop-pass").await.starts_with("+OK 3 messages"));
+
+    let imap_server = Arc::new(ferrite_imap::Server {
+        store: f.store.clone(),
+        hostname: "q1abc.example.org".into(),
+        tls: None,
+        poll: std::time::Duration::from_millis(100),
+    });
+    let (client, server_side) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move { imap_server.session(server_side, LOCAL.parse().unwrap()).await });
+    let mut im = BufReader::new(client);
+    let mut greeting = String::new();
+    im.read_line(&mut greeting).await.unwrap();
+    assert!(greeting.starts_with("* OK"), "{greeting}");
+    assert!(imap(&mut im, "a1", "LOGIN q3def pop-pass").await.1.starts_with("OK"));
+    let (u, done) = imap(&mut im, "a2", "SELECT INBOX").await;
+    assert!(done.starts_with("OK") && u.contains(&"* 3 EXISTS".to_string()), "{u:?}");
+
+    // IMAP removes the first message while POP3 is logged in.
+    assert!(imap(&mut im, "a3", "STORE 1 +FLAGS (\\Deleted)").await.1.starts_with("OK"));
+    let (u, done) = imap(&mut im, "a4", "EXPUNGE").await;
+    assert!(done.starts_with("OK") && u.contains(&"* 1 EXPUNGE".to_string()), "{u:?}");
+
+    // POP3 still numbers it, but can't retrieve it; the others are fine.
+    assert_eq!(first(&mut pop, "STAT").await.split(' ').nth(1), Some("3"), "the login snapshot");
+    assert_eq!(first(&mut pop, "RETR 1").await, "-ERR message is gone");
+    let retr = say(&mut pop, "RETR 2", true).await;
+    assert!(retr[0].starts_with("+OK") && retr.contains(&"Two.".to_string()), "{retr:?}");
+    // Deleting the one IMAP already removed is harmless.
+    assert!(first(&mut pop, "DELE 1").await.starts_with("+OK"));
+    assert!(first(&mut pop, "DELE 3").await.starts_with("+OK"));
+    assert!(first(&mut pop, "QUIT").await.starts_with("+OK"));
+
+    // The IMAP session sees POP3's deletion, and the message POP3 read.
+    let mut seen = Vec::new();
+    for _ in 0..20 {
+        let (u, done) = imap(&mut im, "n", "NOOP").await;
+        assert!(done.starts_with("OK"));
+        seen.extend(u);
+        if seen.iter().any(|l| l.ends_with(" EXPUNGE")) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(seen.contains(&"* 2 EXPUNGE".to_string()), "{seen:?}");
+    let (u, done) = imap(&mut im, "a5", "FETCH 1:* (UID FLAGS)").await;
+    assert!(done.starts_with("OK") && u.len() == 1, "{u:?}");
+    assert!(u[0].contains("UID 2") && u[0].contains("\\Seen"), "{u:?}");
+    assert!(imap(&mut im, "a6", "LOGOUT").await.1.starts_with("OK"));
+
+    // What's left in the BBS: only the message POP3 read, and the next POP3
+    // login says so.
+    let live = f
+        .store
+        .call(|s| {
+            let user = s.user_by_login("Q3DEF")?.unwrap().id;
+            let a = s.area_id("q3def")?.unwrap();
+            Ok::<_, ferrite_store::StoreError>(
+                s.list_area(a, user)?.iter().map(|e| (e.uid, e.read)).collect::<Vec<_>>(),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(live, vec![(2, true)]);
+    let mut pop = plain(&f, LOCAL);
+    first(&mut pop, "").await;
+    first(&mut pop, "USER q3def").await;
+    assert!(first(&mut pop, "PASS pop-pass").await.starts_with("+OK 1 messages"));
+}

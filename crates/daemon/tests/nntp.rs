@@ -196,3 +196,118 @@ async fn review_current_after_removal() {
     let response = c.cmd("NEXT").await;
     assert!(response.starts_with("421 "), "{response}");
 }
+
+/// Files more bulletins in tech; `own_id` gives the first one its own
+/// Message-ID header. Returns their UIDs.
+async fn add_bulletins(
+    store: &StoreHandle,
+    subjects: &[&'static str],
+    own_id: Option<&'static str>,
+) -> Vec<i64> {
+    let subjects = subjects.to_vec();
+    store
+        .call(move |s| {
+            s.transaction(|tx| {
+                let tech = tx.ensure_area("tech", None, AreaKind::Public, true)?;
+                let mut uids = Vec::new();
+                for (i, subject) in subjects.iter().enumerate() {
+                    let mut m = bulletin("Q4GHI@Q2XYZ", subject);
+                    if let (0, Some(id)) = (i, own_id) {
+                        m.raw = [format!("Message-ID: {id}\r\n").into_bytes(), m.raw].concat();
+                    }
+                    let id = tx.insert_message(&m)?;
+                    uids.push(tx.add_to_area(id, tech, None)?);
+                }
+                Ok(uids)
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn logged_in(addr: SocketAddr) -> Client {
+    let mut c = Client(BufReader::new(TcpStream::connect(addr).await.unwrap()));
+    assert!(c.line().await.starts_with("200 "));
+    c.cmd("AUTHINFO USER q3def").await;
+    assert!(c.cmd("AUTHINFO PASS news-pass").await.starts_with("281"));
+    c
+}
+
+/// F23 across every retrieval command: ARTICLE, HEAD, BODY, and STAT find an
+/// article by the exact identifier it shows, and nothing else. A BID prefix
+/// with another host, or the generated form of an article whose header has
+/// its own Message-ID, is 430 everywhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn message_id_lookup_is_the_same_for_every_command() {
+    let (addr, store) = server().await;
+    let uid = add_bulletins(&store, &["Own id"], Some("<own.1@example.org>")).await[0];
+    let mut c = logged_in(addr).await;
+    assert!(c.cmd("GROUP tech").await.starts_with("211 "));
+    assert!(c.cmd("OVER 1").await.starts_with("224"));
+    let generated = c.block().await[0].split('\t').nth(4).unwrap().to_string();
+    assert!(c.cmd(&format!("OVER {uid}")).await.starts_with("224"));
+    let shown = c.block().await[0].split('\t').nth(4).unwrap().to_string();
+    assert_eq!(shown, "<own.1@example.org>");
+    // The generated form this article would have had without its header: the
+    // store's message id is the next after the fixture's three.
+    let hidden = "<4@q1abc.example.org>";
+
+    for (cmd, ok, multi) in [
+        ("ARTICLE", "220", true),
+        ("HEAD", "221", true),
+        ("BODY", "222", true),
+        ("STAT", "223", false),
+    ] {
+        for good in [&generated, &shown] {
+            let r = c.cmd(&format!("{cmd} {good}")).await;
+            assert_eq!(r, format!("{ok} 0 {good}"), "{cmd} {good}");
+            if multi {
+                c.block().await;
+            }
+        }
+        for bad in [
+            "<14_Q2XYZ@elsewhere.example>",
+            "<14_Q2XYZ@q1abc.example.org>",
+            hidden,
+            "<nobody@example.org>",
+        ] {
+            let r = c.cmd(&format!("{cmd} {bad}")).await;
+            assert!(r.starts_with("430 "), "{cmd} {bad}: {r}");
+        }
+    }
+}
+
+/// F24 with a gap: NEXT and LAST step over articles removed since GROUP to
+/// the nearest live one, in both directions, and stop at the ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn next_and_last_skip_removed_articles() {
+    let (addr, store) = server().await;
+    let more = add_bulletins(&store, &["Third", "Fourth"], None).await;
+    let third = more[0];
+    let mut c = logged_in(addr).await;
+    // Articles 1, 2, and the two new ones (3 is held). Current is 1.
+    assert!(c.cmd("GROUP tech").await.starts_with("211 4 1 "));
+    store
+        .call(move |s| {
+            let area = s.area_id("tech")?.unwrap();
+            s.transaction(|tx| {
+                tx.kill(area, 2)?;
+                tx.kill(area, third)
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let r = c.cmd("NEXT").await;
+    assert!(r.starts_with(&format!("223 {} ", more[1])), "past two removed: {r}");
+    let r = c.cmd("NEXT").await;
+    assert!(r.starts_with("421 "), "{r}");
+    let r = c.cmd("STAT").await;
+    assert!(r.starts_with(&format!("223 {} ", more[1])), "a failed NEXT doesn't move: {r}");
+    let r = c.cmd("LAST").await;
+    assert!(r.starts_with("223 1 "), "back past both: {r}");
+    let r = c.cmd("LAST").await;
+    assert!(r.starts_with("422 "), "{r}");
+    assert!(c.cmd("STAT").await.starts_with("223 1 "));
+}
