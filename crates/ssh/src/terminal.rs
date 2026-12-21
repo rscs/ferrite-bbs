@@ -141,12 +141,7 @@ fn edit(
             Step::Continue
         }
         0x7f | 0x08 if pty => {
-            // Remove one character: a UTF-8 lead byte and its continuations.
-            while let Some(c) = line.pop() {
-                if c & 0xc0 != 0x80 {
-                    break;
-                }
-            }
+            ferrite_mailbox::terminal::erase_char(line);
             if show {
                 echo.extend_from_slice(b"\x08 \x08");
             }
@@ -170,10 +165,19 @@ fn edit(
             Step::Done
         }
         0x04 if line.is_empty() => Step::End,
+        _ if line.len() >= ferrite_mailbox::terminal::MAX_LINE => Step::Continue,
         b'\t' => {
             line.push(b);
             if show {
                 echo.push(b);
+            }
+            Step::Continue
+        }
+        // Ctrl-Z ends a message: the mailbox looks for it (F37).
+        0x1a => {
+            line.push(b);
+            if show {
+                echo.extend_from_slice(b"^Z");
             }
             Step::Continue
         }
@@ -290,5 +294,34 @@ mod tests {
         assert_eq!(lines, vec![None]);
         let (lines, echo) = run(b"list\n", false);
         assert_eq!((lines, echo), (vec![Some("list".into())], String::new()), "no pty: no echo");
+    }
+
+    #[test]
+    fn ctrl_z_ends_a_message() {
+        for pty in [true, false] {
+            let (lines, _) = run(b"\x1a\r", pty);
+            assert_eq!(lines, vec![Some("\x1a".to_string())], "pty={pty}");
+        }
+        let (_, echo) = run(b"\x1a\r", true);
+        assert_eq!(echo, "^Z\r\n");
+    }
+
+    #[test]
+    fn backspace_after_latin1() {
+        let (mut line, mut echo, mut cr, mut esc) = (Vec::new(), Vec::new(), false, Escape::None);
+        for &b in b"10\xb0\x7f" {
+            edit(b, &mut line, &mut echo, true, true, &mut cr, &mut esc);
+        }
+        assert_eq!(line, b"10", "one byte, not the digits before it");
+    }
+
+    #[test]
+    fn long_lines_are_cut_short() {
+        let mut input = vec![b'x'; ferrite_mailbox::terminal::MAX_LINE + 10];
+        input.extend_from_slice(b"\rnext\r");
+        let (lines, _) = run(&input, false);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].as_ref().unwrap().len(), ferrite_mailbox::terminal::MAX_LINE);
+        assert_eq!(lines[1].as_deref(), Some("next"));
     }
 }

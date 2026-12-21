@@ -5,6 +5,25 @@
 use std::future::Future;
 use std::io;
 
+/// The longest input line a transport keeps, in bytes. The rest of a longer
+/// line is dropped up to its line ending, so it never becomes a second line
+/// (a command, or a body line nobody typed).
+pub const MAX_LINE: usize = 4096;
+
+/// Backspace on a line being typed. A line that is UTF-8 loses its whole last
+/// character; one that isn't (Latin-1 from an older client) loses one byte.
+pub fn erase_char(line: &mut Vec<u8>) {
+    match std::str::from_utf8(line) {
+        Ok(s) => {
+            let n = s.chars().next_back().map_or(0, char::len_utf8);
+            line.truncate(line.len() - n);
+        }
+        Err(_) => {
+            line.pop();
+        }
+    }
+}
+
 /// A user's connection, one line at a time.
 pub trait Terminal: Send {
     /// The next line from the user without its line ending, or `None` when the
@@ -88,4 +107,24 @@ pub trait Terminal: Send {
     fn reset_paging(&mut self) {}
     /// Where the user is connected from, for logs, e.g. `telnet 44.68.41.2:51000`.
     fn peer(&self) -> String;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn erasing_a_character() {
+        let erase = |s: &[u8]| {
+            let mut l = s.to_vec();
+            erase_char(&mut l);
+            l
+        };
+        assert_eq!(erase("café".as_bytes()), b"caf", "a whole UTF-8 character");
+        assert_eq!(erase("a€".as_bytes()), b"a", "three bytes");
+        assert_eq!(erase(b"caf\xe9"), b"caf", "Latin-1: one byte");
+        assert_eq!(erase(b"10\xb0"), b"10", "a Latin-1 byte that looks like a continuation");
+        assert_eq!(erase(b"\xb0\xb0"), b"\xb0", "only one of them");
+        assert_eq!(erase(b""), b"");
+    }
 }

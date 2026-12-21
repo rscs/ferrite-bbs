@@ -29,8 +29,7 @@ const OPT_SGA: u8 = 3;
 /// Negotiate About Window Size (RFC 1073): the client reports its screen.
 const OPT_NAWS: u8 = 31;
 
-/// The longest input line kept, in bytes. Longer input is split.
-pub const MAX_LINE: usize = 4096;
+pub use ferrite_mailbox::terminal::MAX_LINE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -49,6 +48,8 @@ pub struct TelnetTerminal<S> {
     after_cr: bool,
     /// The line being received.
     line: Vec<u8>,
+    /// The line went past [`MAX_LINE`]; the rest of it is being dropped.
+    overflow: bool,
     /// Options we have agreed to perform.
     will_echo: bool,
     /// We asked the client for its window size (DO NAWS).
@@ -67,6 +68,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TelnetTerminal<S> {
             state: State::Data,
             after_cr: false,
             line: Vec::new(),
+            overflow: false,
             will_echo: false,
             naws_asked: false,
             size: None,
@@ -207,6 +209,17 @@ fn escape(bytes: &[u8], text: bool) -> Vec<u8> {
     out
 }
 
+impl<S> TelnetTerminal<S> {
+    /// Adds a byte to the line, or drops it once the line is full.
+    fn push(&mut self, b: u8) {
+        if self.line.len() < MAX_LINE {
+            self.line.push(b);
+        } else {
+            self.overflow = true;
+        }
+    }
+}
+
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
     async fn read_line(&mut self) -> io::Result<Option<String>> {
         Ok(self.read_line_bytes().await?.map(|l| decode(&l)))
@@ -219,6 +232,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
             let buf = self.stream.fill_buf().await?;
             let Some(&b) = buf.first() else {
                 // Connection closed. A partial last line still counts.
+                self.overflow = false;
                 let line = std::mem::take(&mut self.line);
                 return Ok((!line.is_empty()).then_some(line));
             };
@@ -235,20 +249,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
                     b'\n' => done = true,
                     8 | 127 => {
                         self.after_cr = false;
-                        self.line.pop();
+                        if !self.overflow {
+                            ferrite_mailbox::terminal::erase_char(&mut self.line);
+                        }
                     }
                     _ => {
                         self.after_cr = false;
-                        self.line.push(b);
-                        if self.line.len() >= MAX_LINE {
-                            done = true;
-                        }
+                        self.push(b);
                     }
                 },
                 State::Iac => {
                     self.state = State::Data;
                     match b {
-                        IAC => self.line.push(IAC),
+                        IAC => self.push(IAC),
                         WILL | WONT | DO | DONT => self.state = State::Option(b),
                         SB => {
                             self.sub.clear();
@@ -264,6 +277,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
                 State::Sub | State::SubIac => self.sub_byte(b),
             }
             if done {
+                if std::mem::take(&mut self.overflow) {
+                    tracing::warn!(peer = %self.peer, "telnet: line over {MAX_LINE} bytes cut short");
+                }
                 return Ok(Some(std::mem::take(&mut self.line)));
             }
         }
@@ -425,5 +441,44 @@ mod tests {
         ]
         .concat();
         assert_eq!(out, expected);
+    }
+
+    #[tokio::test]
+    async fn backspace_removes_a_character() {
+        let (lines, _) = lines_from("café\x08e\r\n".as_bytes()).await;
+        assert_eq!(lines, vec!["cafe"], "UTF-8: the whole character");
+        let (lines, _) = lines_from(b"10\xb0\x08C\r\n").await;
+        assert_eq!(lines, vec!["10C"], "Latin-1: one byte");
+    }
+
+    /// A line exactly the limit long is one line; a longer one is cut short
+    /// and its rest dropped, not made into another line. Line endings split
+    /// across reads change nothing.
+    #[tokio::test]
+    async fn long_lines() {
+        for (len, crlf_split) in [
+            (MAX_LINE - 1, false),
+            (MAX_LINE, false),
+            (MAX_LINE, true),
+            (MAX_LINE + 1, true),
+            (MAX_LINE * 3, false),
+        ] {
+            let (mut client, server) = duplex(64);
+            let mut t = TelnetTerminal::new(server, "test");
+            let writer = tokio::spawn(async move {
+                client.write_all(&vec![b'x'; len]).await.unwrap();
+                client.write_all(b"\r").await.unwrap();
+                if crlf_split {
+                    client.flush().await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+                client.write_all(b"\nnext\r\n").await.unwrap();
+                client
+            });
+            let first = t.read_line().await.unwrap().unwrap();
+            assert_eq!(first.len(), len.min(MAX_LINE), "len {len}");
+            assert_eq!(t.read_line().await.unwrap().as_deref(), Some("next"), "len {len}");
+            drop(writer.await.unwrap());
+        }
     }
 }
