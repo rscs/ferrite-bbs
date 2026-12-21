@@ -478,6 +478,16 @@ database it replaces goes to `backups/replaced-*`, so mail that arrived
 after the backup isn't lost, but it isn't in the restored database either.
 Roll back soon or not at all.
 
+The database itself also guards an upgrade, whatever command opens it (the
+daemon, `user`, `forward requeue`). Before it changes anything, it checks
+that the file is a ferrite-bbs database whose tables match its version.
+Anything else, such as another program's database or a file named by
+mistake, is refused untouched, with the path and the reason. An older
+station is first copied beside itself as `ferrite.db.before-vN` (N being the
+new version), and all of its schema steps commit together or not at all: a
+failed upgrade leaves the file at its old version. The copies aren't
+removed for you; delete them once the upgrade has proved itself.
+
 `packaging/test-install.sh` rehearses all of this (a failed stop, a failed
 backup, a failed start, a damaged or missing backup, a restore that can't be
 copied) against a scratch directory, without root. CI runs it.

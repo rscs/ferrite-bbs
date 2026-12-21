@@ -35,7 +35,21 @@ pub enum StoreError {
     /// Something the store refuses to write.
     #[error("{0}")]
     Invalid(String),
+    /// The file isn't a ferrite-bbs database, or not one this program can
+    /// trust: it was left as it was (F132, F133).
+    #[error("{0}")]
+    NotOurs(String),
 }
+
+/// The schema migrations, in order: for tests that build an older station.
+#[doc(hidden)]
+pub fn schema_migrations() -> &'static [&'static str] {
+    schema::MIGRATIONS
+}
+
+/// `PRAGMA application_id` of a ferrite-bbs database ("FERB"). Files from
+/// before it was set are recognized by their schema.
+pub const APPLICATION_ID: i32 = 0x4645_5242;
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
@@ -174,12 +188,22 @@ pub struct Store {
 impl Store {
     /// Opens (creating if needed) the database at `path` and brings its schema up
     /// to date.
+    ///
+    /// Before anything in the file changes (even its journal mode, which is
+    /// stored in it), the file must be new and empty, or a ferrite-bbs
+    /// database whose tables match its version; anything else is refused
+    /// untouched (F53, F132, F133). An existing station that needs upgrading
+    /// is first copied beside itself (`ferrite.db.before-v12`, say), and all
+    /// its migrations commit together or not at all (F134).
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
-        // Refuse a newer database before changing anything in it: the journal
-        // mode is stored in the file (F53).
-        too_new(&conn)?;
+        let found = identify(&conn, &path.display().to_string())?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        if let Found::Ferrite(version) = found
+            && version < schema::MIGRATIONS.len() as i64
+        {
+            keep_original(&conn, path, version)?;
+        }
         Self::init(conn)
     }
 
@@ -194,7 +218,12 @@ impl Store {
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        let version = too_new(&conn)?;
+        let version = match identify(&conn, &path.display().to_string())? {
+            Found::Ferrite(v) => v,
+            Found::New => {
+                return Err(StoreError::NotOurs(format!("{}: an empty database", path.display())));
+            }
+        };
         let supported = schema::MIGRATIONS.len() as i64;
         if version < supported {
             return Err(StoreError::Invalid(format!(
@@ -701,6 +730,112 @@ fn fill_msgids(conn: &mut Connection) -> Result<()> {
     }
 }
 
+/// What a file turned out to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    /// No tables, no version: a new station.
+    New,
+    /// A ferrite-bbs database at this schema version, its shape checked.
+    Ferrite(i64),
+}
+
+/// Says what the database behind `conn` is, changing nothing: a new empty
+/// file, or a ferrite-bbs database (by its application id, or from before
+/// that by its version) whose tables, columns, and indexes are all those
+/// its version's migrations make. Anything else is `NotOurs`, naming `path`.
+fn identify(conn: &Connection, path: &str) -> Result<Found> {
+    let version = too_new(conn)?;
+    let app: i32 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    let objects: Vec<String> = {
+        let mut st = conn.prepare(
+            "SELECT name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
+        )?;
+        st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+    };
+    if app != 0 && app != APPLICATION_ID {
+        return Err(StoreError::NotOurs(format!(
+            "{path}: belongs to another application (application_id {app:#x}); nothing was changed"
+        )));
+    }
+    if version == 0 {
+        if objects.is_empty() {
+            return Ok(Found::New);
+        }
+        let shown: Vec<&str> = objects.iter().take(5).map(String::as_str).collect();
+        return Err(StoreError::NotOurs(format!(
+            "{path}: not a ferrite-bbs database (it has {}{}, and no ferrite schema version); \
+             nothing was changed",
+            shown.join(", "),
+            if objects.len() > 5 { ", ..." } else { "" }
+        )));
+    }
+    if let Some(missing) = missing_schema(conn, version)? {
+        return Err(StoreError::NotOurs(format!(
+            "{path}: says it's ferrite-bbs schema version {version}, but {missing}; \
+             nothing was changed"
+        )));
+    }
+    Ok(Found::Ferrite(version))
+}
+
+/// The first table, column, or index that schema `version` has and the
+/// database behind `conn` lacks, if any. The reference is the migrations
+/// themselves, run on an empty database.
+fn missing_schema(conn: &Connection, version: i64) -> Result<Option<String>> {
+    let reference = Connection::open_in_memory()?;
+    for sql in &schema::MIGRATIONS[..version as usize] {
+        reference.execute_batch(sql)?;
+    }
+    let objects = |c: &Connection| -> Result<Vec<(String, String)>> {
+        let mut st = c.prepare(
+            "SELECT type, name FROM sqlite_schema
+             WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )?;
+        Ok(st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    };
+    let columns = |c: &Connection, table: &str| -> Result<Vec<String>> {
+        let mut st = c.prepare("SELECT name FROM pragma_table_info(?1)")?;
+        Ok(st.query_map([table], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    };
+    let have = objects(conn)?;
+    for (kind, name) in objects(&reference)? {
+        if !have.iter().any(|(k, n)| *k == kind && *n == name) {
+            return Ok(Some(format!("it has no {kind} {name}")));
+        }
+        if kind == "table" {
+            let present = columns(conn, &name)?;
+            if let Some(col) =
+                columns(&reference, &name)?.into_iter().find(|c| !present.contains(c))
+            {
+                return Ok(Some(format!("its table {name} has no column {col}")));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Before upgrading an existing station from `version`, keeps an exact copy
+/// of it beside the file, so a bad upgrade can be undone by hand whichever
+/// command ran it (F134). An existing copy is kept, under a new name.
+fn keep_original(conn: &Connection, path: &Path, version: i64) -> Result<()> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut copy = path.with_file_name(format!("{name}.before-v{}", schema::MIGRATIONS.len()));
+    let mut n = 1;
+    while copy.exists() {
+        n += 1;
+        copy = path.with_file_name(format!("{name}.before-v{}.{n}", schema::MIGRATIONS.len()));
+    }
+    conn.execute("VACUUM INTO ?1", [copy.to_string_lossy()])?;
+    tracing::info!(
+        database = %path.display(),
+        from = version,
+        to = schema::MIGRATIONS.len(),
+        copy = %copy.display(),
+        "store: upgrading the schema; the original is kept"
+    );
+    Ok(())
+}
+
 /// The schema version, or `TooNew` if this program can't use it.
 fn too_new(conn: &Connection) -> Result<i64> {
     let supported = schema::MIGRATIONS.len() as i64;
@@ -711,14 +846,22 @@ fn too_new(conn: &Connection) -> Result<i64> {
     Ok(current)
 }
 
+/// Brings the schema up to date in one transaction: every pending step and
+/// the application id commit together, or none does (F134).
 fn migrate(conn: &mut Connection) -> Result<()> {
     let current = too_new(conn)?;
-    for (i, sql) in schema::MIGRATIONS.iter().enumerate().skip(current as usize) {
-        let tx = conn.transaction()?;
-        tx.execute_batch(sql)?;
-        tx.pragma_update(None, "user_version", i as i64 + 1)?;
-        tx.commit()?;
+    let supported = schema::MIGRATIONS.len() as i64;
+    let app: i32 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    if current == supported && app == APPLICATION_ID {
+        return Ok(());
     }
+    let tx = conn.transaction()?;
+    for sql in &schema::MIGRATIONS[current as usize..] {
+        tx.execute_batch(sql)?;
+    }
+    tx.pragma_update(None, "user_version", supported)?;
+    tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+    tx.commit()?;
     Ok(())
 }
 
