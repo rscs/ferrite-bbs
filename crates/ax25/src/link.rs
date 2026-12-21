@@ -15,8 +15,12 @@
 //! This is a v2.0 station, which is what any v2.2 peer can fall back to:
 //! SABME is refused with DM (the peer then sends SABM), and XID gets FRMR (the
 //! peer then uses v2.0 defaults, section 6.3.2). So modulo 128, SREJ, and
-//! segmenting never come up. Also left out: T2 delayed acknowledgement (each
-//! in-sequence frame gets an RR at once), and our own busy condition (RNR). Where the SDL
+//! segmenting never come up.
+//!
+//! Acknowledgements wait up to T2 for more frames, so one RR covers a burst;
+//! a poll is answered at once, and [`ACK_EVERY`] frames waiting send one
+//! early. The layer above can declare our receiver busy ([`Link::set_busy`]):
+//! RNR, I frames discarded, then RR or REJ when it clears. Where the SDL
 //! re-establishes the link (FRMR, DM, an unexpected UA, an N(R) out of range),
 //! this link disconnects, or ignores the frame, and leaves recovery to the layer
 //! above. Over AXIP, a stale or reordered frame is the likely cause.
@@ -46,6 +50,11 @@ use crate::frame::{Address, Control, Frame, Supervisory, Unnumbered};
 /// enough for a frame that's only late within a burst, well under a round trip.
 pub const REJ_HOLD: Duration = Duration::from_millis(100);
 
+/// Frames received in sequence before an acknowledgement goes out without
+/// waiting for T2: about half of a full modulo-8 window, as the spec advises
+/// for full duplex (6.7.1.2).
+pub const ACK_EVERY: u8 = 3;
+
 /// Bounds on the adaptive T1.
 pub const T1_MIN: Duration = Duration::from_secs(1);
 pub const T1_MAX: Duration = Duration::from_secs(30);
@@ -62,6 +71,8 @@ pub struct Params {
     pub t1: Duration,
     /// Retries before giving up.
     pub n2: u32,
+    /// How long an acknowledgement may wait for more frames to cover (T2).
+    pub t2: Duration,
     /// Idle link check: with nothing outstanding, poll the peer this often
     /// (T3), so a vanished peer is noticed.
     pub t3: Duration,
@@ -74,6 +85,7 @@ impl Default for Params {
             paclen: 256,
             t1: Duration::from_secs(4),
             n2: 10,
+            t2: Duration::from_millis(100),
             t3: Duration::from_secs(180),
         }
     }
@@ -140,6 +152,15 @@ pub struct Link {
     /// An RR already answers the current run of duplicates.
     dup_answered: bool,
     peer_busy: bool,
+    /// Frames received in sequence and not yet acknowledged, and when T2
+    /// sends the acknowledgement anyway.
+    ack_pending: u8,
+    t2_deadline: Option<Instant>,
+    /// We can't take more (our receiver busy): I frames are discarded and
+    /// answered RNR.
+    own_busy: bool,
+    /// An I frame was discarded while busy, so clearing it sends REJ.
+    discarded_busy: bool,
 }
 
 /// How many delivered frames are remembered. A copy of any of them that
@@ -170,6 +191,10 @@ impl Link {
             recent: VecDeque::new(),
             dup_answered: false,
             peer_busy: false,
+            ack_pending: 0,
+            t2_deadline: None,
+            own_busy: false,
+            discarded_busy: false,
         }
     }
 
@@ -179,7 +204,10 @@ impl Link {
 
     /// When `tick` next needs calling, if a timer is running.
     pub fn next_deadline(&self) -> Option<Instant> {
-        [self.t1_deadline, self.rej_deadline, self.t3_deadline()].into_iter().flatten().min()
+        [self.t1_deadline, self.rej_deadline, self.t2_deadline, self.t3_deadline()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// T3 runs when the link is up and T1 isn't.
@@ -232,12 +260,62 @@ impl Link {
         Event::Transmit(self.frame(command, Control::U { kind, pf }, None, vec![]))
     }
 
-    fn s(&self, command: bool, kind: Supervisory, pf: bool) -> Event {
+    /// An S frame. It carries N(R), so it settles any pending
+    /// acknowledgement. While our receiver is busy, RR goes out as RNR.
+    fn s(&mut self, command: bool, kind: Supervisory, pf: bool) -> Event {
+        let kind = if self.own_busy && kind == Supervisory::Rr { Supervisory::Rnr } else { kind };
+        self.acked_now();
         Event::Transmit(self.frame(command, Control::S { kind, nr: self.vr, pf }, None, vec![]))
     }
 
-    fn rr(&self, pf: bool) -> Event {
+    fn rr(&mut self, pf: bool) -> Event {
         self.s(false, Supervisory::Rr, pf)
+    }
+
+    /// Something carrying our N(R) went out.
+    fn acked_now(&mut self) {
+        self.ack_pending = 0;
+        self.t2_deadline = None;
+    }
+
+    /// An in-sequence frame wants acknowledging: at once if polled or if
+    /// several are waiting, otherwise within T2, so one RR can cover a burst.
+    fn ack_later(&mut self, poll: bool, now: Instant, out: &mut Vec<Event>) {
+        self.ack_pending = self.ack_pending.saturating_add(1);
+        if poll || self.ack_pending >= ACK_EVERY {
+            out.push(self.rr(poll));
+        } else if self.t2_deadline.is_none() {
+            self.t2_deadline = Some(now + self.params.t2);
+        }
+    }
+
+    /// Our receiver is busy, or no longer (6.4.10). Busy: RNR now, and I
+    /// frames are discarded until it clears. Clear: RR, or REJ if anything was
+    /// discarded, so the peer resends it.
+    pub fn set_busy(&mut self, busy: bool, _now: Instant) -> Vec<Event> {
+        let mut out = Vec::new();
+        if busy == self.own_busy {
+            return out;
+        }
+        self.own_busy = busy;
+        if !matches!(self.state, State::Connected | State::TimerRecovery) {
+            return out;
+        }
+        if busy {
+            out.push(self.rr(false));
+        } else if std::mem::take(&mut self.discarded_busy) {
+            self.rej_sent = true;
+            self.rej_deadline = None;
+            out.push(self.s(false, Supervisory::Rej, false));
+        } else {
+            out.push(self.rr(false));
+        }
+        out
+    }
+
+    /// Whether our receiver is busy.
+    pub fn busy(&self) -> bool {
+        self.own_busy
     }
 
     fn reset(&mut self) {
@@ -252,6 +330,10 @@ impl Link {
         self.recent.clear();
         self.dup_answered = false;
         self.peer_busy = false;
+        self.ack_pending = 0;
+        self.t2_deadline = None;
+        self.own_busy = false;
+        self.discarded_busy = false;
         self.t1_deadline = None;
     }
 
@@ -261,6 +343,8 @@ impl Link {
         self.state = State::Disconnected;
         self.t1_deadline = None;
         self.rej_deadline = None;
+        self.t2_deadline = None;
+        self.ack_pending = 0;
         self.pending.clear();
         self.unacked.clear();
         out.push(Event::Disconnected(why));
@@ -342,6 +426,7 @@ impl Link {
             )));
             self.unacked.push_back((ns, pid, data));
             self.vs = (self.vs + 1) & 7;
+            self.acked_now();
             if self.t1_deadline.is_none() {
                 self.start_t1(now);
             }
@@ -518,19 +603,29 @@ impl Link {
 
     fn receive_i(&mut self, f: &Frame, ns: u8, poll: bool, now: Instant, out: &mut Vec<Event>) {
         let pid = f.pid.unwrap_or(crate::frame::PID_NONE);
+        if self.own_busy {
+            // Busy: discard it, and say so again (6.4.2.2). The peer resends
+            // it once we clear.
+            self.discarded_busy |= !self.recent.iter().any(|r| *r == f.info);
+            out.push(self.rr(poll));
+            return;
+        }
         if ns == self.vr {
             self.deliver(pid, f.info.clone(), out);
             // The reject exception clears with each frame in sequence; if a
             // further gap is already known, it gets its own hold and REJ.
             self.rej_sent = false;
             self.rej_deadline = (!self.held.iter().all(Option::is_none)).then(|| now + REJ_HOLD);
-            out.push(self.rr(poll));
+            self.ack_later(poll, now, out);
         } else if self.recent.iter().any(|r| *r == f.info) {
-            // Sent again, or a stale copy: we have it. One RR per run of these
-            // tells the peer where we are; REJ would make it resend again.
-            if poll || !self.dup_answered {
+            // Sent again, or a stale copy: we have it. An RR tells the peer
+            // where we are (at once if polled, else within T2); REJ would make
+            // it resend again.
+            if poll {
+                out.push(self.rr(true));
+            } else if !self.dup_answered {
                 self.dup_answered = true;
-                out.push(self.rr(poll));
+                self.ack_later(false, now, out);
             }
         } else {
             // Ahead of sequence: keep it, in case the missing one is only
@@ -557,6 +652,7 @@ impl Link {
             out.push(Event::Transmit(self.frame(true, control, Some(*pid), data.clone())));
         }
         if !self.unacked.is_empty() {
+            self.acked_now();
             self.start_t1(now);
         }
         out
@@ -565,6 +661,13 @@ impl Link {
     /// Runs timers. Call when `next_deadline` has passed.
     pub fn tick(&mut self, now: Instant) -> Vec<Event> {
         let mut out = Vec::new();
+        if self.t2_deadline.is_some_and(|d| now >= d) {
+            self.t2_deadline = None;
+            let up = matches!(self.state, State::Connected | State::TimerRecovery);
+            if up && self.ack_pending > 0 {
+                out.push(self.rr(false));
+            }
+        }
         if self.rej_deadline.is_some_and(|d| now >= d) {
             self.rej_deadline = None;
             let up = matches!(self.state, State::Connected | State::TimerRecovery);
@@ -637,6 +740,7 @@ mod tests {
             paclen: 4,
             t1: Duration::from_secs(2),
             n2: 3,
+            t2: Duration::from_millis(50),
             t3: Duration::from_secs(60),
         };
         (Link::new(a.clone(), b.clone(), p), Link::new(b, a, p))
@@ -670,18 +774,27 @@ mod tests {
         };
         absorb(std::mem::take(&mut first), true, &mut wire, &mut got_a, &mut seen);
         let mut steps = 0;
-        while let Some((to_b, f)) = wire.pop_front() {
-            steps += 1;
-            assert!(steps < 500, "no convergence");
-            if drop(&f) {
-                continue;
+        loop {
+            while let Some((to_b, f)) = wire.pop_front() {
+                steps += 1;
+                assert!(steps < 500, "no convergence");
+                if drop(&f) {
+                    continue;
+                }
+                if to_b {
+                    let evs = b.receive(&f, now);
+                    absorb(evs, false, &mut wire, &mut got_b, &mut seen);
+                } else {
+                    let evs = a.receive(&f, now);
+                    absorb(evs, true, &mut wire, &mut got_a, &mut seen);
+                }
             }
-            if to_b {
-                let evs = b.receive(&f, now);
-                absorb(evs, false, &mut wire, &mut got_b, &mut seen);
-            } else {
-                let evs = a.receive(&f, now);
-                absorb(evs, true, &mut wire, &mut got_a, &mut seen);
+            // Quiet: delayed acknowledgements go out after T2.
+            let later = now + a.params.t2;
+            absorb(a.tick(later), true, &mut wire, &mut got_a, &mut seen);
+            absorb(b.tick(later), false, &mut wire, &mut got_b, &mut seen);
+            if wire.is_empty() {
+                break;
             }
         }
         (got_a, got_b, seen)
@@ -800,7 +913,8 @@ mod tests {
         for (ns, d) in [(0, "a"), (2, "c"), (1, "b"), (3, "d")] {
             seen.extend(kinds(&b.receive(&i_frame(&b, ns, d.as_bytes()), now)));
         }
-        assert_eq!(seen, ["data a", "Rr 1", "data b", "data c", "Rr 3", "data d", "Rr 4"]);
+        // One RR covers the burst: the third frame in sends it (ACK_EVERY).
+        assert_eq!(seen, ["data a", "data b", "data c", "data d", "Rr 4"]);
         assert_eq!(b.next_deadline(), Some(now + Duration::from_secs(60)), "only T3");
         assert!(kinds(&b.tick(now + REJ_HOLD * 2)).is_empty());
     }
@@ -820,7 +934,10 @@ mod tests {
         for (ns, d) in [(0, "a"), (1, "b"), (2, "c")] {
             seen.extend(kinds(&b.receive(&i_frame(&b, ns, d.as_bytes()), now)));
         }
-        assert_eq!(seen, ["Rr 2", "data c", "Rr 3"]);
+        // a and b were waiting for an acknowledgement; the duplicate makes
+        // three, so RR goes at once. c waits for T2.
+        assert_eq!(seen, ["Rr 2", "data c"]);
+        assert_eq!(kinds(&b.tick(now + b.params.t2)), ["Rr 3"]);
     }
 
     /// A frame that really is missing is asked for once, after the hold.
@@ -833,17 +950,20 @@ mod tests {
         b.receive(&i_frame(&b, 0, b"a"), now);
         assert!(kinds(&b.receive(&i_frame(&b, 2, b"c"), now)).is_empty());
         assert!(kinds(&b.receive(&i_frame(&b, 3, b"d"), now)).is_empty());
+        // T2 acknowledges a; the gap waits for the REJ hold.
+        assert_eq!(b.next_deadline(), Some(now + b.params.t2));
+        assert_eq!(kinds(&b.tick(now + b.params.t2)), ["Rr 1"]);
         assert_eq!(b.next_deadline(), Some(now + REJ_HOLD));
-        assert!(kinds(&b.tick(now + REJ_HOLD / 2)).is_empty());
         assert_eq!(kinds(&b.tick(now + REJ_HOLD)), ["Rej 1"]);
         assert!(kinds(&b.tick(now + REJ_HOLD * 3)).is_empty(), "only once");
         // The resend arrives (go-back-N: 1, 2, 3): 1 releases the held 2 and 3;
-        // the resent 2 and 3 are duplicates.
+        // the resent 2 and 3 are duplicates. The third arrival sends one RR.
         let mut seen = Vec::new();
         for (ns, d) in [(1, "b"), (2, "c"), (3, "d")] {
             seen.extend(kinds(&b.receive(&i_frame(&b, ns, d.as_bytes()), now)));
         }
-        assert_eq!(seen, ["data b", "data c", "data d", "Rr 4", "Rr 4"]);
+        assert_eq!(seen, ["data b", "data c", "data d"]);
+        assert_eq!(kinds(&b.tick(now + REJ_HOLD * 3 + b.params.t2)), ["Rr 4"]);
     }
 
     /// Connected pair, with `b`'s side driven by hand.
@@ -970,7 +1090,8 @@ mod tests {
         assert_eq!(kinds(&evs), ["Rej 0"]);
         assert!(matches!(frames(&evs)[0].control, Control::S { pf: true, .. }));
         // The held frame still comes out once 0 arrives.
-        assert_eq!(kinds(&b.receive(&i_frame(&b, 0, b"a"), now)), ["data a", "data b", "Rr 2"]);
+        assert_eq!(kinds(&b.receive(&i_frame(&b, 0, b"a"), now)), ["data a", "data b"]);
+        assert_eq!(kinds(&b.tick(now + b.params.t2)), ["Rr 2"]);
     }
 
     #[test]
@@ -1074,6 +1195,42 @@ mod tests {
         // Responses are not answered.
         let reply = Control::U { kind: Unnumbered::Test, pf: false };
         assert!(frames(&a.receive(&from_peer(&a, false, reply, b"x"), now)).is_empty());
+    }
+
+    /// A polled frame is answered at once; others wait for T2 or ACK_EVERY;
+    /// any I frame we send carries the acknowledgement instead.
+    #[test]
+    fn acknowledgements_are_delayed_and_piggybacked() {
+        let (_, mut b, now) = connected();
+        assert!(kinds(&b.receive(&i_frame(&b, 0, b"a"), now)) == ["data a"]);
+        let mut polled = i_frame(&b, 1, b"b");
+        polled.control = Control::I { ns: 1, nr: 0, poll: true };
+        assert_eq!(kinds(&b.receive(&polled, now)), ["data b", "Rr 2"]);
+        assert_eq!(kinds(&b.receive(&i_frame(&b, 2, b"c"), now)), ["data c"]);
+        // Our own I frame carries N(R) 3, so T2 has nothing left to do.
+        let f = frames(&b.send(PID_NONE, b"reply", now));
+        assert!(matches!(f[0].control, Control::I { nr: 3, .. }));
+        assert!(kinds(&b.tick(now + b.params.t2)).is_empty());
+    }
+
+    /// Our receiver busy: RNR, I frames discarded and answered RNR, and REJ
+    /// when it clears so the peer resends what was discarded.
+    #[test]
+    fn a_busy_receiver_sends_rnr_and_rej_on_clearing() {
+        let (_, mut b, now) = connected();
+        assert_eq!(kinds(&b.set_busy(true, now)), ["Rnr 0"]);
+        assert!(b.busy());
+        assert_eq!(kinds(&b.receive(&i_frame(&b, 0, b"a"), now)), ["Rnr 0"], "discarded");
+        // A poll gets RNR with F set.
+        let poll = Control::S { kind: Supervisory::Rr, nr: 0, pf: true };
+        let f = frames(&b.receive(&from_peer(&b, true, poll, b""), now));
+        assert!(matches!(f[0].control, Control::S { kind: Supervisory::Rnr, pf: true, .. }));
+        assert_eq!(kinds(&b.set_busy(false, now)), ["Rej 0"]);
+        assert_eq!(kinds(&b.receive(&i_frame(&b, 0, b"a"), now)), ["data a"]);
+        // Busy and clear with nothing discarded: RNR, then RR.
+        assert_eq!(kinds(&b.set_busy(true, now)), ["Rnr 1"]);
+        assert_eq!(kinds(&b.set_busy(false, now)), ["Rr 1"]);
+        assert!(b.set_busy(false, now).is_empty(), "no change, nothing sent");
     }
 
     #[test]

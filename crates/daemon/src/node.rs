@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ferrite_ax25::{
@@ -69,6 +70,17 @@ pub struct CircuitTerminal {
     cmd: mpsc::Sender<Cmd>,
     buf: Vec<u8>,
     peer: String,
+    /// Bytes received for all circuits and not yet read: shared with the
+    /// driver, which sets the links busy when it grows too large.
+    queued: Arc<AtomicUsize>,
+}
+
+impl CircuitTerminal {
+    async fn recv(&mut self) -> Option<Vec<u8>> {
+        let data = self.rx.recv().await?;
+        self.queued.fetch_sub(data.len(), Ordering::Relaxed);
+        Some(data)
+    }
 }
 
 impl CircuitTerminal {
@@ -82,6 +94,9 @@ impl CircuitTerminal {
 
 impl Drop for CircuitTerminal {
     fn drop(&mut self) {
+        while let Ok(data) = self.rx.try_recv() {
+            self.queued.fetch_sub(data.len(), Ordering::Relaxed);
+        }
         let _ = self.cmd.try_send(Cmd::Close { circuit: self.circuit });
     }
 }
@@ -105,7 +120,7 @@ impl Terminal for CircuitTerminal {
                 self.buf.drain(..end);
                 return Ok(Some(line));
             }
-            match self.rx.recv().await {
+            match self.recv().await {
                 Some(data) => self.buf.extend(data),
                 None => return Ok((!self.buf.is_empty()).then(|| std::mem::take(&mut self.buf))),
             }
@@ -137,7 +152,7 @@ impl Terminal for CircuitTerminal {
 
     async fn read_bytes(&mut self, n: usize) -> io::Result<Option<Vec<u8>>> {
         while self.buf.len() < n {
-            match self.rx.recv().await {
+            match self.recv().await {
                 Some(data) => self.buf.extend(data),
                 None => return Ok(None),
             }
@@ -171,7 +186,17 @@ struct Driver {
     port_names: Vec<String>,
     /// When a NODES poll was last answered, to answer at most once a minute.
     poll_answered: Option<tokio::time::Instant>,
+    /// Bytes delivered to circuits and not yet read by their sessions.
+    queued: Arc<AtomicUsize>,
+    /// The links are set busy (RNR) because `queued` passed [`BUSY_HIGH`].
+    busy: bool,
 }
+
+/// A backstop, not routine flow control (NET/ROM chokes per circuit): when
+/// sessions fall this far behind, the links say RNR until they catch up to
+/// [`BUSY_LOW`]. RNR stops every circuit on a link at once.
+const BUSY_HIGH: usize = 256 * 1024;
+const BUSY_LOW: usize = 64 * 1024;
 
 /// Starts the node if `[netrom] call` and at least one `[[axip]]` port are set.
 pub async fn start(
@@ -215,6 +240,8 @@ pub async fn start(
         registry: registry.clone(),
         port_names: Vec::new(),
         poll_answered: None,
+        queued: Arc::new(AtomicUsize::new(0)),
+        busy: false,
     };
     for p in ports {
         let Some(neighbor) = Address::parse(&p.neighbor) else {
@@ -240,6 +267,7 @@ pub async fn start(
                 paclen: p.paclen.max(32),
                 t1: Duration::from_millis(p.t1_ms.max(100)),
                 n2: p.retries.max(1),
+                t2: Duration::from_millis(p.t2_ms),
                 t3: Duration::from_secs(p.t3_s.max(10)),
             },
         );
@@ -314,6 +342,7 @@ impl Driver {
     ) {
         let mut broadcast = tokio::time::interval(every);
         loop {
+            self.check_busy().await;
             self.publish_links();
             let deadline = self
                 .links
@@ -322,6 +351,11 @@ impl Driver {
                 .chain(self.node.next_deadline())
                 .min()
                 .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
+            let deadline = if self.busy {
+                deadline.min(Instant::now() + Duration::from_millis(250))
+            } else {
+                deadline
+            };
             tokio::select! {
                 Some((port, frame)) = frames.recv() => self.on_frame(port, frame).await,
                 Some(cmd) = cmds.recv() => self.on_cmd(cmd).await,
@@ -464,6 +498,24 @@ impl Driver {
         self.on_link_events(&neighbor, evs).await;
     }
 
+    /// Sets the links busy when sessions fall behind, and clears them when
+    /// they catch up.
+    async fn check_busy(&mut self) {
+        let queued = self.queued.load(Ordering::Relaxed);
+        let busy = if self.busy { queued > BUSY_LOW } else { queued > BUSY_HIGH };
+        if busy == self.busy {
+            return;
+        }
+        self.busy = busy;
+        tracing::info!(queued, busy, "ax25: receiver busy changed");
+        let now = Instant::now();
+        let neighbors: Vec<Address> = self.links.keys().cloned().collect();
+        for n in neighbors {
+            let evs = self.links.get_mut(&n).map(|l| l.set_busy(busy, now)).unwrap_or_default();
+            self.on_link_events(&n, evs).await;
+        }
+    }
+
     async fn on_link_events(&mut self, neighbor: &Address, evs: Vec<Event>) {
         for e in evs {
             match e {
@@ -511,7 +563,11 @@ impl Driver {
                 }
                 Out::Data { circuit, data } => {
                     if let Some(tx) = self.circuits.get(&circuit) {
-                        let _ = tx.send(data);
+                        let n = data.len();
+                        self.queued.fetch_add(n, Ordering::Relaxed);
+                        if tx.send(data).is_err() {
+                            self.queued.fetch_sub(n, Ordering::Relaxed);
+                        }
                     }
                 }
                 Out::Closed { circuit, reason } => {
@@ -528,7 +584,14 @@ impl Driver {
     fn terminal(&mut self, circuit: u8, peer: String) -> CircuitTerminal {
         let (tx, rx) = mpsc::unbounded_channel();
         self.circuits.insert(circuit, tx);
-        CircuitTerminal { circuit, rx, cmd: self.cmd_tx.clone(), buf: Vec::new(), peer }
+        CircuitTerminal {
+            circuit,
+            rx,
+            cmd: self.cmd_tx.clone(),
+            buf: Vec::new(),
+            peer,
+            queued: self.queued.clone(),
+        }
     }
 
     fn spawn_session(&self, mut t: CircuitTerminal, user: Address) {

@@ -183,6 +183,7 @@ guest_login = true
 # paclen = 256
 # t1_ms = 4000                  # starting T1; it adapts to the round trip (1 to 30 s)
 # retries = 10
+# t2_ms = 100                   # an acknowledgement waits this long to cover more frames
 # t3_s = 180                    # idle link check
 
 [wp]

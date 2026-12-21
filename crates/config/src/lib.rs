@@ -795,10 +795,18 @@ pub struct Axip {
     /// AX.25 retries before the link is given up (JNOS `ax25 retries`).
     #[serde(default = "default_ax25_retries")]
     pub retries: u32,
+    /// How long an acknowledgement may wait to cover more frames,
+    /// milliseconds (AX.25 T2). 0 acknowledges every frame at once.
+    #[serde(default = "default_t2_ms")]
+    pub t2_ms: u64,
     /// Idle link check, seconds (AX.25 T3): with nothing outstanding, the
     /// neighbor is polled this often, so a vanished one is noticed.
     #[serde(default = "default_t3_s")]
     pub t3_s: u64,
+}
+
+fn default_t2_ms() -> u64 {
+    100
 }
 
 fn default_t3_s() -> u64 {
