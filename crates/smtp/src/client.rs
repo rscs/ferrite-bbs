@@ -30,14 +30,11 @@ pub struct Client {
     pub unrecorded: std::sync::Arc<std::sync::Mutex<Unrecorded>>,
 }
 
-/// One delivery: message id and recipient (`""`: the message's own To).
-pub type DeliveryKey = (i64, String);
-
 /// An outcome waiting to be recorded: state and next attempt.
 pub type Outcome = (&'static str, Option<i64>);
 
 /// Outcomes waiting to be recorded, by delivery.
-pub type Unrecorded = std::collections::BTreeMap<DeliveryKey, Outcome>;
+pub type Unrecorded = std::collections::BTreeMap<ferrite_store::QueueKey, Outcome>;
 
 /// Where a queued message goes: its recipient (one of an alias's, or a
 /// rewritten address), else its own To.
@@ -75,11 +72,12 @@ impl Client {
         let now = jiff::Timestamp::now().as_second();
         // First, try again to record outcomes that didn't stick, with the
         // retry time each had (F08b).
-        let pending: Vec<(DeliveryKey, Outcome)> =
+        let pending: Vec<(ferrite_store::QueueKey, Outcome)> =
             self.lock_unrecorded().iter().map(|(k, v)| (k.clone(), *v)).collect();
-        for ((id, rcpt), (state, next)) in pending {
-            if self.record(id, &rcpt, state, next).await {
-                self.lock_unrecorded().remove(&(id, rcpt));
+        for (key, (state, next)) in pending {
+            let id = key.message_id;
+            if self.record(&key, state, next).await {
+                self.lock_unrecorded().remove(&key);
                 tracing::info!(message = id, state, "smtp: outcome recorded at last");
             }
         }
@@ -108,7 +106,8 @@ impl Client {
             // can't be recorded, or the daemon stops mid-delivery, it isn't
             // sent again on its own (F08a). One claimed again was put back
             // by a sysop, so an old unrecorded outcome no longer applies.
-            let key = (m.message_id, m.recipient.clone().unwrap_or_default());
+            let key =
+                ferrite_store::QueueKey::new(m.message_id, SMTP_QUEUE, m.recipient.as_deref());
             self.lock_unrecorded().remove(&key);
             attempted += 1;
             let result = self.attempt(&m).await;
@@ -132,7 +131,7 @@ impl Client {
                 }
             }
             let next = (state == "deferred").then(|| now + backoff(m.attempts));
-            if !self.record(m.message_id, &key.1, state, next).await {
+            if !self.record(&key, state, next).await {
                 if matches!(result, Attempt::Sent) {
                     tracing::error!(
                         message = m.message_id,
@@ -165,13 +164,16 @@ impl Client {
     /// Records an attempt's outcome, only over the claim it came from. If the
     /// delivery was changed meanwhile (a sysop requeued it, say), that change
     /// stands and the outcome is dropped with a warning (F98).
-    async fn record(&self, id: i64, rcpt: &str, state: &'static str, next: Option<i64>) -> bool {
-        let rcpt = rcpt.to_string();
+    async fn record(
+        &self,
+        key: &ferrite_store::QueueKey,
+        state: &'static str,
+        next: Option<i64>,
+    ) -> bool {
+        let (id, k) = (key.message_id, key.clone());
         match self
             .store
-            .call(move |s| {
-                s.transaction(|tx| tx.finish_delivery(id, SMTP_QUEUE, &rcpt, state, next))
-            })
+            .call(move |s| s.transaction(|tx| tx.finish_delivery(&k, state, next)))
             .await
         {
             Ok(Ok(true)) => true,

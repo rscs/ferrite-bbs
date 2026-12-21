@@ -387,7 +387,7 @@ async fn shutdown_lets_a_delivery_finish() {
     assert!(took >= Duration::from_millis(1000), "it waited for the delivery: {took:?}");
     let s = ferrite_store::Store::open(&db).unwrap();
     assert_eq!(
-        s.forward_state(id, "SMTP").unwrap().as_deref(),
+        s.delivery_state(&ferrite_store::QueueKey::new(id, "SMTP", None)).unwrap().as_deref(),
         Some("sent"),
         "recorded before exit"
     );

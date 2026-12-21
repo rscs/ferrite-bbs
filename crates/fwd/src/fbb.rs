@@ -360,7 +360,7 @@ impl Forwarder {
             .call(move |s| {
                 s.transaction(|tx| {
                     for id in &ids {
-                        tx.set_forward_state(*id, &p, "sent")?;
+                        tx.set_offer_state(*id, &p, "sent")?;
                     }
                     Ok(())
                 })
@@ -442,7 +442,7 @@ impl Forwarder {
             .call(move |s| {
                 s.transaction(|tx| {
                     for (id, state) in &states {
-                        tx.set_forward_state(*id, &p, state)?;
+                        tx.set_offer_state(*id, &p, state)?;
                     }
                     Ok(())
                 })

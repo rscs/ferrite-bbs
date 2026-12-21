@@ -274,7 +274,7 @@ fn commit(
         tx.add_to_area(id, area, hold.as_ref())?;
     }
     for d in deliveries {
-        tx.queue_delivery(id, &d.queue, d.to.as_deref().unwrap_or(""), d.held.is_some())?;
+        tx.queue_delivery(id, &d.queue, d.to.as_deref(), d.held.is_some())?;
     }
     tx.record_bid(&bid, now.as_second(), p.origin)?;
 

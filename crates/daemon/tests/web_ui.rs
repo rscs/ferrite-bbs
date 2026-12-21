@@ -321,7 +321,7 @@ async fn the_hold_queue_releases_and_refuses() {
                     s.list_area(area, 0)?.into_iter().find(|e| e.uid == uid).unwrap().message_id;
                 s.transaction(|tx| {
                     tx.set_hold(area, uid, Some(&ferrite_store::Hold::Age))?;
-                    tx.queue_delivery(id, partner, "", true)
+                    tx.queue_delivery(id, partner, None, true)
                 })
             })
             .await

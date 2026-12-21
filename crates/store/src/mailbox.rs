@@ -175,6 +175,10 @@ pub struct QueuedMessage {
     pub raw: Vec<u8>,
 }
 
+/// The queue for internet mail (as `ferrite_routing::SMTP_QUEUE`, which
+/// the store doesn't depend on).
+const SMTP: &str = "SMTP";
+
 /// Which of a message's deliveries [`Tx::requeue_deliveries`] puts back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Requeue<'a> {
@@ -196,14 +200,37 @@ pub struct Requeued {
     pub requeued: bool,
 }
 
-/// One delivery in the forward queue, without its message: what a worker
-/// pages through before loading each message it will actually send (F97).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One delivery in the forward queue, without its message: the one way to
+/// name a delivery, through selection, claim, outcome, and recovery (F111).
+/// A worker pages through these before loading each message it will
+/// actually send (F97).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct QueueKey {
     pub message_id: i64,
     pub partner: String,
-    /// `""`: the message's own To.
-    pub recipient: String,
+    /// Where it goes: `None` is the message's own To; `Some` is one
+    /// recipient of an alias, or a rewritten address.
+    pub recipient: Option<String>,
+}
+
+impl QueueKey {
+    pub fn new(message_id: i64, partner: &str, recipient: Option<&str>) -> Self {
+        Self { message_id, partner: partner.to_string(), recipient: recipient.map(String::from) }
+    }
+
+    /// The recipient as the table stores it (`''` for the message's own To).
+    fn column(&self) -> &str {
+        self.recipient.as_deref().unwrap_or("")
+    }
+}
+
+/// One of a message's deliveries, for reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryRow {
+    pub partner: String,
+    /// `None`: the message's own To.
+    pub recipient: Option<String>,
+    pub state: String,
 }
 
 /// A page of an area's listing, newest first, and the totals it's from.
@@ -325,7 +352,12 @@ impl Store {
              LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![partner, due_by, limit], |r| {
-            Ok(QueueKey { message_id: r.get(0)?, partner: r.get(1)?, recipient: r.get(2)? })
+            let recipient: String = r.get(2)?;
+            Ok(QueueKey {
+                message_id: r.get(0)?,
+                partner: r.get(1)?,
+                recipient: (!recipient.is_empty()).then_some(recipient),
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -344,7 +376,7 @@ impl Store {
                  WHERE message_id = ?1 AND partner = ?2 AND recipient = ?3
                    AND state IN ('pending', 'deferred')
                    AND (next_attempt_at IS NULL OR next_attempt_at <= ?4)",
-                params![key.message_id, key.partner, key.recipient, now],
+                params![key.message_id, key.partner, key.column(), now],
             )? == 1)
         })?;
         if !claimed {
@@ -358,7 +390,7 @@ impl Store {
                         NULLIF(q.recipient, '')
                  FROM forward_queue q JOIN messages m ON m.id = q.message_id
                  WHERE q.message_id = ?1 AND q.partner = ?2 AND q.recipient = ?3",
-                params![key.message_id, key.partner, key.recipient],
+                params![key.message_id, key.partner, key.column()],
                 queued_message,
             )
             .optional()?)
@@ -375,7 +407,7 @@ impl Store {
                  FROM forward_queue q JOIN messages m ON m.id = q.message_id
                  WHERE q.message_id = ?1 AND q.partner = ?2 AND q.recipient = ?3
                    AND q.state IN ('pending', 'deferred')",
-                params![key.message_id, key.partner, key.recipient],
+                params![key.message_id, key.partner, key.column()],
                 queued_message,
             )
             .optional()?)
@@ -430,8 +462,28 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// A message's state in a partner's queue, if it's queued there.
-    pub fn forward_state(&self, message_id: i64, partner: &str) -> Result<Option<String>> {
+    /// The state of one delivery, if it's queued.
+    pub fn delivery_state(&self, key: &QueueKey) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT state FROM forward_queue
+                 WHERE message_id = ?1 AND partner = ?2 AND recipient = ?3",
+                params![key.message_id, key.partner, key.column()],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// The state of a message's offer to a BBS partner, which gets each
+    /// message once, if it's queued there. Not for SMTP, where each recipient
+    /// is a delivery of its own: see [`delivery_state`](Self::delivery_state)
+    /// (F111).
+    pub fn offer_state(&self, message_id: i64, partner: &str) -> Result<Option<String>> {
+        if partner.eq_ignore_ascii_case(SMTP) {
+            return Err(crate::StoreError::Invalid("SMTP deliveries are per recipient".into()));
+        }
+        // The one row, whatever address it carries (a rewrite's, say).
         Ok(self
             .conn
             .query_row(
@@ -442,14 +494,15 @@ impl Store {
             .optional()?)
     }
 
-    /// A message's deliveries: (queue, recipient, state), with `""` for a
-    /// recipient that is the message's own `To`.
-    pub fn deliveries(&self, message_id: i64) -> Result<Vec<(String, String, String)>> {
+    /// A message's deliveries: queue, recipient, state.
+    pub fn deliveries(&self, message_id: i64) -> Result<Vec<DeliveryRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT partner, recipient, state FROM forward_queue WHERE message_id = ?1
+            "SELECT partner, NULLIF(recipient, ''), state FROM forward_queue WHERE message_id = ?1
              ORDER BY partner, recipient",
         )?;
-        let rows = stmt.query_map([message_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let rows = stmt.query_map([message_id], |r| {
+            Ok(DeliveryRow { partner: r.get(0)?, recipient: r.get(1)?, state: r.get(2)? })
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -463,17 +516,6 @@ impl Store {
              ORDER BY q.message_id, q.recipient",
         )?;
         let rows = stmt.query_map([partner], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Messages in one state in a partner's queue, by id: e.g. `offered`, an
-    /// SMTP delivery whose outcome was never recorded.
-    pub fn forward_in_state(&self, partner: &str, state: &str) -> Result<Vec<i64>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT message_id FROM forward_queue WHERE partner = ?1 AND state = ?2
-             ORDER BY message_id",
-        )?;
-        let rows = stmt.query_map(params![partner, state], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -946,18 +988,6 @@ impl Tx<'_> {
         Ok(out)
     }
 
-    /// Puts every delivery of a message to a partner back in the queue that
-    /// isn't sent or held. False if none could be. (See
-    /// [`requeue_deliveries`](Self::requeue_deliveries) to choose.)
-    pub fn requeue(&self, message_id: i64, partner: &str) -> Result<bool> {
-        Ok(self.tx.execute(
-            "UPDATE forward_queue SET state = 'pending', next_attempt_at = NULL,
-                    updated_at = CAST(strftime('%s', 'now') AS INTEGER)
-             WHERE message_id = ?1 AND partner = ?2 AND state NOT IN ('sent', 'held')",
-            params![message_id, partner],
-        )? > 0)
-    }
-
     /// A user's page length: `None` automatic, `Some(0)` off.
     pub fn set_page_lines(&self, user_id: i64, lines: Option<i64>) -> Result<()> {
         self.tx
@@ -1024,19 +1054,20 @@ impl Tx<'_> {
     /// Queues a message for a partner, to its own `To`. Queuing it twice is
     /// harmless.
     pub fn queue_forward(&self, message_id: i64, partner: &str) -> Result<()> {
-        self.queue_delivery(message_id, partner, "", false)
+        self.queue_delivery(message_id, partner, None, false)
     }
 
-    /// Queues one delivery: to `recipient` (`""`: the message's own `To`),
+    /// Queues one delivery: to `recipient` (`None`: the message's own `To`),
     /// waiting for a hold's release if `held`. Queuing it again is harmless;
     /// queuing it ready releases one that was waiting.
     pub fn queue_delivery(
         &self,
         message_id: i64,
         partner: &str,
-        recipient: &str,
+        recipient: Option<&str>,
         held: bool,
     ) -> Result<()> {
+        let recipient = recipient.unwrap_or("");
         self.tx.execute(
             "INSERT INTO forward_queue (message_id, partner, recipient, state, updated_at)
              VALUES (?1, ?2, ?3, CASE WHEN ?4 THEN 'held' ELSE 'pending' END,
@@ -1048,35 +1079,40 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Records the outcome of a delivery attempt: `sent`, `rejected` (final), or
-    /// `deferred` (try again later; counts an attempt).
-    pub fn set_forward_state(&self, message_id: i64, partner: &str, state: &str) -> Result<()> {
-        self.set_forward_state_until(message_id, partner, state, None)
+    /// Records how a message's offer to a BBS partner went: `sent`,
+    /// `rejected` (final), or `deferred` (counts an attempt). A BBS partner
+    /// gets each message once, so this is its one delivery; SMTP deliveries
+    /// are per recipient and set with
+    /// [`set_delivery_state`](Self::set_delivery_state), so SMTP is refused
+    /// here (F111). Returns how many rows changed (0 or 1).
+    pub fn set_offer_state(&self, message_id: i64, partner: &str, state: &str) -> Result<usize> {
+        if partner.eq_ignore_ascii_case(SMTP) {
+            return Err(crate::StoreError::Invalid(
+                "SMTP deliveries are set one recipient at a time".into(),
+            ));
+        }
+        // The one row, whatever address it carries (a rewrite's, say).
+        Ok(self.tx.execute(
+            "UPDATE forward_queue SET state = ?3,
+                    attempts = attempts + CASE WHEN ?3 = 'deferred' THEN 1 ELSE 0 END,
+                    updated_at = CAST(strftime('%s', 'now') AS INTEGER),
+                    next_attempt_at = NULL
+             WHERE message_id = ?1 AND partner = ?2 AND state <> 'held'",
+            params![message_id, partner, state],
+        )?)
     }
 
-    /// Sets the state, and for a deferral when to try again (`next_attempt`,
-    /// epoch seconds; `None`: whenever it's next asked for).
-    pub fn set_forward_state_until(
-        &self,
-        message_id: i64,
-        partner: &str,
-        state: &str,
-        next_attempt: Option<i64>,
-    ) -> Result<()> {
-        self.set_state(message_id, partner, None, state, next_attempt)
-    }
-
-    /// Like [`set_forward_state_until`](Self::set_forward_state_until), for
-    /// one recipient's delivery (`""`: the message's own `To`).
+    /// Sets one delivery's state, and for a deferral when to try again
+    /// (`next_attempt`, epoch seconds; `None`: whenever it's next asked for).
+    /// A delivery waiting for a hold isn't touched: it hasn't been tried.
+    /// Returns whether it changed.
     pub fn set_delivery_state(
         &self,
-        message_id: i64,
-        partner: &str,
-        recipient: &str,
+        key: &QueueKey,
         state: &str,
         next_attempt: Option<i64>,
-    ) -> Result<()> {
-        self.set_state(message_id, partner, Some(recipient), state, next_attempt)
+    ) -> Result<bool> {
+        Ok(self.set_state(key, state, next_attempt)? == 1)
     }
 
     /// Records how a claimed attempt ended: only while the delivery is still
@@ -1084,9 +1120,7 @@ impl Tx<'_> {
     /// requeue, say). Returns whether it was recorded (F98).
     pub fn finish_delivery(
         &self,
-        message_id: i64,
-        partner: &str,
-        recipient: &str,
+        key: &QueueKey,
         state: &str,
         next_attempt: Option<i64>,
     ) -> Result<bool> {
@@ -1096,29 +1130,19 @@ impl Tx<'_> {
                     updated_at = CAST(strftime('%s', 'now') AS INTEGER),
                     next_attempt_at = ?5
              WHERE message_id = ?1 AND partner = ?2 AND recipient = ?3 AND state = 'offered'",
-            params![message_id, partner, recipient, state, next_attempt],
+            params![key.message_id, key.partner, key.column(), state, next_attempt],
         )? == 1)
     }
 
-    fn set_state(
-        &self,
-        message_id: i64,
-        partner: &str,
-        recipient: Option<&str>,
-        state: &str,
-        next_attempt: Option<i64>,
-    ) -> Result<()> {
-        // A delivery waiting for a hold isn't touched: it hasn't been tried.
-        self.tx.execute(
-            "UPDATE forward_queue SET state = ?3,
-                    attempts = attempts + CASE WHEN ?3 = 'deferred' THEN 1 ELSE 0 END,
+    fn set_state(&self, key: &QueueKey, state: &str, next_attempt: Option<i64>) -> Result<usize> {
+        Ok(self.tx.execute(
+            "UPDATE forward_queue SET state = ?4,
+                    attempts = attempts + CASE WHEN ?4 = 'deferred' THEN 1 ELSE 0 END,
                     updated_at = CAST(strftime('%s', 'now') AS INTEGER),
-                    next_attempt_at = ?4
-             WHERE message_id = ?1 AND partner = ?2 AND state <> 'held'
-               AND (?5 IS NULL OR recipient = ?5)",
-            params![message_id, partner, state, next_attempt, recipient],
-        )?;
-        Ok(())
+                    next_attempt_at = ?5
+             WHERE message_id = ?1 AND partner = ?2 AND recipient = ?3 AND state <> 'held'",
+            params![key.message_id, key.partner, key.column(), state, next_attempt],
+        )?)
     }
 
     /// After a release or a kill: a message's deliveries waiting for a hold

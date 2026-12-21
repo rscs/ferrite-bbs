@@ -150,7 +150,7 @@ async fn two_way_exchange() {
         .unwrap()
         .unwrap();
     a.store
-        .call(move |s| s.transaction(|tx| tx.set_forward_state(id, "Q2XYZ", "pending")))
+        .call(move |s| s.transaction(|tx| tx.set_offer_state(id, "Q2XYZ", "pending").map(|_| ())))
         .await
         .unwrap()
         .unwrap();
@@ -240,7 +240,7 @@ async fn a_delivery_goes_to_its_own_address() {
                     origin: "test".into(),
                     ..Default::default()
                 })?;
-                tx.queue_delivery(id, "Q2XYZ", "q3def@q2xyz.#nyc.ny.usa.noam", false)?;
+                tx.queue_delivery(id, "Q2XYZ", Some("q3def@q2xyz.#nyc.ny.usa.noam"), false)?;
                 Ok(id)
             })
         })
@@ -251,6 +251,6 @@ async fn a_delivery_goes_to_its_own_address() {
     let got = b.store.call(|s| s.corpus()).await.unwrap().unwrap();
     let to: Vec<String> = got.iter().filter_map(|m| m.to_addr.clone()).collect();
     assert_eq!(to, ["q3def@q2xyz.#nyc.ny.usa.noam"], "proposed at the delivery's address");
-    let state = a.store.call(move |s| s.forward_state(id, "Q2XYZ")).await.unwrap().unwrap();
+    let state = a.store.call(move |s| s.offer_state(id, "Q2XYZ")).await.unwrap().unwrap();
     assert_eq!(state.as_deref(), Some("sent"));
 }

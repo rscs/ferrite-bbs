@@ -107,7 +107,7 @@ async fn a_delivery_held_mid_batch_isnt_sent() {
     .unwrap();
     assert_eq!((attempts, extra), (1, None));
     let rows = store.call(move |s| s.deliveries(second)).await.unwrap().unwrap();
-    assert_eq!(rows[0].2, "held");
+    assert_eq!(rows[0].state, "held");
 }
 
 /// F98: a delivery another writer completed after the batch read the queue
@@ -117,14 +117,15 @@ async fn a_delivery_completed_mid_batch_isnt_sent() {
     let (store, second, attempts, extra) = tokio::time::timeout(
         Duration::from_secs(10),
         batch_with_change(|s, _, second| {
-            s.transaction(|tx| tx.set_delivery_state(second, "SMTP", "", "sent", None)).unwrap();
+            let key = ferrite_store::QueueKey::new(second, "SMTP", None);
+            s.transaction(|tx| tx.set_delivery_state(&key, "sent", None)).unwrap();
         }),
     )
     .await
     .unwrap();
     assert_eq!((attempts, extra), (1, None));
     let rows = store.call(move |s| s.deliveries(second)).await.unwrap().unwrap();
-    assert_eq!(rows[0].2, "sent");
+    assert_eq!(rows[0].state, "sent");
 }
 
 /// F98: a hold placed once an attempt is in flight doesn't stop it; the
@@ -147,24 +148,21 @@ fn claims_and_outcomes() {
             Ok((a, id))
         })
         .unwrap();
-    let key = ferrite_store::QueueKey {
-        message_id: id,
-        partner: "SMTP".into(),
-        recipient: String::new(),
-    };
+    let key = ferrite_store::QueueKey::new(id, "SMTP", None);
     assert!(s.claim_delivery(&key, i64::MAX).unwrap().is_some());
     assert!(s.claim_delivery(&key, i64::MAX).unwrap().is_none(), "claimed once");
     s.transaction(|tx| tx.set_hold(area, 1, Some(&Hold::Manual))).unwrap();
-    assert!(s.transaction(|tx| tx.finish_delivery(id, "SMTP", "", "sent", None)).unwrap());
+    assert!(s.transaction(|tx| tx.finish_delivery(&key, "sent", None)).unwrap());
     s.transaction(|tx| tx.release_all(area, None)).unwrap();
-    assert_eq!(s.deliveries(id).unwrap()[0].2, "sent", "not queued again by the release");
+    assert_eq!(s.deliveries(id).unwrap()[0].state, "sent", "not queued again by the release");
 
     // A requeue while in flight: the late outcome doesn't overwrite it.
-    s.transaction(|tx| tx.set_delivery_state(id, "SMTP", "", "deferred", None)).unwrap();
+    s.transaction(|tx| tx.set_delivery_state(&key, "deferred", None)).unwrap();
     assert!(s.claim_delivery(&key, i64::MAX).unwrap().is_some());
-    s.transaction(|tx| tx.requeue(id, "SMTP").map(|_| ())).unwrap();
-    assert!(!s.transaction(|tx| tx.finish_delivery(id, "SMTP", "", "rejected", None)).unwrap());
-    assert_eq!(s.deliveries(id).unwrap()[0].2, "pending");
+    s.transaction(|tx| tx.requeue_deliveries(id, "SMTP", ferrite_store::Requeue::All).map(|_| ()))
+        .unwrap();
+    assert!(!s.transaction(|tx| tx.finish_delivery(&key, "rejected", None)).unwrap());
+    assert_eq!(s.deliveries(id).unwrap()[0].state, "pending");
 }
 
 type Session = BufReader<DuplexStream>;

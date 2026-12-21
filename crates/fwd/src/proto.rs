@@ -269,7 +269,7 @@ impl Forwarder {
             };
             let (id, p) = (m.message_id, partner.to_string());
             self.store
-                .call(move |s| s.transaction(|tx| tx.set_forward_state(id, &p, state)))
+                .call(move |s| s.transaction(|tx| tx.set_offer_state(id, &p, state)))
                 .await
                 .map_err(io::Error::other)?
                 .map_err(io::Error::other)?;

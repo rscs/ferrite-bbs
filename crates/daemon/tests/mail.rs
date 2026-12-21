@@ -278,7 +278,9 @@ async fn queue_out(store: &StoreHandle, to: &str) -> i64 {
 
 async fn smtp_state(store: &StoreHandle, id: i64) -> String {
     store
-        .call(move |s| s.forward_state(id, ferrite_routing::SMTP_QUEUE))
+        .call(move |s| {
+            s.delivery_state(&ferrite_store::QueueKey::new(id, ferrite_routing::SMTP_QUEUE, None))
+        })
         .await
         .unwrap()
         .unwrap()
@@ -308,12 +310,12 @@ async fn the_outbound_queue_finds_whats_due_and_never_resends() {
         store
             .call(move |s| {
                 s.transaction(|tx| {
-                    tx.set_forward_state_until(
-                        id,
-                        ferrite_routing::SMTP_QUEUE,
+                    tx.set_delivery_state(
+                        &ferrite_store::QueueKey::new(id, ferrite_routing::SMTP_QUEUE, None),
                         "deferred",
                         Some(tomorrow),
                     )
+                    .map(|_| ())
                 })
             })
             .await
@@ -330,13 +332,22 @@ async fn the_outbound_queue_finds_whats_due_and_never_resends() {
     store
         .call(move |s| {
             s.transaction(|tx| {
-                tx.set_delivery_state(delivered, ferrite_routing::SMTP_QUEUE, "", "offered", None)
+                tx.set_delivery_state(
+                    &ferrite_store::QueueKey::new(delivered, ferrite_routing::SMTP_QUEUE, None),
+                    "offered",
+                    None,
+                )
+                .map(|_| ())
             })
         })
         .await
         .unwrap()
         .unwrap();
-    client.unrecorded.lock().unwrap().insert((delivered, String::new()), ("sent", None));
+    client
+        .unrecorded
+        .lock()
+        .unwrap()
+        .insert(ferrite_store::QueueKey::new(delivered, "SMTP", None), ("sent", None));
     assert_eq!(client.run_once().await, 0, "not sent again");
     assert_eq!(smtp_state(&store, delivered).await, "sent", "recorded at last");
     assert!(client.unrecorded.lock().unwrap().is_empty());
@@ -397,7 +408,13 @@ async fn an_unrecorded_delivery_survives_a_restart() {
 
     // The sysop requeues it (the database works again): it goes.
     inject(&path, "DROP TRIGGER no_sent;");
-    store.call(move |s| s.transaction(|tx| tx.requeue(id, "SMTP"))).await.unwrap().unwrap();
+    store
+        .call(move |s| {
+            s.transaction(|tx| tx.requeue_deliveries(id, "SMTP", ferrite_store::Requeue::All))
+        })
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(after.run_once().await, 1);
     assert_eq!(smtp_state(&store, id).await, "sent");
 }
@@ -424,7 +441,8 @@ async fn a_late_deferral_keeps_its_retry_time() {
          WHEN NEW.state = 'deferred' BEGIN SELECT RAISE(FAIL, 'injected'); END;",
     );
     assert_eq!(client.run_once().await, 1);
-    let (state, next) = client.unrecorded.lock().unwrap()[&(id, String::new())];
+    let (state, next) =
+        client.unrecorded.lock().unwrap()[&ferrite_store::QueueKey::new(id, "SMTP", None)];
     assert_eq!(state, "deferred");
     assert!(next.is_some(), "the retry time is kept");
     inject(&path, "DROP TRIGGER no_defer;");
@@ -567,7 +585,7 @@ async fn an_alias_is_delivered_to_each_address() {
     let id = posted.message_id;
     let states = store.call(move |s| s.deliveries(id)).await.unwrap().unwrap();
     let states: Vec<(&str, &str)> =
-        states.iter().map(|(_, r, s)| (r.as_str(), s.as_str())).collect();
+        states.iter().map(|d| (d.recipient.as_deref().unwrap_or(""), d.state.as_str())).collect();
     assert_eq!(states, [("a@example.org", "sent"), ("b@example.net", "rejected")]);
 
     assert_eq!(client_to(&store, sink).run_once().await, 0, "restarted: nothing goes again");

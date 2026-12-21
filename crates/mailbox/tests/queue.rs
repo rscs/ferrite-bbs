@@ -65,7 +65,11 @@ fn routes() -> Routes {
 
 /// (queue, recipient, state) for each of a message's deliveries.
 fn deliveries(s: &Store, id: i64) -> Vec<(String, String, String)> {
-    s.deliveries(id).unwrap()
+    s.deliveries(id)
+        .unwrap()
+        .into_iter()
+        .map(|d| (d.partner, d.recipient.unwrap_or_default(), d.state))
+        .collect()
 }
 
 fn row(q: &str, r: &str, state: &str) -> (String, String, String) {
@@ -104,7 +108,12 @@ fn an_alias_fans_out() {
         [row("SMTP", "a@example.org", "pending"), row("SMTP", "b@example.net", "pending")]
     );
     s.transaction(|tx| {
-        tx.set_delivery_state(sent.message_id, "SMTP", "a@example.org", "sent", None)
+        tx.set_delivery_state(
+            &ferrite_store::QueueKey::new(sent.message_id, "SMTP", Some("a@example.org")),
+            "sent",
+            None,
+        )
+        .map(|_| ())
     })
     .unwrap();
     let q = s.forward_queue("SMTP", 10).unwrap();
@@ -170,7 +179,7 @@ fn a_second_release_is_harmless() {
     let id = forced(&mut s, Hold::Age, None);
     let area = tech(&s);
     s.transaction(|tx| tx.release_all(area, None)).unwrap();
-    s.transaction(|tx| tx.set_forward_state(id, "Q4GHI", "sent")).unwrap();
+    s.transaction(|tx| tx.set_offer_state(id, "Q4GHI", "sent")).unwrap();
     // Released, it's message 2 now (new mail gets the next number).
     assert!(s.transaction(|tx| tx.set_hold(area, 2, None)).unwrap());
     assert_eq!(s.transaction(|tx| tx.release_all(area, None)).unwrap(), 0);
@@ -276,4 +285,58 @@ fn generated_bids_are_unused() {
     assert_eq!(bids, ["6_Q1ABC", "8_Q1ABC", "7_Q1ABC"]);
     let next = post(&mut s, &routes, &station(), &p).unwrap();
     assert_eq!(next.bid, "A_Q1ABC", "past 9, which is in the history");
+}
+
+/// F111: one delivery is named one way, by `QueueKey`, and each action
+/// changes exactly its row: here, one message with its own To and two other
+/// addresses over SMTP, and one BBS offer. The BBS-wide calls refuse SMTP.
+#[test]
+fn each_delivery_is_its_own_row() {
+    use ferrite_store::QueueKey;
+    let mut s = store();
+    let sent =
+        post(&mut s, &routes(), &station(), &message("tech@ww", MessageType::Bulletin)).unwrap();
+    let id = sent.message_id;
+    let own = QueueKey::new(id, "SMTP", None);
+    let a = QueueKey::new(id, "SMTP", Some("a@example.org"));
+    let b = QueueKey::new(id, "SMTP", Some("b@example.net"));
+    s.transaction(|tx| {
+        for k in [&own, &a, &b] {
+            tx.queue_delivery(id, "SMTP", k.recipient.as_deref(), false)?;
+        }
+        tx.set_delivery_state(&b, "deferred", Some(5_000))?;
+        // Routing the same BBS offer again doesn't make a second one.
+        tx.queue_forward(id, "Q4GHI")
+    })
+    .unwrap();
+    let state = |s: &Store, k: &QueueKey| s.delivery_state(k).unwrap().unwrap();
+
+    // A claim, an outcome, a requeue: each touches only its own row.
+    assert!(s.claim_delivery(&a, i64::MAX).unwrap().is_some());
+    assert_eq!(
+        (state(&s, &own), state(&s, &a), state(&s, &b)),
+        ("pending".into(), "offered".into(), "deferred".into())
+    );
+    assert!(s.transaction(|tx| tx.finish_delivery(&a, "sent", None)).unwrap());
+    assert_eq!((state(&s, &own), state(&s, &b)), ("pending".into(), "deferred".into()));
+    assert!(s.transaction(|tx| tx.set_delivery_state(&own, "rejected", None)).unwrap());
+    let report = s
+        .transaction(|tx| {
+            tx.requeue_deliveries(id, "SMTP", ferrite_store::Requeue::To("b@example.net"))
+        })
+        .unwrap();
+    assert_eq!(report.iter().filter(|r| r.requeued).count(), 1);
+    assert_eq!(
+        (state(&s, &own), state(&s, &a), state(&s, &b)),
+        ("rejected".into(), "sent".into(), "pending".into())
+    );
+
+    // The BBS offer: one, set and read as a whole; SMTP refused there.
+    let offers: Vec<_> =
+        s.deliveries(id).unwrap().into_iter().filter(|d| d.partner == "Q4GHI").collect();
+    assert_eq!(offers.len(), 1, "one offer");
+    assert_eq!(s.transaction(|tx| tx.set_offer_state(id, "Q4GHI", "sent")).unwrap(), 1);
+    assert_eq!(s.offer_state(id, "Q4GHI").unwrap().as_deref(), Some("sent"));
+    assert!(s.offer_state(id, "SMTP").is_err());
+    assert!(s.transaction(|tx| tx.set_offer_state(id, "SMTP", "sent")).is_err());
 }

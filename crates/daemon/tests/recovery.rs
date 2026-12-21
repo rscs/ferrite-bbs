@@ -20,8 +20,9 @@ fn queued(dir: &Path, states: &[(&str, &str)]) -> i64 {
             ..Default::default()
         })?;
         for (to, state) in states {
+            let to = (!to.is_empty()).then_some(*to);
             tx.queue_delivery(id, "SMTP", to, false)?;
-            tx.set_delivery_state(id, "SMTP", to, state, None)?;
+            tx.set_delivery_state(&ferrite_store::QueueKey::new(id, "SMTP", to), state, None)?;
         }
         Ok(id)
     })
@@ -36,7 +37,11 @@ fn requeue(dir: &Path, id: i64, extra: &[&str]) -> Output {
 
 fn states(dir: &Path, id: i64) -> Vec<(String, String)> {
     let s = Store::open(&dir.join("station.db")).unwrap();
-    s.deliveries(id).unwrap().into_iter().map(|(_, r, st)| (r, st)).collect()
+    s.deliveries(id)
+        .unwrap()
+        .into_iter()
+        .map(|d| (d.recipient.unwrap_or_default(), d.state))
+        .collect()
 }
 
 fn text(o: &Output) -> String {

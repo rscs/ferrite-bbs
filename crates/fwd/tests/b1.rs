@@ -206,7 +206,7 @@ async fn b1_exchange_both_ways_in_batches() {
         .call(move |s| {
             s.transaction(|tx| {
                 tx.queue_forward(id, "Q2XYZ")?;
-                tx.set_forward_state(id, "Q2XYZ", "pending")
+                tx.set_offer_state(id, "Q2XYZ", "pending").map(|_| ())
             })
         })
         .await

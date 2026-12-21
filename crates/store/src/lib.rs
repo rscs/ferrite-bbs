@@ -16,7 +16,8 @@ mod schema;
 
 pub use handle::{StoreGone, StoreHandle};
 pub use mailbox::{
-    AreaPage, AreaSummary, ListEntry, QueueKey, QueuedMessage, Refiled, Requeue, Requeued, User,
+    AreaPage, AreaSummary, DeliveryRow, ListEntry, QueueKey, QueuedMessage, Refiled, Requeue,
+    Requeued, User,
 };
 
 use std::path::Path;
@@ -877,10 +878,14 @@ mod tests {
                 let mut ids = Vec::new();
                 for _ in 0..3 {
                     let m = tx.insert_message(&msg_without_bid())?;
-                    tx.queue_delivery(m, "SMTP", "a@example.org", false)?;
+                    tx.queue_delivery(m, "SMTP", Some("a@example.org"), false)?;
                     ids.push(m);
                 }
-                tx.set_delivery_state(ids[0], "SMTP", "a@example.org", "deferred", Some(5_000))?;
+                tx.set_delivery_state(
+                    &QueueKey::new(ids[0], "SMTP", Some("a@example.org")),
+                    "deferred",
+                    Some(5_000),
+                )?;
                 Ok(ids)
             })
             .unwrap();
@@ -895,8 +900,14 @@ mod tests {
         assert_eq!(all.len(), 3);
         let m = s.queued_one(&keys[0]).unwrap().unwrap();
         assert_eq!((m.message_id, m.recipient.as_deref()), (ids[1], Some("a@example.org")));
-        s.transaction(|tx| tx.set_delivery_state(ids[1], "SMTP", "a@example.org", "sent", None))
-            .unwrap();
+        s.transaction(|tx| {
+            tx.set_delivery_state(
+                &QueueKey::new(ids[1], "SMTP", Some("a@example.org")),
+                "sent",
+                None,
+            )
+        })
+        .unwrap();
         assert!(s.queued_one(&keys[0]).unwrap().is_none(), "sent meanwhile: skipped");
     }
 
@@ -930,7 +941,7 @@ mod tests {
         assert_eq!(store.schema_version().unwrap(), schema::MIGRATIONS.len() as i64);
         assert_eq!(
             store.deliveries(1).unwrap(),
-            [("Q2XYZ".to_string(), String::new(), "deferred".to_string())]
+            [DeliveryRow { partner: "Q2XYZ".into(), recipient: None, state: "deferred".into() }]
         );
         let q = store.forward_queue("Q2XYZ", 10).unwrap();
         assert_eq!((q[0].attempts, q[0].recipient.clone()), (3, None));
