@@ -9,6 +9,7 @@
 //! dedicated writer thread rather than calling it on the async runtime.
 
 pub mod auth;
+mod folders;
 mod handle;
 mod mailbox;
 mod schema;

@@ -143,4 +143,27 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (user_id, key)
     );
     "#,
+    // 5: IMAP personal folders: drafts, and what a user removed from Sent.
+    r#"
+    -- Drafts a mail client saved. Never routed, filed, or forwarded.
+    -- AUTOINCREMENT, so a deleted draft's id (its IMAP UID) isn't reused.
+    CREATE TABLE drafts (
+        id       INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id  INTEGER NOT NULL REFERENCES users (id),
+        raw      BLOB NOT NULL,
+        seen     INTEGER NOT NULL DEFAULT 0,
+        added_at INTEGER NOT NULL
+    );
+    CREATE INDEX drafts_user ON drafts (user_id);
+
+    -- Messages a user deleted from their Sent view. The message itself stays.
+    CREATE TABLE sent_hidden (
+        user_id    INTEGER NOT NULL REFERENCES users (id),
+        message_id INTEGER NOT NULL REFERENCES messages (id),
+        PRIMARY KEY (user_id, message_id)
+    );
+
+    -- Sent is found by origin ("mailbox:LOGIN", "smtp:LOGIN", ...).
+    CREATE INDEX messages_origin ON messages (origin);
+    "#,
 ];

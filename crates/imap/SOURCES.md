@@ -16,6 +16,10 @@ This crate is written clean-room. See the clean-room rules in `CLAUDE.md`.
 | UNSELECT | RFC 3691 | |
 | SASL-IR, AUTHENTICATE PLAIN | RFC 4959, RFC 4616 | |
 | LITERAL+ | RFC 7888 | |
+| MOVE | RFC 6851 | Without UIDPLUS, so no COPYUID. |
+| Special-use folders (`\Sent`, `\Drafts`, `\Trash`) | RFC 6154 | Sent is a view and Trash is always empty: our design. |
+| APPEND, COPY | RFC 3501 sections 6.3.11 and 6.4.7 | APPEND reaches Drafts only (Sent and Trash accept and drop). Literals after login up to 8 MiB. |
+| ALREADYEXISTS, TRYCREATE | RFC 5530; RFC 3501 | |
 | Header fields and folding | RFC 5322 | |
 | MIME: Content-Type and parameters, multipart boundaries, message/rfc822, multipart/digest defaults | RFC 2045, RFC 2046 | RFC 2231 parameter continuations and RFC 2047 encoded words are passed through as is. |
 | Content-Disposition | RFC 2183 | |

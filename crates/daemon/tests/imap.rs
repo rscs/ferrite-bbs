@@ -160,7 +160,13 @@ async fn mailbox_and_areas() {
     let list = c.ok("LIST \"\" \"*\"").await;
     assert_eq!(
         list,
-        vec!["* LIST (\\HasNoChildren) \"/\" INBOX", "* LIST (\\HasNoChildren) \"/\" tech"]
+        vec![
+            "* LIST (\\HasNoChildren) \"/\" INBOX",
+            "* LIST (\\HasNoChildren \\Drafts) \"/\" Drafts",
+            "* LIST (\\HasNoChildren \\Sent) \"/\" Sent",
+            "* LIST (\\HasNoChildren \\Trash) \"/\" Trash",
+            "* LIST (\\HasNoChildren) \"/\" tech",
+        ]
     );
     let status = c.ok("STATUS tech (MESSAGES UNSEEN UIDNEXT)").await;
     assert_eq!(status, vec!["* STATUS tech (MESSAGES 2 UNSEEN 2 UIDNEXT 4)"], "held one hidden");
@@ -299,5 +305,131 @@ async fn starttls_before_login() {
     // SASL PLAIN with an initial response: "\0q3def\0imap-pass".
     let plain = ferrite_core::base64::encode(b"\0q3def\0imap-pass");
     c.ok(&format!("AUTHENTICATE PLAIN {plain}")).await;
-    assert_eq!(c.ok("LIST \"\" %").await.len(), 2);
+    assert_eq!(c.ok("LIST \"\" %").await.len(), 5);
+}
+
+/// Sent, Drafts, Trash, and COPY/MOVE: the user's own folders, and refiling
+/// between areas for a sysop.
+#[tokio::test(flavor = "multi_thread")]
+async fn own_folders_and_refiling() {
+    let store = store();
+    // Something Q3DEF sent from the BBS, to Q4GHI; and a sysop.
+    store
+        .call(|s| {
+            s.transaction(|tx| {
+                let theirs = tx.ensure_area("q4ghi", None, AreaKind::Private, false)?;
+                let mut m = message("Q3DEF@Q1ABC", "Q4GHI@Q2XYZ", "Antenna party", 'P');
+                m.origin = "mailbox:Q3DEF".into();
+                let id = tx.insert_message(&m)?;
+                tx.add_to_area(id, theirs, None)?;
+                let op =
+                    tx.upsert_user(&UserRecord { login: "Q1ABC".into(), ..Default::default() })?;
+                tx.set_roles(op, "user,sysop")?;
+                tx.set_password_hash(op, &ferrite_store::auth::hash_password("op-pass").unwrap())
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let addr = server(store.clone(), None).await;
+    let mut c = connect(addr).await;
+    let caps = c.ok("CAPABILITY").await;
+    assert!(caps[0].contains(" MOVE") && caps[0].contains("SPECIAL-USE"), "{caps:?}");
+    c.ok("LOGIN q3def imap-pass").await;
+    let (_, done) = c.cmd("CREATE Sent").await;
+    assert!(done.starts_with("NO [ALREADYEXISTS]"), "{done}");
+
+    // Sent: what was sent here, read; the client's APPEND of its copy is
+    // dropped.
+    let sel = c.ok("SELECT Sent").await;
+    assert!(sel.contains(&"* 1 EXISTS".to_string()), "{sel:?}");
+    let f = c.ok("FETCH 1 (FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)])").await;
+    assert!(f[0].contains("FLAGS (\\Seen)") && f[0].contains("Subject: Antenna party"), "{f:?}");
+    let copy = "Subject: Antenna party\r\n\r\nclient copy\r\n";
+    c.ok(&format!("APPEND Sent (\\Seen) {{{}+}}\r\n{copy}", copy.len())).await;
+    let st = c.ok("STATUS Sent (MESSAGES)").await;
+    assert_eq!(st, ["* STATUS Sent (MESSAGES 1)"]);
+
+    // Drafts: kept, flagged \Draft, deleted for good.
+    let draft = "Subject: Not yet\r\n\r\nhalf written\r\n";
+    c.ok(&format!("APPEND Drafts (\\Seen \\Draft) {{{}+}}\r\n{draft}", draft.len())).await;
+    let sel = c.ok("SELECT Drafts").await;
+    assert!(
+        sel.iter().any(|l| l.contains("\\Draft")) && sel.contains(&"* 1 EXISTS".into()),
+        "{sel:?}"
+    );
+    let f = c.ok("FETCH 1 (FLAGS BODY[TEXT])").await;
+    assert!(f[0].contains("FLAGS (\\Draft \\Seen)") && f[0].contains("half written"), "{f:?}");
+    c.ok("STORE 1 +FLAGS.SILENT (\\Deleted)").await;
+    assert_eq!(c.ok("EXPUNGE").await, ["* 1 EXPUNGE"]);
+    assert_eq!(c.ok("STATUS Drafts (MESSAGES)").await, ["* STATUS Drafts (MESSAGES 0)"]);
+
+    // Deleting from Sent hides it there; Q4GHI still has it.
+    c.ok("SELECT Sent").await;
+    c.ok("STORE 1 +FLAGS.SILENT (\\Deleted)").await;
+    assert_eq!(c.ok("EXPUNGE").await, ["* 1 EXPUNGE"]);
+    assert_eq!(c.ok("STATUS Sent (MESSAGES)").await, ["* STATUS Sent (MESSAGES 0)"]);
+    let q4ghi = store
+        .call(|s| {
+            let a = s.area_id("q4ghi")?.unwrap();
+            s.list_area(a, 0)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(q4ghi.len(), 1);
+
+    // Move to Trash kills in the BBS; Trash stays empty.
+    c.ok("SELECT INBOX").await;
+    assert_eq!(c.ok("MOVE 1 Trash").await, ["* 1 EXPUNGE"]);
+    let inbox = store
+        .call(|s| {
+            let a = s.area_id("q3def")?.unwrap();
+            s.list_area(a, 0)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(inbox.is_empty(), "killed");
+    assert!(c.ok("SELECT Trash").await.contains(&"* 0 EXISTS".into()));
+
+    // In an area: only what the user may kill goes to Trash; copying to
+    // Trash marks it deleted. No refiling for users.
+    c.ok("SELECT tech").await;
+    let (_, done) = c.cmd("MOVE 1 Trash").await;
+    assert!(done.starts_with("NO [CANNOT]"), "someone else's: {done}");
+    let r = c.ok("COPY 2 Trash").await;
+    assert!(r[0].contains("\\Deleted"), "{r:?}");
+    let (_, done) = c.cmd("COPY 1 INBOX").await;
+    assert!(done.starts_with("NO [CANNOT] only sysops"), "{done}");
+    let (_, done) = c.cmd("COPY 1 Sent").await;
+    assert!(done.starts_with("NO [CANNOT]"), "{done}");
+    let (_, done) = c.cmd("COPY 1 nowhere").await;
+    assert!(done.starts_with("NO [TRYCREATE]"), "{done}");
+    let (_, done) = c.cmd("APPEND INBOX {3+}\r\nx\r\n").await;
+    assert!(done.starts_with("NO [CANNOT] send mail by SMTP"), "{done}");
+    // Copying into Drafts works from anywhere.
+    c.ok("COPY 1 Drafts").await;
+    assert_eq!(c.ok("STATUS Drafts (MESSAGES)").await, ["* STATUS Drafts (MESSAGES 1)"]);
+
+    // A sysop refiles between areas, as MM does.
+    let mut op = connect(addr).await;
+    op.ok("LOGIN q1abc op-pass").await;
+    op.ok("SELECT tech").await;
+    let before = op.ok("STATUS tech (MESSAGES)").await;
+    assert_eq!(before, ["* STATUS tech (MESSAGES 3)"], "a sysop sees the held one");
+    assert_eq!(op.ok("UID MOVE 1 Users/q3def").await, ["* 1 EXPUNGE"]);
+    let inbox = store
+        .call(|s| {
+            let a = s.area_id("q3def")?.unwrap();
+            s.list_area(a, 0)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        inbox.iter().map(|e| e.subject.clone().unwrap()).collect::<Vec<_>>(),
+        ["Antenna tuning"]
+    );
+    assert_eq!(op.ok("STATUS tech (MESSAGES)").await, ["* STATUS tech (MESSAGES 2)"]);
 }

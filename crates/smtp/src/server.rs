@@ -312,7 +312,14 @@ impl Server {
                         jiff::Timestamp::now().strftime("%a, %d %b %Y %H:%M:%S +0000"),
                     );
                     let result = self
-                        .deliver(&from, std::mem::take(&mut rcpts), &body, &received, peer)
+                        .deliver(
+                            &from,
+                            std::mem::take(&mut rcpts),
+                            &body,
+                            &received,
+                            peer,
+                            authed.as_deref(),
+                        )
                         .await;
                     reply(io.get_mut(), result).await?;
                 }
@@ -406,6 +413,7 @@ impl Server {
         body: &[u8],
         received: &str,
         peer: SocketAddr,
+        authed: Option<&str>,
     ) -> String {
         let sender = if from.is_empty() {
             format!("mailer-daemon@{}", self.hostname)
@@ -436,7 +444,11 @@ impl Server {
             let (routes, station) = (self.mailbox.routes.clone(), self.mailbox.station.clone());
             let (body, received, sender, subject, this_bid) =
                 (body.to_vec(), received.to_string(), sender.clone(), subject.clone(), bid.take());
-            let origin = format!("smtp:{}", peer.ip());
+            // A logged-in sender is recorded by login, for their Sent folder.
+            let origin = match authed {
+                Some(login) => format!("smtp:{login}"),
+                None => format!("smtp:{}", peer.ip()),
+            };
             let result = self
                 .mailbox
                 .store
