@@ -804,6 +804,7 @@ dependencies = [
  "ferrite-store",
  "ferrite-telnet",
  "jiff",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",

@@ -12,6 +12,8 @@ struct Fixture {
     tls: Arc<ferrite_tls::Tls>,
     root: rustls_pki_types::CertificateDer<'static>,
     store: StoreHandle,
+    /// The database file, for injecting faults from a second connection.
+    db: std::path::PathBuf,
     _dir: tempfile::TempDir,
 }
 
@@ -22,7 +24,8 @@ fn fixture() -> Fixture {
     std::fs::write(&cert, c.cert.pem()).unwrap();
     std::fs::write(&key, c.signing_key.serialize_pem()).unwrap();
     let tls = ferrite_tls::Tls::load(&cert, &key).unwrap();
-    let mut store = Store::open_in_memory().unwrap();
+    let db = dir.path().join("ferrite.db");
+    let mut store = Store::open(&db).unwrap();
     store
         .transaction(|tx| {
             let id = tx.upsert_user(&UserRecord { login: "Q3DEF".into(), ..Default::default() })?;
@@ -46,7 +49,7 @@ fn fixture() -> Fixture {
         plaintext_auth: false,
         leases: Default::default(),
     });
-    Fixture { server, tls, root: c.cert.der().clone(), store, _dir: dir }
+    Fixture { server, tls, root: c.cert.der().clone(), store, db, _dir: dir }
 }
 
 const REMOTE: &str = "192.0.2.7:51000";
@@ -190,4 +193,39 @@ async fn one_session_per_mailbox() {
         .unwrap()
         .unwrap();
     assert_eq!(left.len(), 1);
+}
+
+/// F13: retrieving works even if the read mark can't be saved. The message
+/// arrives, the session goes on, and the message stays unread rather than
+/// being claimed read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_mark_that_fails_doesnt_break_retrieval() {
+    let f = fixture();
+    ferrite_store::rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_mark BEFORE INSERT ON read_marks BEGIN SELECT RAISE(FAIL, 'injected'); END;
+             CREATE TRIGGER no_mark2 BEFORE UPDATE ON read_marks BEGIN SELECT RAISE(FAIL, 'injected'); END;
+             CREATE TRIGGER no_exc BEFORE INSERT ON read_exceptions BEGIN SELECT RAISE(FAIL, 'injected'); END;",
+        )
+        .unwrap();
+    let mut io = plain(&f, LOCAL);
+    first(&mut io, "").await;
+    first(&mut io, "USER q3def").await;
+    assert!(first(&mut io, "PASS pop-pass").await.starts_with("+OK"));
+    let retr = say(&mut io, "RETR 1", true).await;
+    assert!(retr[0].starts_with("+OK") && retr.iter().any(|l| l == "Hi."), "{retr:?}");
+    assert!(first(&mut io, "STAT").await.starts_with("+OK 1"), "the session goes on");
+    first(&mut io, "QUIT").await;
+    let unread = f
+        .store
+        .call(|s| {
+            let user = s.user_by_login("Q3DEF")?.unwrap().id;
+            let a = s.area_id("q3def")?.unwrap();
+            Ok::<_, ferrite_store::StoreError>(s.list_area(a, user)?.iter().all(|e| !e.read))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(unread, "not claimed read");
 }

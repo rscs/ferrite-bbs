@@ -11,7 +11,10 @@ use ferrite_store::{AreaKind, Store, StoreHandle, Table};
 use support::Pipe;
 
 fn station(call: &str, partner: &str) -> Forwarder {
-    let mut store = Store::open_in_memory().unwrap();
+    station_with(call, partner, Store::open_in_memory().unwrap())
+}
+
+fn station_with(call: &str, partner: &str, mut store: Store) -> Forwarder {
     store
         .transaction(|tx| tx.ensure_area("tech", None, AreaKind::Public, true).map(|_| ()))
         .unwrap();
@@ -299,4 +302,39 @@ async fn a_disconnect_after_the_blocks_leaves_them_queued() {
     assert!(r.is_err(), "{r:?}");
     let q = a.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap();
     assert_eq!(q.len(), 2);
+}
+
+/// F16 over B1: the receiver can't store what it accepted. It says `***`
+/// instead of carrying on, stores nothing, and the sender keeps the message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_failure_at_the_receiver_keeps_it_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("b.db");
+    let a = station("Q1ABC", "Q2XYZ");
+    let b = station_with("Q2XYZ", "Q1ABC", Store::open(&path).unwrap());
+    ferrite_store::rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TRIGGER no_store BEFORE INSERT ON messages BEGIN SELECT RAISE(FAIL, 'injected'); END;")
+        .unwrap();
+    post(&a, "tech@ww", MessageType::Bulletin, "kept", b"Keep me.\r\n").await;
+    let (x, y) = tokio::io::duplex(256 * 1024);
+    let (mut ta, mut tb) = (Pipe::new(x), Pipe::new(y));
+    let answering = async {
+        tb.write_text(&format!("{}\n>\n", ferrite_mailbox::SID_B1)).await.unwrap();
+        let sid = Sid::parse(&tb.read_line().await.unwrap().unwrap()).unwrap();
+        let r = b.answer(&mut tb, "Q1ABC", &sid).await;
+        drop(tb.stream);
+        (r, tb.written)
+    };
+    let calling = async {
+        let r = a.call(&mut ta, "Q2XYZ").await;
+        drop(ta.stream);
+        r
+    };
+    let (sent, (received, written)) = tokio::join!(calling, answering);
+    assert!(received.is_err() && sent.is_err(), "{received:?} {sent:?}");
+    assert!(String::from_utf8_lossy(&written).contains("*** not stored"));
+    assert_eq!(b.store.call(|s| s.count(Table::Messages)).await.unwrap().unwrap(), 0);
+    let q = a.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap();
+    assert_eq!(q.len(), 1, "the sender keeps it");
 }
