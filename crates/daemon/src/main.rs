@@ -580,7 +580,10 @@ fn requeue(
         }
         return Ok(ExitCode::FAILURE);
     }
-    println!("message {message_id}: {put_back} put back in the {queue} queue");
+    println!(
+        "message {message_id}: {put_back} put back in the {queue} queue, each with a new retry \
+         window from now"
+    );
     for l in &lines {
         println!("{l}");
     }

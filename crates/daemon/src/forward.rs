@@ -293,39 +293,115 @@ async fn prompt(
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "no login prompt"))?
 }
 
-/// Kills old bulletins once a day at `at` (`HH:MM` UTC).
+/// How often expiry looks at the clock and its settings.
+const EXPIRY_TICK: Duration = Duration::from_secs(30);
+
+/// Whether expiry runs now (F131): once per UTC day, at or after `at`
+/// (`(hour, minute)`), unless it already ran that day (`last_run`) or is
+/// off. The settings are read afresh each time, so a reload of the time or
+/// the age applies within a tick, from one consistent configuration:
+/// - a time moved later than now waits for it; one moved earlier, past now,
+///   runs at once if today's run hasn't happened;
+/// - turned off (`bulletin_days = 0`), nothing runs; turned on again the
+///   same day after `at`, it runs then;
+/// - after downtime, or a clock jump forward, a day whose time has passed
+///   and that hasn't run, runs once (catch-up); a jump back to a day that
+///   already ran doesn't run it again;
+/// - at midnight a new day begins.
+pub fn expiry_due(
+    cfg: &ferrite_config::Expire,
+    now: &jiff::ZonedDateTime,
+    last_run: Option<jiff::civil::Date>,
+) -> bool {
+    if cfg.bulletin_days == 0 {
+        return false;
+    }
+    let today = now.date();
+    if last_run.is_some_and(|d| d >= today) {
+        return false;
+    }
+    // Checked when the config was loaded (F59).
+    let (h, m) = cfg.time().unwrap_or((2, 15));
+    now.time() >= jiff::civil::Time::constant(h, m, 0, 0)
+}
+
+/// Kills old bulletins once a day at `at` (`HH:MM` UTC); see [`expiry_due`].
 pub async fn expiry(
     store: StoreHandle,
     settings: Live<ferrite_config::Expire>,
     mut stop: watch::Receiver<bool>,
 ) {
+    let mut last_run: Option<jiff::civil::Date> = None;
+    let mut tick = tokio::time::interval(EXPIRY_TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        // Read each day, so a reload changes the time and the age.
-        let cfg = settings.get();
-        // Checked when the config was loaded (F59).
-        let (h, m) = cfg.time().unwrap_or((2, 15));
-        let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::UTC);
-        let today = now.date().at(h, m, 0, 0).to_zoned_datetime(jiff::tz::TimeZone::UTC).ok();
-        let next = match today {
-            Some(t) if t > now => t,
-            Some(t) => t.checked_add(jiff::Span::new().days(1)).unwrap_or(t),
-            None => now.clone(),
-        };
-        let wait = (next.timestamp().as_second() - now.timestamp().as_second()).max(60) as u64;
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(wait)) => {}
+            _ = tick.tick() => {}
             _ = stop.wait_for(|s| *s) => return,
         }
-        let bulletin_days = settings.get().bulletin_days;
-        if bulletin_days == 0 {
+        let cfg = settings.get();
+        let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::UTC);
+        if !expiry_due(&cfg, &now, last_run) {
             continue;
         }
-        let cutoff = jiff::Timestamp::now().as_second() - bulletin_days as i64 * 86_400;
+        let days = cfg.bulletin_days;
+        let cutoff = now.timestamp().as_second() - days as i64 * 86_400;
         match store.call(move |s| s.transaction(|tx| tx.expire_bulletins(cutoff))).await {
             Ok(Ok(n)) => {
-                tracing::info!(killed = n, days = bulletin_days, "expiry: old bulletins killed")
+                last_run = Some(now.date());
+                tracing::info!(killed = n, days, "expiry: old bulletins killed");
             }
+            // Tried again at the next tick.
             _ => tracing::warn!("expiry failed"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expiry_due;
+
+    fn at(day: i8, h: i8, m: i8) -> jiff::ZonedDateTime {
+        jiff::civil::date(2026, 12, day)
+            .at(h, m, 0, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .unwrap()
+    }
+
+    fn cfg(at: &str, days: u64) -> ferrite_config::Expire {
+        ferrite_config::Expire { bulletin_days: days, at: at.into() }
+    }
+
+    /// F131: once per UTC day at or after `at`, from the settings as they
+    /// are at each check.
+    #[test]
+    fn expiry_runs_once_a_day_from_current_settings() {
+        let d21 = Some(jiff::civil::date(2026, 12, 21));
+        let d20 = Some(jiff::civil::date(2026, 12, 20));
+        let cases = [
+            // Not yet, then at the time, then not again that day.
+            ("before 02:15", cfg("02:15", 30), at(21, 2, 14), d20, false),
+            ("at 02:15", cfg("02:15", 30), at(21, 2, 15), d20, true),
+            ("ran today", cfg("02:15", 30), at(21, 9, 0), d21, false),
+            // A reload moving the time later than now waits for it.
+            ("moved to 22:00, at 02:15", cfg("22:00", 7), at(21, 2, 15), d20, false),
+            ("moved to 22:00, at 22:00", cfg("22:00", 7), at(21, 22, 0), d20, true),
+            // Moved earlier, past now, on a day that hasn't run: at once.
+            ("moved to 01:00, at 02:00", cfg("01:00", 30), at(21, 2, 0), d20, true),
+            // Off while asleep: nothing; back on after the time: runs.
+            ("turned off", cfg("02:15", 0), at(21, 3, 0), d20, false),
+            ("turned on again", cfg("02:15", 30), at(21, 3, 0), d20, true),
+            // Midnight starts a new day.
+            ("just before midnight, ran", cfg("23:59", 30), at(21, 23, 59), d21, false),
+            ("new day, before the time", cfg("23:59", 30), at(22, 0, 0), d21, false),
+            ("new day, at the time", cfg("23:59", 30), at(22, 23, 59), d21, true),
+            // Downtime: a day that never ran catches up once; a clock set
+            // back to a day that ran doesn't run it again.
+            ("first start, after the time", cfg("02:15", 30), at(21, 12, 0), None, true),
+            ("clock set back a day", cfg("02:15", 30), at(20, 12, 0), d21, false),
+        ];
+        for (name, c, now, last, want) in cases {
+            assert_eq!(expiry_due(&c, &now, last), want, "{name}");
         }
     }
 }

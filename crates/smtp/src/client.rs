@@ -119,8 +119,14 @@ impl Client {
             self.lock_unrecorded().remove(&key);
             attempted += 1;
             let result = self.attempt(&m).await;
-            let queued_at = m.received_at.unwrap_or(m.updated_at);
-            let expired = now - queued_at > self.give_up.as_secs() as i64;
+            // When this attempt ended: its retry delay and the give-up check
+            // count from here, not from the start of a slow batch (F130).
+            let done = jiff::Timestamp::now().as_second();
+            // The retry window starts when the delivery became eligible:
+            // queued, released from a hold, or requeued by a sysop. Not the
+            // message's age, and not its last change (F129).
+            let window_start = m.eligible_at.or(m.received_at).unwrap_or(m.updated_at);
+            let expired = done - window_start > self.give_up.as_secs() as i64;
             let state = match &result {
                 Attempt::Sent => "sent",
                 Attempt::Permanent(_) => "rejected",
@@ -150,7 +156,7 @@ impl Client {
                     note = Some(e.clone());
                 }
             }
-            let next = (state == "deferred").then(|| now + backoff(m.attempts));
+            let next = (state == "deferred").then(|| done + backoff(m.attempts));
             if !self.record(&key, state, next, note.as_deref()).await {
                 if matches!(result, Attempt::Sent) {
                     tracing::error!(

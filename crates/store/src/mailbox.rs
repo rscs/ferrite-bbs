@@ -106,6 +106,7 @@ fn queued_message(r: &Row<'_>) -> rusqlite::Result<QueuedMessage> {
         subject: r.get(8)?,
         raw: r.get(9)?,
         received_at: r.get(10)?,
+        eligible_at: r.get(12)?,
     })
 }
 
@@ -176,8 +177,11 @@ pub struct QueuedMessage {
     pub recipient: Option<String>,
     pub from_addr: Option<String>,
     pub subject: Option<String>,
-    /// When the message arrived here: the start of any retry deadline.
+    /// When the message arrived here.
     pub received_at: Option<i64>,
+    /// When this delivery became eligible to go (queued not held, released,
+    /// or requeued by a sysop): the start of its retry window (F129).
+    pub eligible_at: Option<i64>,
     pub raw: Vec<u8>,
 }
 
@@ -411,7 +415,7 @@ impl Store {
             .query_row(
                 "SELECT q.message_id, q.partner, q.attempts, q.updated_at, m.bid, m.kind,
                         m.to_addr, m.from_addr, m.subject, m.raw, m.received_at,
-                        NULLIF(q.recipient, '')
+                        NULLIF(q.recipient, ''), q.eligible_at
                  FROM forward_queue q JOIN messages m ON m.id = q.message_id
                  WHERE q.message_id = ?1 AND q.partner = ?2 AND q.recipient = ?3",
                 params![key.message_id, key.partner, key.column()],
@@ -427,7 +431,7 @@ impl Store {
             .query_row(
                 "SELECT q.message_id, q.partner, q.attempts, q.updated_at, m.bid, m.kind,
                         m.to_addr, m.from_addr, m.subject, m.raw, m.received_at,
-                        NULLIF(q.recipient, '')
+                        NULLIF(q.recipient, ''), q.eligible_at
                  FROM forward_queue q JOIN messages m ON m.id = q.message_id
                  WHERE q.message_id = ?1 AND q.partner = ?2 AND q.recipient = ?3
                    AND q.state IN ('pending', 'deferred')",
@@ -473,7 +477,7 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT q.message_id, q.partner, q.attempts, q.updated_at, m.bid, m.kind,
                     m.to_addr, m.from_addr, m.subject, m.raw, m.received_at,
-                    NULLIF(q.recipient, '')
+                    NULLIF(q.recipient, ''), q.eligible_at
              FROM forward_queue q JOIN messages m ON m.id = q.message_id
              WHERE q.partner = ?1 AND q.state IN ('pending', 'deferred')
                AND (?3 IS NULL OR q.next_attempt_at IS NULL OR q.next_attempt_at <= ?3)
@@ -1048,9 +1052,11 @@ impl Tx<'_> {
         for (recipient, address, state) in rows {
             let requeued = retryable(&state) && chosen(&address, &state);
             if requeued {
+                // A sysop's requeue starts a new retry window (F129).
                 self.tx.execute(
                     "UPDATE forward_queue SET state = 'pending', next_attempt_at = NULL,
-                            updated_at = CAST(strftime('%s', 'now') AS INTEGER)
+                            updated_at = CAST(strftime('%s', 'now') AS INTEGER),
+                            eligible_at = CAST(strftime('%s', 'now') AS INTEGER)
                      WHERE message_id = ?1 AND partner = ?2 AND recipient = ?3",
                     params![message_id, partner, recipient],
                 )?;
@@ -1141,10 +1147,13 @@ impl Tx<'_> {
     ) -> Result<()> {
         let recipient = recipient.unwrap_or("");
         self.tx.execute(
-            "INSERT INTO forward_queue (message_id, partner, recipient, state, updated_at)
+            "INSERT INTO forward_queue
+                 (message_id, partner, recipient, state, updated_at, eligible_at)
              VALUES (?1, ?2, ?3, CASE WHEN ?4 THEN 'held' ELSE 'pending' END,
-                     CAST(strftime('%s', 'now') AS INTEGER))
-             ON CONFLICT (message_id, partner, recipient) DO UPDATE SET state = 'pending'
+                     CAST(strftime('%s', 'now') AS INTEGER),
+                     CASE WHEN ?4 THEN NULL ELSE CAST(strftime('%s', 'now') AS INTEGER) END)
+             ON CONFLICT (message_id, partner, recipient) DO UPDATE SET state = 'pending',
+                     eligible_at = excluded.eligible_at
                  WHERE forward_queue.state = 'held' AND excluded.state = 'pending'",
             params![message_id, partner, recipient, held],
         )?;
@@ -1251,7 +1260,8 @@ impl Tx<'_> {
         } else {
             self.tx.execute(
                 "UPDATE forward_queue SET state = 'pending', next_attempt_at = NULL,
-                        updated_at = CAST(strftime('%s', 'now') AS INTEGER)
+                        updated_at = CAST(strftime('%s', 'now') AS INTEGER),
+                        eligible_at = CAST(strftime('%s', 'now') AS INTEGER)
                  WHERE message_id = ?1 AND state = 'held'",
                 [message_id],
             )?;

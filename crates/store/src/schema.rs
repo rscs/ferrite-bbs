@@ -230,4 +230,12 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE forward_queue ADD COLUMN unconfirmed TEXT;
     ALTER TABLE forward_queue ADD COLUMN unconfirmed_at INTEGER;
     "#,
+    // 12: when a delivery became eligible to go (queued not held, released,
+    // or requeued by a sysop): the start of its retry window, apart from the
+    // message's age and its last change. Existing ones count from their last
+    // change.
+    r#"
+    ALTER TABLE forward_queue ADD COLUMN eligible_at INTEGER;
+    UPDATE forward_queue SET eligible_at = updated_at WHERE state <> 'held';
+    "#,
 ];
