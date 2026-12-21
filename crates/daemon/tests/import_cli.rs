@@ -63,3 +63,44 @@ fn a_failed_run_leaves_nothing() {
     assert!(!failed.status.success());
     assert!(left(d.path()).is_empty(), "{:?}", left(d.path()));
 }
+
+/// F114: the report says how current its source is (its newest file) and
+/// names the last message in each area, so a dry run of the live spool can
+/// be compared with the snapshot that was imported. A message added after
+/// the copy shows in both.
+#[test]
+fn the_report_shows_how_current_the_source_is() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir(d.path().join("mail")).unwrap();
+    let file = d.path().join("mail/tech.txt");
+    let message = |n: u32| {
+        format!(
+            "From Q3DEF Sat Dec 19 14:51:19 2026\r\nTo: tech@ww\r\nFrom: q3def@q3def\r\n\
+             Subject: note {n}\r\nMessage-ID: <{n}_Q3DEF@q3def.bbs>\r\n\r\nbody {n}\r\n\r\n"
+        )
+    };
+    std::fs::write(&file, message(1)).unwrap();
+    let dry_run = |dir: &Path| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ferrite-bbs"))
+            .current_dir(dir)
+            .args(["import-jnos", "."])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let before = dry_run(d.path());
+    assert!(before.contains("newest file   mail/tech.txt, modified "), "{before}");
+    let row = |report: &str| {
+        report.lines().find(|l| l.trim_start().starts_with("tech ")).unwrap().to_string()
+    };
+    assert!(row(&before).ends_with("1_Q3DEF"), "{before}");
+
+    // Written after the snapshot: the live spool's report differs.
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    text.push_str(&message(2));
+    std::fs::write(&file, text).unwrap();
+    let after = dry_run(d.path());
+    assert!(row(&after).contains(" 2 "), "{after}");
+    assert!(row(&after).ends_with("2_Q3DEF"), "{after}");
+}

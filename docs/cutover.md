@@ -74,6 +74,30 @@ sudo runuser -u ferrite -- ferrite-bbs --config /etc/ferrite-bbs/ferrite.toml ch
 
 `check-config` reports problems with file, line, and column.
 
+**The secrets file must be named in the config.** `convert-jnos-config`
+names it only when it wrote one (an APRS passcode). Otherwise the line is
+commented out, and a secrets file you write yourself is silently not read.
+Uncomment it under `[paths]`:
+
+```toml
+[paths]
+secrets_file = "secrets.toml"
+```
+
+Forwarding logins go there, one section per partner, keyed by the partner's
+call as it appears in `routes.toml`:
+
+```toml
+[forward.Q2XYZ]
+login = "Q1ABC"        # the name ferrite logs in with at the far end
+password = "..."
+```
+
+`check-config` lists every partner and how ferrite would reach it:
+`telnet to host:port`, `NET/ROM to CALL-n`, or `waits to be called`. A
+telnet partner without a login gets a warning, and so does a `secrets.toml`
+beside the config that isn't named.
+
 **TLS.** If you use `[tls]`, the daemon can't read `/etc/letsencrypt/live`.
 Have certbot copy the files to it on each renewal, with a deploy hook in
 `/etc/letsencrypt/renewal-hooks/deploy/ferrite-bbs`:
@@ -138,7 +162,9 @@ isolated = true
 
 An isolated station sends nothing out. It makes no forwarding calls, sends no
 internet mail, and doesn't connect to APRS-IS, the convers hub, or the AXIP
-link, so it can't be mistaken for your real station. You can leave
+link, so it can't be mistaken for your real station. Mailbox gateways
+(`[[mailbox.gateway]]`, finger and telnet) are still listed, but say they're
+off, even after a reload. You can leave
 `[netrom]`, `[[axip]]`, `[aprs]` and `[convers] link` exactly as
 `convert-jnos-config` wrote them. `check-config` and `status` both say
 `isolated`, and `forward kick` refuses.
@@ -152,7 +178,8 @@ the routing rules on real traffic.
 Import into the test server's database:
 
 ```sh
-sudo ferrite-bbs import-jnos ~/jnos --config /etc/ferrite-bbs/ferrite.toml     --db /var/lib/ferrite-bbs/ferrite.db
+sudo ferrite-bbs import-jnos ~/jnos --config /etc/ferrite-bbs/ferrite.toml \
+    --db /var/lib/ferrite-bbs/ferrite.db
 sudo chown ferrite:ferrite /var/lib/ferrite-bbs/ferrite.db*
 sudo systemctl enable --now ferrite-bbs
 ```
@@ -181,11 +208,14 @@ server before using it for the real cutover:
 
 ```sh
 sudo systemctl stop ferrite-bbs
-sudo rm -f /var/lib/ferrite-bbs/ferrite.db /var/lib/ferrite-bbs/ferrite.db-wal     /var/lib/ferrite-bbs/ferrite.db-shm
+sudo rm -f /var/lib/ferrite-bbs/ferrite.db /var/lib/ferrite-bbs/ferrite.db-wal \
+    /var/lib/ferrite-bbs/ferrite.db-shm
 sudo rm -rf /var/lib/ferrite-bbs/backups/*   # beside the database, if data_dir is elsewhere
 ```
 
-Then copy the JNOS files again and import, as above. Keep
+Then copy the JNOS files again and import, as above. No rehearsal copy is
+used for the cutover itself: Stage A takes a new snapshot once JNOS has
+stopped (step 3). Keep
 `/var/lib/ferrite-bbs/ssh_host_ed25519_key` if you want SSH clients to keep
 trusting the server; delete it for a new one. Before the real cutover, take
 `isolated = true` out of `ferrite.toml`, and comment out `[netrom]` and
@@ -201,51 +231,145 @@ JNOS's tun interface, `192.0.2.5` in these examples. JNOS keeps its own
 address and the AXIP link.
 
 1. **Announce a short outage** to users and to Q2XYZ's sysop.
-2. **Stop JNOS**, so no mail arrives during the import.
-3. **Import for real** into the production database. It must not exist yet:
+2. **Stop JNOS**, and anything else that writes to its directory, so no mail
+   arrives during the import. Write down the time: it's the cutoff.
+3. **Take the final snapshot** from the JNOS directory JNOS actually uses,
+   not from the copy you rehearsed with. That copy is missing whatever has
+   arrived since, and the import can only check the files it's given. Copy
+   into a new, dated directory: the whole directory, including `spool/`,
+   `ftpusers`, `history`, and `users.dat`. Then compare the two with dry runs,
+   which write nothing:
    ```sh
-   sudo ferrite-bbs import-jnos ~/jnos --config /etc/ferrite-bbs/ferrite.toml \
+   SNAP=~/jnos-final-$(date -u +%Y%m%dT%H%MZ)
+   sudo cp -a /path/to/jnos "$SNAP"
+   ferrite-bbs import-jnos /path/to/jnos --config /etc/ferrite-bbs/ferrite.toml > live.txt
+   ferrite-bbs import-jnos "$SNAP" --config /etc/ferrite-bbs/ferrite.toml > snapshot.txt
+   diff live.txt snapshot.txt
+   ```
+   The only difference should be the `Import from` line. Each report starts
+   with `newest file`, the most recently changed file it read and when. That
+   should be at or just before the cutoff. Then comes a row per area with its
+   count and `last` message (its BID, or its subject in quotes). Keep
+   `snapshot.txt` with the cutoff time, and keep the snapshot itself until
+   well after the cutover: rollback needs it.
+4. **Import for real** from the snapshot into the production database. It
+   must not exist yet:
+   ```sh
+   sudo ferrite-bbs import-jnos "$SNAP" --config /etc/ferrite-bbs/ferrite.toml \
        --db /var/lib/ferrite-bbs/ferrite.db
    sudo chown ferrite:ferrite /var/lib/ferrite-bbs/ferrite.db*
    ```
-   Users keep their passwords: they're imported from `ftpusers` and hashed.
-   If you started the service earlier to try it, stop it and move its
-   database aside first: the import refuses to overwrite one.
-4. **Set up the relay.**
+   Its report should match `snapshot.txt`. Users keep their passwords: they're
+   imported from `ftpusers` and hashed. If you started the service earlier to
+   try it, stop it and move its database aside first: the import refuses to
+   overwrite one. Once ferrite is up (step 6), list a few areas and check that
+   their newest messages are the ones in the report. Check too that accounts
+   changed since the rehearsal (new users, new passwords) log in.
+5. **Set up the relay.** JNOS carries mail between ferrite and Q2XYZ in both
+   directions, under the station's one call.
+   - **The account JNOS logs in with is the partner's call, `Q2XYZ`.** To
+     ferrite, a forwarding login *is* the partner: mail queued for Q2XYZ is
+     what it offers back on that login, and mail that came in on it isn't
+     sent back to Q2XYZ. So don't use your own call: that's your account.
+     And don't use `Q1ABC-1` either: logins drop the SSID, so it would be
+     yours too, and `ferrite-bbs user` refuses a call with an SSID. First
+     look at what was imported:
+     ```sh
+     sudo -u ferrite ferrite-bbs user list --db /var/lib/ferrite-bbs/ferrite.db
+     ```
+     If `Q2XYZ` is there (from `ftpusers`), give it the `bbs` role with
+     `user roles Q2XYZ user,bbs`. If it isn't, run `user add Q2XYZ --roles bbs`.
+     Stop if either fails. Then set a password with `user passwd Q2XYZ`, run
+     `user list` again to see the roles actually stored, and check that you
+     can still log in as yourself.
    - In ferrite, add a telnet listener on the tun address, e.g.
-     `listen = ["0.0.0.0:2300", "192.0.2.5:2323"]`.
-   - Give JNOS an account with the `bbs` role:
-     `ferrite-bbs user add Q1ABC-1 --roles bbs`, then `user passwd`.
-   - In JNOS's `forward.bbs`, forward everything to ferrite with
-     `telnet 192.0.2.5 2323`.
+     `listen = ["0.0.0.0:2300", "192.0.2.5:2323"]`. Check that `[telnet]
+     permit` lets JNOS's address in.
+   - **JNOS to ferrite.** In JNOS's `forward.bbs`, forward everything to
+     ferrite with `telnet 192.0.2.5 2323`, logging in as `Q2XYZ` with that
+     password.
+   - **Ferrite to JNOS.** Keep a telnet login on JNOS that ferrite can reach
+     on JNOS's address, `192.0.2.130` here, and that may forward. Keep it
+     reachable from this host only. In `routes.toml`, change the existing
+     Q2XYZ entry's `connect` and add `relay`. Keep its areas, queues, and
+     hours as they are:
+     ```toml
+     [[partner]]
+     call = "Q2XYZ"
+     connect = "telnet 192.0.2.130:23"   # JNOS, not Q2XYZ
+     relay = true
+     # areas, queues, hours: unchanged
+     ```
+     Put the JNOS login in the secrets file as `[forward.Q2XYZ]` (section 3),
+     and make sure `secrets_file` is set. `check-config` should then show
+     `partner Q2XYZ: telnet to 192.0.2.130:23, relay (own JNOS)`. JNOS's own
+     `telnet host port` form also works in `connect`.
+   - `relay = true` is there because JNOS and ferrite share the call
+     `Q1ABC`. JNOS stamps its R: line on what it relays. Without the flag,
+     ferrite would see its own call in the trail and hold every relayed
+     bulletin as a loop. With it, the stamp on top of the trail is taken as
+     ferrite's own, and ferrite adds no R: line when sending to the relay,
+     because JNOS adds one as it forwards on. Either way, Q1ABC appears in
+     the trail once, as it did before. A real loop, with Q1ABC further down,
+     is still held. Take the flag out in Stage B.
    - Turn off JNOS's own services (mailbox, SMTP, convers, APRS) so only
-     ferrite answers users.
-   - In ferrite's `routes.toml`, Q2XYZ's partner entry connects through JNOS
-     the same way.
-5. **Start both:**
+     ferrite answers users. Nobody should post on JNOS: its BIDs and
+     ferrite's come from the same call.
+6. **Start both:**
    ```sh
    sudo systemctl enable --now ferrite-bbs
    ferrite-bbs status               # listeners, sessions, links, partners
    ```
    Then start JNOS.
-6. **Check:**
+7. **Check:**
    - log in over telnet and the web;
    - send yourself mail by SMTP and fetch it by POP3 or IMAP;
-   - post a test bulletin and watch it forward
-     (`ferrite-bbs forward kick Q2XYZ`, then `journalctl -u ferrite-bbs -f`);
    - check that the APRS beacon shows on an APRS-IS map;
    - check that the convers link is up (`/links` in `CONV`).
-7. **Watch for 14 days.** Each day, compare the BIDs sent to and received from
+   - **Both forwarding directions, before you open up.** Post a test bulletin
+     with a unique subject in ferrite, and `ferrite-bbs forward kick Q2XYZ`.
+     Watch `journalctl -u ferrite-bbs -f` until the session ends. Then check
+     with Q2XYZ's sysop that exactly one copy arrived, and that its trail
+     shows Q1ABC once. Have Q2XYZ's sysop send one the other way. It must
+     appear once in ferrite and must not be held (`LH` lists held messages).
+     Wait for the next forwarding round and check that neither bulletin
+     moved again. Loading the config proves none of this: only a real
+     exchange does.
+8. **Watch for 14 days.** Each day, compare the BIDs sent to and received from
    Q2XYZ against Q2XYZ's own list. Ask its sysop for a list, or use an `L`
    listing over the link. There must be no duplicates and no gaps. There's no
    built-in report for this yet.
 
-**Rollback (Stage A).**
-1. `sudo systemctl disable --now ferrite-bbs`.
-2. Put JNOS's `forward.bbs` and services back, and restart JNOS.
+**Rollback (Stage A).** Going back to JNOS leaves behind whatever ferrite
+took in since the cutover. Plan for it rather than discover it:
+1. **Freeze intake:** `sudo systemctl disable --now ferrite-bbs`. Write down
+   the time.
+2. **Preserve ferrite's state as it stopped.** Copy `/var/lib/ferrite-bbs`
+   (the database with its `-wal` and `-shm` files) and `/etc/ferrite-bbs`
+   into a dated directory, readable by root only. Keep it with the Stage A
+   snapshot.
+3. **Put JNOS back:** its `forward.bbs` and services. Restart it.
+4. **Reconcile, before anything is sent again.** One person owns this.
+   Work from a recovery copy of the preserved state: a ferrite on another
+   host or directory, with `isolated = true` (so it can't forward), a
+   telnet or web listener on `127.0.0.1` only, and its `data_dir` pointing
+   at a *copy* of the preserved database. In its forward queue (the web's
+   sysop pages, or `status`), every delivery since the cutover is in one of
+   three states:
+   - **sent:** the partner acknowledged it. Don't send it again from JNOS.
+   - **pending or deferred:** never sent. Post it on JNOS if it's still
+     wanted.
+   - **offered or uncertain:** ferrite can't know whether it arrived. Ask
+     the partner's sysop whether the BID arrived before posting it again.
 
-Mail filed in ferrite since the cutover stays in ferrite: it's still readable
-there, but it isn't moved back into JNOS.
+   Personal mail filed in ferrite since the cutover isn't in JNOS. Tell those
+   users where it is, and give it to them from the recovery copy: forward it
+   on JNOS, or let them read it there.
+5. **Acceptance.** On the test server, rehearse this after posting one local
+   message, forwarding one bulletin the partner acknowledged, and leaving
+   one delivery queued. Then show the local message can be read from the
+   recovery copy, that the acknowledged BID isn't sent twice, and what was
+   done with the queued one.
 
 ## 7. Stage B: the native stack
 
@@ -273,16 +397,46 @@ against JNOS on the air.
    neighbor = "Q2XYZ-7"
    ```
    `convert-jnos-config` wrote these from `autoexec.nos`, and you commented
-   them out for Stage A: uncomment them now.
-5. **Restart:** `sudo systemctl restart ferrite-bbs`. Then:
+   them out for Stage A: uncomment them now. First save the Stage A
+   `ferrite.toml` and `routes.toml` (e.g. as `*.stage-a`): rollback puts both
+   back.
+5. **Point forwarding at the node.** Enabling the link doesn't change where
+   the scheduler calls: each partner's `connect` decides, and Q2XYZ's still
+   names JNOS's telnet port. In `routes.toml`, in the existing Q2XYZ entry,
+   change `connect` to the partner's node and take out `relay`. Without
+   JNOS in the path, ferrite has to add its own R: line. Keep areas, queues,
+   and hours:
+   ```toml
+   [[partner]]
+   call = "Q2XYZ"
+   connect = "netrom Q2XYZ-7"   # the partner's actual node call
+   # relay = true: removed
+   ```
+   `check-config` should show `partner Q2XYZ: NET/ROM to Q2XYZ-7`. It warns
+   if `[netrom]` is missing, or if `relay` is still set.
+6. **Restart:** `sudo systemctl restart ferrite-bbs`. Then:
    - `ferrite-bbs status` should show the AXIP link;
    - `NODES` at the BBS prompt should fill in within a broadcast cycle;
-   - `forward kick Q2XYZ` should move mail over NET/ROM.
+   - with JNOS stopped, post a test bulletin with a new BID and
+     `forward kick Q2XYZ`. The journal should show the call going out over
+     NET/ROM, and Q2XYZ's sysop should confirm exactly one copy arrived,
+     with Q1ABC in its trail once.
 
 **Rollback (Stage B).**
 1. `sudo systemctl stop ferrite-bbs`.
 2. Remove the address (`ip addr del 192.0.2.130/32 dev lo`), and start JNOS.
-3. Remove the `[[axip]]` section, and start ferrite again in its Stage A setup.
+3. Put back both Stage A files, `ferrite.toml` (no `[[axip]]` or `[netrom]`)
+   and `routes.toml` (the relay `connect` and `relay = true`), then start
+   ferrite again. `check-config` should show the relay line from Stage A.
+   Check relay delivery in both directions again, as in Stage A step 7.
+
+## Release gates
+
+| Before | Evidence |
+| --- | --- |
+| Opening Stage A | A fresh snapshot, compared with the live directory; a relay account under the partner's call (not yours); both forwarding directions exchanged once each, with no repeats; a recovery copy you have opened and read |
+| Retiring JNOS | The 14-day BID comparison; a NET/ROM route confirmed with the partner; a switch back to Stage A rehearsed |
+| Unattended operation | Listener readiness (`ferrite-bbs ready`) and recovery checked on the Fedora host itself |
 
 ## 8. Upgrades
 

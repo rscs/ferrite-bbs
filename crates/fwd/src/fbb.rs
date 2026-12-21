@@ -420,7 +420,7 @@ impl Forwarder {
         for (m, a) in batch.iter().zip(&answers) {
             match a {
                 Answer::Accept => {
-                    let text = self.outgoing_text(m);
+                    let text = self.outgoing_text(m, partner);
                     let subject = m
                         .subject
                         .as_deref()

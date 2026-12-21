@@ -254,3 +254,90 @@ async fn a_delivery_goes_to_its_own_address() {
     let state = a.store.call(move |s| s.offer_state(id, "Q2XYZ")).await.unwrap().unwrap();
     assert_eq!(state.as_deref(), Some("sent"));
 }
+
+/// One session between stations that know each other by other names:
+/// `caller` logs in to `answerer` as `caller_as`, and calls it `answerer_as`.
+async fn session_as(
+    caller: &Forwarder,
+    caller_as: &str,
+    answerer: &Forwarder,
+    answerer_as: &str,
+) -> (Summary, Summary) {
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    let mut ta = TelnetTerminal::new(a, "a");
+    let mut tb = TelnetTerminal::new(b, "b");
+    let answering = async {
+        tb.write_text(&format!("{}\n>\n", ferrite_fwd::sid::ours())).await.unwrap();
+        let sid = Sid::parse(&tb.read_line().await.unwrap().unwrap()).unwrap();
+        answerer.answer(&mut tb, caller_as, &sid).await.unwrap()
+    };
+    let calling = async { caller.call(&mut ta, answerer_as).await.unwrap() };
+    tokio::join!(calling, answering)
+}
+
+/// Stage A: Q2XYZ is reached through the station's own JNOS, also Q1ABC,
+/// which logs in as Q2XYZ. JNOS stamps its R: line on what it relays in; with
+/// `relay = true` that stamp isn't a loop, a visit below it still is, and
+/// ferrite adds no Q1ABC line of its own on the way out (JNOS adds it as it
+/// forwards on). Without the flag the relayed bulletin is held as a loop.
+async fn through_the_relay(relay: bool) -> (Vec<String>, Vec<String>) {
+    // Stands in for JNOS: same call, stamps its R: line when it sends.
+    let jnos = station("Q1ABC", "Q2XYZ");
+    let ferrite = station("Q1ABC", "Q2XYZ");
+    let routes = format!(
+        "[[partner]]\ncall = \"Q2XYZ\"\nareas = [\"tech\"]\nqueues = [\"q2xyz\"]\nrelay = {relay}\n"
+    );
+    ferrite.routes.set(Routes::parse("t", &routes).unwrap());
+    let far = "R:261219/1451z @:Q2XYZ.#RICH.NY.USA.NOAM $:FAR_Q2XYZ\r\n\r\nFrom the far side.\r\n";
+    post(&jnos, "tech@ww", MessageType::Bulletin, "Far", far).await;
+    let around = "R:261219/1451z @:Q2XYZ.#RICH.NY.USA.NOAM $:BACK_Q1ABC\r\n\
+                  R:261219/1350z @:Q1ABC.#NYC.NY.USA.NOAM $:BACK_Q1ABC\r\n\r\nBack again.\r\n";
+    post(&jnos, "tech@ww", MessageType::Bulletin, "Around", around).await;
+    // Queued for ferrite, as JNOS's forward.bbs would (its routing here
+    // wouldn't, with Q2XYZ already in the trails).
+    jnos.store
+        .call(|s| {
+            let ids: Vec<i64> = s.corpus()?.iter().map(|m| m.id).collect();
+            s.transaction(|tx| {
+                for id in ids {
+                    tx.queue_forward(id, "Q1ABC")?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let (caller, _) = session_as(&jnos, "Q2XYZ", &ferrite, "Q1ABC").await;
+    assert_eq!(caller.sent, 2, "{caller:?}");
+
+    // The other way, once ferrite has a bulletin of its own (its BIDs come
+    // after the ones it has seen).
+    post(&ferrite, "tech@ww", MessageType::Bulletin, "Ours", "From ferrite.\r\n").await;
+    let (_, answerer) = session_as(&jnos, "Q2XYZ", &ferrite, "Q1ABC").await;
+    assert_eq!(answerer.sent, 1, "{answerer:?}");
+    (area_bodies(&ferrite, "tech").await, area_bodies(&jnos, "tech").await)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_stamps_the_trail_once() {
+    let (at_ferrite, at_jnos) = through_the_relay(true).await;
+    let far = at_ferrite.iter().find(|b| b.contains("From the far side.")).unwrap();
+    assert!(far.contains("HELD=None"), "{far}");
+    assert_eq!(far.matches("@:Q1ABC").count(), 1, "JNOS's stamp only:\n{far}");
+    let around = at_ferrite.iter().find(|b| b.contains("Back again.")).unwrap();
+    assert!(around.contains("HELD=Some(\"loop\")"), "a real loop is still one:\n{around}");
+    // Ferrite's own bulletin reached JNOS without a Q1ABC line: JNOS adds it
+    // when it forwards the bulletin on.
+    let ours = at_jnos.iter().find(|b| b.contains("From ferrite.")).unwrap();
+    assert!(!ours.contains("@:Q1ABC"), "{ours}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_relay_flag_the_stamp_is_a_loop() {
+    let (at_ferrite, at_jnos) = through_the_relay(false).await;
+    let far = at_ferrite.iter().find(|b| b.contains("From the far side.")).unwrap();
+    assert!(far.contains("HELD=Some(\"loop\")"), "{far}");
+    let ours = at_jnos.iter().find(|b| b.contains("From ferrite.")).unwrap();
+    assert!(ours.contains("@:Q1ABC"), "{ours}");
+}

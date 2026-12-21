@@ -14,17 +14,31 @@ fn check_roles(roles: &str) -> anyhow::Result<String> {
     ferrite_mailbox::auth::parse_roles(roles).map_err(anyhow::Error::msg)
 }
 
+/// The login for `call`. A call with an SSID is refused: logins don't keep
+/// one (`Q1ABC-1` logs in as `Q1ABC`), so it would name, or create, the base
+/// call's account without saying so (F115).
 fn login(call: &str) -> anyhow::Result<String> {
     let c: Callsign = call.parse().map_err(|e| anyhow::anyhow!("{call:?}: {e}"))?;
-    Ok(c.without_ssid().to_string())
+    if c.ssid() != 0 {
+        bail!(
+            "{c}: logins don't keep an SSID, so this is the account {base}. \
+             Give {base} if that's the one you mean, or use a different call or name",
+            base = c.without_ssid()
+        );
+    }
+    Ok(c.to_string())
 }
 
 pub fn add(db: &Path, call: &str, roles: &str) -> anyhow::Result<()> {
     let roles = &check_roles(roles)?;
     let login = login(call)?;
     let mut store = Store::open(db)?;
-    if store.user_by_login(&login)?.is_some() {
-        bail!("{login} already exists");
+    if let Some(u) = store.user_by_login(&login)? {
+        bail!(
+            "{login} already exists (roles {}); change its roles with \
+             `ferrite-bbs user roles {login} ...` if that's what you want",
+            u.roles
+        );
     }
     store.transaction(|tx| {
         let id = tx.upsert_user(&UserRecord {

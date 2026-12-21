@@ -210,15 +210,52 @@ fn netrom_target(p: &Partner) -> Option<ferrite_ax25::Address> {
     kind.eq_ignore_ascii_case("netrom").then(|| ferrite_ax25::Address::parse(rest.trim())).flatten()
 }
 
-/// `telnet host:port` or `tcp host:port`. Other kinds (`netrom ...`) aren't
-/// served here.
+/// `telnet host:port` or `tcp host:port`, or JNOS's `telnet host port`; the
+/// port is 23 if none is given. Other kinds (`netrom ...`) aren't served here,
+/// and neither is anything after the port (F116: `host port` used to become
+/// one host name).
 fn telnet_target(p: &Partner) -> Option<String> {
     let c = p.connect.as_deref()?.trim();
     let (kind, rest) = c.split_once(char::is_whitespace)?;
-    matches!(kind.to_ascii_lowercase().as_str(), "telnet" | "tcp").then(|| {
-        let rest = rest.trim();
-        if rest.contains(':') { rest.to_string() } else { format!("{rest}:23") }
-    })
+    if !matches!(kind.to_ascii_lowercase().as_str(), "telnet" | "tcp") {
+        return None;
+    }
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    match words[..] {
+        [host] if host.contains(':') => Some(host.to_string()),
+        [host] => Some(format!("{host}:23")),
+        [host, port] if !host.contains(':') && port.parse::<u16>().is_ok() => {
+            Some(format!("{host}:{port}"))
+        }
+        _ => None,
+    }
+}
+
+/// How the scheduler reaches `p`, for `check-config`: `Ok` with a
+/// description, or `Err` with what's wrong. `login` is whether the secrets
+/// file has a login for it; `node` whether `[netrom]` is configured.
+pub fn describe_connect(p: &Partner, login: bool, node: bool) -> Result<String, String> {
+    let Some(c) = p.connect.as_deref().map(str::trim).filter(|c| !c.is_empty()) else {
+        return Ok("no connect line: waits to be called".into());
+    };
+    if let Some(dest) = netrom_target(p) {
+        return if node {
+            Ok(format!("NET/ROM to {dest}"))
+        } else {
+            Err(format!("connect = {c:?} needs [netrom], which isn't configured"))
+        };
+    }
+    if let Some(addr) = telnet_target(p) {
+        return if login {
+            Ok(format!("telnet to {addr}"))
+        } else {
+            Err(format!(
+                "connect = {c:?}, but the secrets file has no [forward.{}] login",
+                p.call.to_uppercase()
+            ))
+        };
+    }
+    Err(format!("connect = {c:?} isn't understood: use \"telnet host:port\" or \"netrom CALL-n\""))
 }
 
 async fn call(

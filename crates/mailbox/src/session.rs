@@ -45,6 +45,9 @@ pub struct Context {
     pub idle_timeout: Duration,
     /// Convers chat, for `CONV`.
     pub chat: Option<Arc<ferrite_convers::Hub>>,
+    /// `[station] isolated`: gateways don't connect out (F118). Fixed at
+    /// startup, so a reload of `[mailbox]` can't turn them back on.
+    pub isolated: bool,
     next_id: AtomicU64,
 }
 
@@ -66,6 +69,7 @@ impl Context {
             nodes: Mutex::new(Vec::new()),
             idle_timeout: Duration::from_secs(30 * 60),
             chat: None,
+            isolated: false,
             next_id: AtomicU64::new(1),
         }
     }
@@ -73,6 +77,13 @@ impl Context {
     /// Turns on `CONV`.
     pub fn with_chat(mut self, hub: Arc<ferrite_convers::Hub>) -> Self {
         self.chat = Some(hub);
+        self
+    }
+
+    /// An isolated station: gateway commands are answered, but nothing
+    /// connects out.
+    pub fn isolated(mut self, isolated: bool) -> Self {
+        self.isolated = isolated;
         self
     }
 
@@ -468,7 +479,9 @@ impl<'a> Session<'a> {
             );
         }
         for g in &self.cx.config.get().gateway {
-            let _ = writeln!(h, "{:<15} {}", g.name, g.description.as_deref().unwrap_or(&g.target));
+            let what = g.description.as_deref().unwrap_or(&g.target);
+            let off = if self.cx.isolated { " (off: this station is isolated)" } else { "" };
+            let _ = writeln!(h, "{:<15} {what}{off}", g.name);
         }
         if self.user.is_sysop() {
             h.push_str(
@@ -1179,6 +1192,16 @@ impl<'a> Session<'a> {
     // ---- gateways ----
 
     async fn gateway<T: Terminal>(&self, t: &mut T, g: &Gateway) -> io::Result<()> {
+        if self.cx.isolated {
+            // Still recognized, so the name doesn't fall through to another
+            // command; just not connected (F118).
+            return t
+                .write_text(&format!(
+                    "{}: gateways are off while this station is isolated.\n",
+                    g.name
+                ))
+                .await;
+        }
         match g.kind {
             GatewayKind::Finger => {
                 let (user, host) = g.target.split_once('@').unwrap_or(("", g.target.as_str()));

@@ -337,6 +337,44 @@ fn check_config(config_path: PathBuf, database: bool) -> anyhow::Result<ExitCode
                         r.alias.len(),
                         r.partner.len()
                     );
+                    // How each partner is reached, so a Stage A relay or a
+                    // Stage B NET/ROM route can be checked before it's used
+                    // (F116, F117). A problem is a warning: the partner can
+                    // still call in.
+                    let logins = &loaded.secrets.forward;
+                    let node = loaded.config.netrom.call.is_some();
+                    for p in &r.partner {
+                        let login = logins.contains_key(&p.call.to_uppercase())
+                            || logins.contains_key(&p.call);
+                        let relay = if p.relay { ", relay (own JNOS)" } else { "" };
+                        match ferrite_daemon::forward::describe_connect(p, login, node) {
+                            Ok(how) => {
+                                println!("  partner   {}: {how}{relay}", p.call);
+                                if p.relay && how.starts_with("NET/ROM") {
+                                    eprintln!(
+                                        "warning: partner {}: relay = true is for the Stage A \
+                                         JNOS relay; on the air, ferrite must add its own R: \
+                                         line, so take it out",
+                                        p.call
+                                    );
+                                }
+                            }
+                            Err(problem) => {
+                                println!("  partner   {}: can't call out{relay}", p.call);
+                                eprintln!("warning: partner {}: {problem}", p.call);
+                            }
+                        }
+                    }
+                    if loaded.config.paths.secrets_file.is_none() {
+                        let beside = config_path.with_file_name("secrets.toml");
+                        if beside.exists() {
+                            eprintln!(
+                                "warning: {} exists, but [paths] secrets_file isn't set, \
+                                 so it isn't read",
+                                beside.display()
+                            );
+                        }
+                    }
                     Ok(ExitCode::SUCCESS)
                 }
                 Err(e) => {
@@ -586,12 +624,11 @@ fn convert_jnos_config(
         }
         std::fs::write(&out_tmp, &conv.config)?;
         if conv.secrets.is_some() {
-            std::fs::hard_link(&sec_tmp, &secrets_path)
+            publish_new(&sec_tmp, &secrets_path)
                 .map_err(|e| anyhow::anyhow!("{}: {e}", secrets_path.display()))?;
             made.push(secrets_path.clone());
         }
-        std::fs::hard_link(&out_tmp, &output)
-            .map_err(|e| anyhow::anyhow!("{}: {e}", output.display()))?;
+        publish_new(&out_tmp, &output).map_err(|e| anyhow::anyhow!("{}: {e}", output.display()))?;
         Ok(())
     })();
     for p in [&out_tmp, &sec_tmp] {
@@ -703,15 +740,45 @@ fn import_jnos(dir: PathBuf, db: Option<PathBuf>, unread: bool) -> anyhow::Resul
             sidecar.display()
         );
     }
-    // A hard link makes the finished file appear at once, and fails rather
-    // than replace anything that has appeared there meanwhile.
-    let published = std::fs::hard_link(&partial, &dest);
+    // Published without replacing anything that has appeared there meanwhile.
+    let published = publish_new(&partial, &dest);
     remove_database(&partial);
     if let Err(e) = published {
         anyhow::bail!("{}: {e}; nothing written", dest.display());
     }
     println!("\nwritten to {}", dest.display());
     Ok(ExitCode::SUCCESS)
+}
+
+/// Makes the finished file `from` appear at `to`, failing rather than replace
+/// anything already there. A hard link does it at once. Where the filesystem
+/// or a sandbox won't make one, `to` is created new (still refusing to replace
+/// anything) and filled with a copy, synced before it counts; a failed copy
+/// removes what it made. The caller removes `from` either way.
+fn publish_new(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::hard_link(from, to) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || to.exists() => Err(e),
+        Err(_) => copy_new(from, to),
+    }
+}
+
+/// `publish_new`'s fallback: a copy into a file created new.
+fn copy_new(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+    let copied = (|| {
+        let mut src = std::fs::File::open(from)?;
+        // The source's permissions (a secrets file's 0600) before any of
+        // its contents.
+        out.set_permissions(src.metadata()?.permissions())?;
+        std::io::copy(&mut src, &mut out)?;
+        out.sync_all()
+    })();
+    if copied.is_err() {
+        drop(out);
+        let _ = std::fs::remove_file(to);
+    }
+    copied
 }
 
 /// `path` with `suffix` added to its file name, e.g. the `-wal` beside a database.
@@ -841,5 +908,34 @@ mod tests {
         assert!(text.contains("circuits open on the node: 1"), "{text}");
         assert_eq!(text.lines().count(), 3);
         assert_eq!(super::links_text(&[]), "links      none\n");
+    }
+
+    /// Publishing never replaces a file, by link or by the copy used where
+    /// links aren't allowed; the copy keeps the source's permissions.
+    #[test]
+    fn publishing_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("staged"), dir.path().join("final"));
+        std::fs::write(&from, "new").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        for publish in [super::publish_new, super::copy_new] {
+            std::fs::write(&to, "old").unwrap();
+            assert!(publish(&from, &to).is_err());
+            assert_eq!(std::fs::read_to_string(&to).unwrap(), "old");
+            std::fs::remove_file(&to).unwrap();
+            publish(&from, &to).unwrap();
+            assert_eq!(std::fs::read_to_string(&to).unwrap(), "new");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&to).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+            std::fs::remove_file(&to).unwrap();
+        }
     }
 }

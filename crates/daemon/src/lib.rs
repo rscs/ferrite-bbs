@@ -72,7 +72,8 @@ pub async fn run_until(
     let isolated = config.station.isolated;
     if isolated {
         tracing::warn!(
-            "isolated: nothing goes out (no forwarding calls, internet mail, APRS-IS,              convers link, or AXIP/NET/ROM); queues still fill"
+            "isolated: nothing goes out (no forwarding calls, internet mail, APRS-IS, \
+             convers link, AXIP/NET/ROM, or mailbox gateways); queues still fill"
         );
     }
 
@@ -143,7 +144,8 @@ pub async fn run_until(
             config.station.hierarchy.clone(),
             config.mailbox.clone(),
         )
-        .with_chat(chat.clone()),
+        .with_chat(chat.clone())
+        .isolated(isolated),
     );
     registry.set_routes(mailbox.routes.clone());
     registry.set_store(mailbox.store.clone());

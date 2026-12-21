@@ -75,6 +75,9 @@ connect = "netrom Q2XYZ-7"
 areas = ["all", "tech", "tcpip"]
 # Delivering to this name sends straight to Q2XYZ without filing locally.
 queues = ["q2xyz"]
+# During the Stage A cutover, Q2XYZ is reached through the station's own JNOS:
+# connect = "telnet 192.0.2.130:23" and relay = true (see docs/cutover.md).
+# relay = true
 
 [default]
 # Unmatched bulletins are filed by category (tech@ww -> tech).

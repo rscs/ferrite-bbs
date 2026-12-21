@@ -160,6 +160,10 @@ pub struct AreaCount {
     pub listed: bool,
     pub messages: i64,
     pub held: i64,
+    /// The newest message there (the highest UID still present): its BID,
+    /// or its subject in quotes without one. For comparing a snapshot with
+    /// its source.
+    pub last: Option<String>,
 }
 
 #[derive(Debug)]
@@ -232,7 +236,11 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT a.name, a.listed,
                     COUNT(ma.message_id),
-                    COUNT(ma.hold_reason)
+                    COUNT(ma.hold_reason),
+                    (SELECT COALESCE(m.bid, '\"' || COALESCE(m.subject, '') || '\"')
+                       FROM message_areas l JOIN messages m ON m.id = l.message_id
+                      WHERE l.area_id = a.id AND l.killed_at IS NULL
+                      ORDER BY l.uid DESC LIMIT 1)
              FROM areas a LEFT JOIN message_areas ma
                ON ma.area_id = a.id AND ma.killed_at IS NULL
              GROUP BY a.id ORDER BY a.name",
@@ -243,6 +251,7 @@ impl Store {
                 listed: r.get(1)?,
                 messages: r.get(2)?,
                 held: r.get(3)?,
+                last: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -990,7 +999,13 @@ mod tests {
         let counts = s.area_counts().unwrap();
         assert_eq!(
             counts,
-            vec![AreaCount { name: "tech".into(), listed: true, messages: 2, held: 1 }]
+            vec![AreaCount {
+                name: "tech".into(),
+                listed: true,
+                messages: 2,
+                held: 1,
+                last: Some("2_Q2XYZ".into())
+            }]
         );
         assert_eq!(s.area_messages_raw("tech").unwrap().len(), 2);
     }

@@ -129,6 +129,23 @@ impl Forwarder {
         self.station.callsign.base().to_string()
     }
 
+    /// Whether `partner` is reached through our own JNOS (`relay = true`).
+    pub(crate) fn is_relay(&self, partner: &str) -> bool {
+        self.routes.get().partner.iter().any(|p| p.relay && p.call.eq_ignore_ascii_case(partner))
+    }
+
+    /// Our R: line for a message going to `partner`, or nothing for a relay,
+    /// which stamps it as it forwards the message on.
+    fn our_rline(&self, partner: &str, m: &QueuedMessage) -> Vec<u8> {
+        if self.is_relay(partner) {
+            return Vec::new();
+        }
+        let mut line =
+            rline::make(&self.hierarchy, m.bid.as_deref(), jiff::Timestamp::now()).into_bytes();
+        line.extend_from_slice(b"\r\n");
+        line
+    }
+
     /// We were called. The partner logged in and has sent its SID.
     pub async fn answer<T: Terminal>(
         &self,
@@ -253,7 +270,7 @@ impl Forwarder {
             let reply = read_reply(t).await?.ok_or_else(closed)?;
             let reply_up = reply.trim().to_ascii_uppercase();
             let state = if reply_up.starts_with("OK") {
-                self.send_message(t, &m).await?;
+                self.send_message(t, &m, partner).await?;
                 wait_prompt(t).await?;
                 sent += 1;
                 summary.sent += 1;
@@ -279,12 +296,10 @@ impl Forwarder {
 
     /// The text sent in B1: our R: line, the trail and body, with a blank line
     /// after the R: lines (as JNOS sends it) and CR LF line endings.
-    pub(crate) fn outgoing_text(&self, m: &QueuedMessage) -> Vec<u8> {
-        let mut text =
-            rline::make(&self.hierarchy, m.bid.as_deref(), jiff::Timestamp::now()).into_bytes();
-        text.extend_from_slice(b"\r\n");
+    pub(crate) fn outgoing_text(&self, m: &QueuedMessage, partner: &str) -> Vec<u8> {
+        let mut text = self.our_rline(partner, m);
         let body = body_of(&m.raw);
-        if !body.starts_with(b"R:") {
+        if !text.is_empty() && !body.starts_with(b"R:") {
             text.extend_from_slice(b"\r\n");
         }
         let body = body.strip_suffix(b"\n").unwrap_or(body);
@@ -296,13 +311,16 @@ impl Forwarder {
         text
     }
 
-    async fn send_message<T: Terminal>(&self, t: &mut T, m: &QueuedMessage) -> io::Result<()> {
+    async fn send_message<T: Terminal>(
+        &self,
+        t: &mut T,
+        m: &QueuedMessage,
+        partner: &str,
+    ) -> io::Result<()> {
         let subject =
             m.subject.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("(no subject)");
         t.write_text(&format!("{subject}\n")).await?;
-        let mut body =
-            rline::make(&self.hierarchy, m.bid.as_deref(), jiff::Timestamp::now()).into_bytes();
-        body.extend_from_slice(b"\r\n");
+        let mut body = self.our_rline(partner, m);
         body.extend_from_slice(body_of(&m.raw));
         for line in body.split(|&b| b == b'\n') {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -436,7 +454,18 @@ impl Forwarder {
         let trail = rline::parse(body);
         let now = jiff::Timestamp::now().as_second();
         let origin = rline::origin_time(&trail);
-        let force_hold = if rline::has_visited(&trail, &self.own()) {
+        // From a relay, the top R: line is our own JNOS's, under our call:
+        // only a visit below it is a loop.
+        let own = self.own();
+        let earlier = match trail.split_first() {
+            Some((top, rest))
+                if self.is_relay(partner) && top.station.as_deref() == Some(own.as_str()) =>
+            {
+                rest
+            }
+            _ => &trail[..],
+        };
+        let force_hold = if rline::has_visited(earlier, &own) {
             Some(Hold::Loop)
         } else if let (Some(max), Some(t), MessageType::Bulletin) =
             (*self.hold_older_than.get(), origin, p.kind)

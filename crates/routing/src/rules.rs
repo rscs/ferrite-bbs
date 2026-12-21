@@ -171,6 +171,14 @@ pub struct Partner {
     /// Names that mean "send to this partner" without filing locally.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queues: Vec<String>,
+    /// The partner is reached through this station's own JNOS, relaying
+    /// under the same call during the Stage A cutover. JNOS stamps its R:
+    /// line, with our call, on what it relays in, and again on what it
+    /// forwards on, so ferrite counts the relay's stamp on top of the trail
+    /// as its own (not a loop) and adds no R: line of its own when sending:
+    /// the trail shows this station once, as it did under JNOS alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relay: bool,
 }
 
 /// What happens when no rule in a section matches.

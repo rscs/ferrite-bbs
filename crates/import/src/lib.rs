@@ -61,6 +61,10 @@ impl Default for Options {
 #[derive(Debug, Clone, Default)]
 pub struct Report {
     pub source: PathBuf,
+    /// The most recently modified file read (area files, `areas`, `history`,
+    /// `users.dat`, `ftpusers`, White Pages), with its time: how current the
+    /// source is. A snapshot taken before the last change shows an older one.
+    pub newest_file: Option<(String, jiff::Timestamp)>,
     pub areas: Vec<AreaCount>,
     pub listed_without_file: Vec<String>,
     pub files_not_listed: Vec<String>,
@@ -143,14 +147,19 @@ pub fn import_jnos(dir: &Path, store: &mut Store, opts: &Options) -> Result<Repo
     for p in &area_files {
         file_bytes.push((stem(p), std::fs::read(p).map_err(|e| io(p, e))?));
     }
+    let mut read_files: Vec<PathBuf> = area_files.clone();
+    read_files.extend(find(dir, "areas"));
     let mut text = |name: &str| -> Result<Option<String>, ImportError> {
-        find(dir, name).map(|p| read_noting(&p, name, &mut report)).transpose()
+        let found = find(dir, name);
+        read_files.extend(found.clone());
+        found.map(|p| read_noting(&p, name, &mut report)).transpose()
     };
     let history = text("history")?;
     let users = text("users.dat")?;
     let ftpusers = text("ftpusers")?;
     let wp_users = text("wp/wpages")?;
     let wp_bbs = text("wp/wpagebbs")?;
+    report.newest_file = newest(dir, &read_files);
 
     store.transaction(|tx| {
         for a in &listed {
@@ -314,6 +323,19 @@ pub fn import_jnos(dir: &Path, store: &mut Store, opts: &Options) -> Result<Repo
 
     report.areas = store.area_counts()?;
     Ok(report)
+}
+
+/// The most recently modified of `files`, named relative to `dir`.
+fn newest(dir: &Path, files: &[PathBuf]) -> Option<(String, jiff::Timestamp)> {
+    files
+        .iter()
+        .filter_map(|p| {
+            let modified = std::fs::metadata(p).ok()?.modified().ok()?;
+            let at = jiff::Timestamp::try_from(modified).ok()?;
+            let name = p.strip_prefix(dir).unwrap_or(p).to_string_lossy().replace('\\', "/");
+            Some((name, at))
+        })
+        .max_by_key(|(_, at)| *at)
 }
 
 /// Which message of which area file, for warnings.
@@ -539,11 +561,15 @@ fn stem(p: &Path) -> String {
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "Import from {}", self.source.display())?;
+        if let Some((name, at)) = &self.newest_file {
+            writeln!(f, "newest file   {name}, modified {}", at.strftime("%Y-%m-%d %H:%M:%S UTC"))?;
+        }
         writeln!(f)?;
-        writeln!(f, "  {:<12} {:>8} {:>6}  listed", "area", "messages", "held")?;
+        writeln!(f, "  {:<12} {:>8} {:>6}  {:<6}  last", "area", "messages", "held", "listed")?;
         for a in &self.areas {
             let listed = if a.listed { "yes" } else { "no" };
-            writeln!(f, "  {:<12} {:>8} {:>6}  {listed}", a.name, a.messages, a.held)?;
+            let last: String = a.last.as_deref().unwrap_or("-").chars().take(40).collect();
+            writeln!(f, "  {:<12} {:>8} {:>6}  {listed:<6}  {last}", a.name, a.messages, a.held)?;
         }
         writeln!(f)?;
         let join = |m: &BTreeMap<String, usize>| {
