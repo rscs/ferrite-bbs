@@ -788,12 +788,21 @@ pub struct Axip {
     pub maxframe: u8,
     #[serde(default = "default_paclen")]
     pub paclen: usize,
-    /// AX.25 retransmission timer, milliseconds (JNOS `ax25 irtt`).
+    /// AX.25 retransmission timer to start with, milliseconds (JNOS `ax25
+    /// irtt`). It adapts to the measured round trip, between 1 and 30 s.
     #[serde(default = "default_t1_ms")]
     pub t1_ms: u64,
     /// AX.25 retries before the link is given up (JNOS `ax25 retries`).
     #[serde(default = "default_ax25_retries")]
     pub retries: u32,
+    /// Idle link check, seconds (AX.25 T3): with nothing outstanding, the
+    /// neighbor is polled this often, so a vanished one is noticed.
+    #[serde(default = "default_t3_s")]
+    pub t3_s: u64,
+}
+
+fn default_t3_s() -> u64 {
+    180
 }
 
 fn default_t1_ms() -> u64 {

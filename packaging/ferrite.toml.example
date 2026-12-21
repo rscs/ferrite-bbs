@@ -175,12 +175,15 @@ guest_login = true
 # [[axip]]
 # name = "TO-Q2XYZ"
 # kind = "ip"
-# peer = "44.0.0.1"
-# source = "44.0.0.2"          # the address the partner's AXIP points at
+# peer = "192.0.2.1"
+# source = "192.0.2.2"          # the address the partner's AXIP points at
 # neighbor = "Q2XYZ-7"
 # neighbor_alias = "QXYZ"
-# maxframe = 4
+# maxframe = 4                 # keep 4 or less over the internet: frames get reordered
 # paclen = 256
+# t1_ms = 4000                  # starting T1; it adapts to the round trip (1 to 30 s)
+# retries = 10
+# t3_s = 180                    # idle link check
 
 [wp]
 # White Pages: our registered users go to these BBSs every update_hours.

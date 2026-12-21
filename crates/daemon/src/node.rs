@@ -240,6 +240,7 @@ pub async fn start(
                 paclen: p.paclen.max(32),
                 t1: Duration::from_millis(p.t1_ms.max(100)),
                 n2: p.retries.max(1),
+                t3: Duration::from_secs(p.t3_s.max(10)),
             },
         );
         let alias = p.neighbor_alias.clone().unwrap_or_default();

@@ -8,12 +8,15 @@
 //! Follows the SDL of the AX.25 v2.2 specification (TAPR, July 1998, Appendix
 //! C4) for states 0 to 4: disconnected, awaiting connection, awaiting release,
 //! connected, and timer recovery. When T1 runs out, the link asks (RR, P set)
-//! and resends from the N(R) of the answer; after N2 tries it sends DM.
+//! and resends from the N(R) of the answer; after N2 tries it sends DM. T1
+//! adapts to the measured round trip and backs off on each retry; T3 polls an
+//! idle link. TEST is echoed in any state.
 //!
-//! Left out, on purpose or for now: modulo 128, SABME (refused with DM), XID,
-//! SREJ, and segmenting (v2.2 only, and JNOS runs v2.0); T2 delayed
-//! acknowledgement (each in-sequence frame gets an RR at once); T3 idle polling;
-//! an adaptive T1 (fixed); our own busy condition (RNR). Where the SDL
+//! This is a v2.0 station, which is what any v2.2 peer can fall back to:
+//! SABME is refused with DM (the peer then sends SABM), and XID gets FRMR (the
+//! peer then uses v2.0 defaults, section 6.3.2). So modulo 128, SREJ, and
+//! segmenting never come up. Also left out: T2 delayed acknowledgement (each
+//! in-sequence frame gets an RR at once), and our own busy condition (RNR). Where the SDL
 //! re-establishes the link (FRMR, DM, an unexpected UA, an N(R) out of range),
 //! this link disconnects, or ignores the frame, and leaves recovery to the layer
 //! above. Over AXIP, a stale or reordered frame is the likely cause.
@@ -43,6 +46,10 @@ use crate::frame::{Address, Control, Frame, Supervisory, Unnumbered};
 /// enough for a frame that's only late within a burst, well under a round trip.
 pub const REJ_HOLD: Duration = Duration::from_millis(100);
 
+/// Bounds on the adaptive T1.
+pub const T1_MIN: Duration = Duration::from_secs(1);
+pub const T1_MAX: Duration = Duration::from_secs(30);
+
 /// Link parameters.
 #[derive(Debug, Clone, Copy)]
 pub struct Params {
@@ -50,15 +57,25 @@ pub struct Params {
     pub window: u8,
     /// Largest info field per I frame (`paclen`).
     pub paclen: usize,
-    /// Retransmission timer.
+    /// The starting retransmission timer. It adapts to the measured round
+    /// trip from there (SDL "select T1 value").
     pub t1: Duration,
     /// Retries before giving up.
     pub n2: u32,
+    /// Idle link check: with nothing outstanding, poll the peer this often
+    /// (T3), so a vanished peer is noticed.
+    pub t3: Duration,
 }
 
 impl Default for Params {
     fn default() -> Self {
-        Self { window: 4, paclen: 256, t1: Duration::from_secs(4), n2: 10 }
+        Self {
+            window: 4,
+            paclen: 256,
+            t1: Duration::from_secs(4),
+            n2: 10,
+            t3: Duration::from_secs(180),
+        }
     }
 }
 
@@ -102,6 +119,13 @@ pub struct Link {
     /// Waiting for window space: (pid, data).
     pending: VecDeque<(u8, Vec<u8>)>,
     t1_deadline: Option<Instant>,
+    /// When T1 was last started, to measure the round trip.
+    t1_started: Option<Instant>,
+    /// Smoothed round trip, and the T1 it gives (SDL SRT and T1V).
+    srt: Duration,
+    t1v: Duration,
+    /// When the link last showed signs of life, for T3.
+    last_heard: Option<Instant>,
     /// T1 expiries in a row: the SDL's RC.
     retries: u32,
     /// A REJ is outstanding (the reject exception).
@@ -135,6 +159,10 @@ impl Link {
             unacked: VecDeque::new(),
             pending: VecDeque::new(),
             t1_deadline: None,
+            t1_started: None,
+            srt: params.t1 / 2,
+            t1v: params.t1,
+            last_heard: None,
             retries: 0,
             rej_sent: false,
             rej_deadline: None,
@@ -151,10 +179,41 @@ impl Link {
 
     /// When `tick` next needs calling, if a timer is running.
     pub fn next_deadline(&self) -> Option<Instant> {
-        match (self.t1_deadline, self.rej_deadline) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+        [self.t1_deadline, self.rej_deadline, self.t3_deadline()].into_iter().flatten().min()
+    }
+
+    /// T3 runs when the link is up and T1 isn't.
+    fn t3_deadline(&self) -> Option<Instant> {
+        (self.state == State::Connected && self.t1_deadline.is_none())
+            .then(|| self.last_heard.map(|t| t + self.params.t3))
+            .flatten()
+    }
+
+    /// The current T1, for status displays.
+    pub fn t1(&self) -> Duration {
+        self.t1v
+    }
+
+    fn start_t1(&mut self, now: Instant) {
+        self.t1_started = Some(now);
+        self.t1_deadline = Some(now + self.t1v);
+    }
+
+    /// Stops T1. If nothing had to be resent, the time it ran is a round-trip
+    /// sample: SRT moves an eighth of the way toward it, and T1 becomes twice
+    /// SRT (SDL "select T1 value"; Karn's rule, no samples after a retry).
+    fn stop_t1(&mut self, now: Instant) {
+        if self.t1_deadline.is_some()
+            && self.retries == 0
+            && let Some(started) = self.t1_started
+        {
+            let sample = now.saturating_duration_since(started);
+            self.srt = (self.srt * 7 + sample) / 8;
+            self.t1v = (self.srt * 2).clamp(T1_MIN, T1_MAX);
         }
+        self.t1_deadline = None;
+        self.t1_started = None;
+        self.last_heard = Some(now);
     }
 
     fn frame(&self, command: bool, control: Control, pid: Option<u8>, info: Vec<u8>) -> Frame {
@@ -230,7 +289,7 @@ impl Link {
     pub fn connect(&mut self, now: Instant) -> Vec<Event> {
         self.reset();
         self.state = State::AwaitingConnection;
-        self.t1_deadline = Some(now + self.params.t1);
+        self.start_t1(now);
         vec![self.u(true, Unnumbered::Sabm, true)]
     }
 
@@ -242,7 +301,7 @@ impl Link {
         self.state = State::AwaitingRelease;
         self.retries = 0;
         self.rej_deadline = None;
-        self.t1_deadline = Some(now + self.params.t1);
+        self.start_t1(now);
         vec![self.u(true, Unnumbered::Disc, true)]
     }
 
@@ -284,7 +343,7 @@ impl Link {
             self.unacked.push_back((ns, pid, data));
             self.vs = (self.vs + 1) & 7;
             if self.t1_deadline.is_none() {
-                self.t1_deadline = Some(now + self.params.t1);
+                self.start_t1(now);
             }
         }
         out
@@ -306,19 +365,40 @@ impl Link {
         if self.state == State::Connected {
             self.retries = 0;
             // While the peer is busy, T1 keeps running so it gets polled.
-            self.t1_deadline = if self.unacked.is_empty() && !self.peer_busy {
-                None
+            if self.unacked.is_empty() && !self.peer_busy {
+                self.stop_t1(now);
             } else {
-                Some(now + self.params.t1)
-            };
+                self.start_t1(now);
+            }
         }
     }
 
     /// Handles a received frame addressed to this link.
     pub fn receive(&mut self, f: &Frame, now: Instant) -> Vec<Event> {
         let mut out = Vec::new();
+        self.last_heard = Some(now);
         let up = matches!(self.state, State::Connected | State::TimerRecovery);
         match (self.state, f.control) {
+            // TEST: echo the information field (4.3.3.8), in any state.
+            (_, Control::U { kind: Unnumbered::Test, pf }) if f.command => {
+                out.push(Event::Transmit(self.frame(
+                    false,
+                    Control::U { kind: Unnumbered::Test, pf },
+                    None,
+                    f.info.clone(),
+                )));
+            }
+            // XID: this is a v2.0 station, which answers FRMR; the v2.2 peer
+            // then uses v2.0 defaults (6.3.2). An XID reply would claim v2.2,
+            // and the SABME that followed would be refused.
+            (_, Control::U { kind: Unnumbered::Xid, pf }) if f.command => {
+                out.push(Event::Transmit(self.frame(
+                    false,
+                    Control::U { kind: Unnumbered::Frmr, pf },
+                    None,
+                    self.frmr_info(f, 0x01),
+                )));
+            }
             // While releasing, a new connection waits (SDL C4.3).
             (State::AwaitingRelease, Control::U { kind: Unnumbered::Sabm, pf }) => {
                 out.push(self.u(false, Unnumbered::Dm, pf));
@@ -339,8 +419,8 @@ impl Link {
                 out.extend(self.pump(now));
             }
             (State::AwaitingConnection, Control::U { kind: Unnumbered::Ua, pf: true }) => {
+                self.stop_t1(now);
                 self.state = State::Connected;
-                self.t1_deadline = None;
                 self.retries = 0;
                 out.push(Event::Connected);
                 out.extend(self.pump(now));
@@ -396,14 +476,14 @@ impl Link {
                 if enquiry_answered {
                     // The answer to our enquiry says where the peer is: resend
                     // from there, and carry on (SDL C4.5).
+                    self.stop_t1(now);
                     self.state = State::Connected;
                     self.retries = 0;
-                    self.t1_deadline = None;
                     if !self.peer_busy {
                         out.extend(self.retransmit(now));
                     }
                     if self.t1_deadline.is_none() && self.peer_busy {
-                        self.t1_deadline = Some(now + self.params.t1);
+                        self.start_t1(now);
                     }
                 } else if kind == Supervisory::Rej {
                     out.extend(self.retransmit(now));
@@ -426,6 +506,14 @@ impl Link {
             _ => {}
         }
         out
+    }
+
+    /// The FRMR information field (AX.25 v2.0, after HDLC): the rejected
+    /// control field; V(R), whether it was a response, and V(S); then the
+    /// reason bits (W = 0x01: control field invalid or not implemented).
+    fn frmr_info(&self, f: &Frame, why: u8) -> Vec<u8> {
+        let control = f.control.encode();
+        vec![control, (self.vr << 5) | (u8::from(!f.command) << 4) | (self.vs << 1), why]
     }
 
     fn receive_i(&mut self, f: &Frame, ns: u8, poll: bool, now: Instant, out: &mut Vec<Event>) {
@@ -469,7 +557,7 @@ impl Link {
             out.push(Event::Transmit(self.frame(true, control, Some(*pid), data.clone())));
         }
         if !self.unacked.is_empty() {
-            self.t1_deadline = Some(now + self.params.t1);
+            self.start_t1(now);
         }
         out
     }
@@ -484,6 +572,14 @@ impl Link {
                 self.rej_sent = true;
                 out.push(self.s(false, Supervisory::Rej, false));
             }
+        }
+        if self.t3_deadline().is_some_and(|d| now >= d) {
+            // Idle too long: make sure the peer is still there (SDL C4.4).
+            self.state = State::TimerRecovery;
+            self.retries = 1;
+            self.start_t1(now);
+            out.push(self.s(true, Supervisory::Rr, true));
+            return out;
         }
         match self.t1_deadline {
             Some(d) if now >= d => {}
@@ -508,7 +604,10 @@ impl Link {
             }
             return out;
         }
-        self.t1_deadline = Some(now + self.params.t1);
+        // Back off: T1 = 2^(RC+1) x SRT (SDL "select T1 value").
+        let factor = 1u32 << (self.retries + 1).min(16);
+        self.t1v = self.srt.saturating_mul(factor).clamp(T1_MIN, T1_MAX);
+        self.start_t1(now);
         match self.state {
             State::AwaitingConnection => out.push(self.u(true, Unnumbered::Sabm, true)),
             State::AwaitingRelease => out.push(self.u(true, Unnumbered::Disc, true)),
@@ -519,7 +618,7 @@ impl Link {
                 self.state = State::TimerRecovery;
                 out.push(self.s(true, Supervisory::Rr, true));
             }
-            _ => self.t1_deadline = None,
+            _ => self.stop_t1(now),
         }
         out
     }
@@ -533,7 +632,13 @@ mod tests {
     fn pair() -> (Link, Link) {
         let a = Address::parse("Q1ABC").unwrap();
         let b = Address::parse("Q2XYZ-7").unwrap();
-        let p = Params { window: 3, paclen: 4, t1: Duration::from_secs(2), n2: 3 };
+        let p = Params {
+            window: 3,
+            paclen: 4,
+            t1: Duration::from_secs(2),
+            n2: 3,
+            t3: Duration::from_secs(60),
+        };
         (Link::new(a.clone(), b.clone(), p), Link::new(b, a, p))
     }
 
@@ -596,7 +701,8 @@ mod tests {
         let (_, got_b, _) = run(&mut a, &mut b, evs, now, &mut |_| false);
         assert_eq!(got_b, b"Hello, world! This spans frames.");
         assert_eq!(a.backlog(), 0);
-        assert!(a.next_deadline().is_none(), "all acknowledged");
+        // All acknowledged: only the idle check (T3) is left.
+        assert_eq!(a.next_deadline(), Some(now + Duration::from_secs(60)));
 
         let evs = a.disconnect(now);
         let (_, _, seen) = run(&mut a, &mut b, evs, now, &mut |_| false);
@@ -695,7 +801,7 @@ mod tests {
             seen.extend(kinds(&b.receive(&i_frame(&b, ns, d.as_bytes()), now)));
         }
         assert_eq!(seen, ["data a", "Rr 1", "data b", "data c", "Rr 3", "data d", "Rr 4"]);
-        assert_eq!(b.next_deadline(), None, "no REJ pending");
+        assert_eq!(b.next_deadline(), Some(now + Duration::from_secs(60)), "only T3");
         assert!(kinds(&b.tick(now + REJ_HOLD * 2)).is_empty());
     }
 
@@ -821,12 +927,11 @@ mod tests {
 
     #[test]
     fn no_answer_to_enquiries_ends_with_dm() {
-        let (mut a, _, mut now) = connected();
+        let (mut a, _, now) = connected();
         a.send(PID_NONE, b"x", now);
         let mut last = Vec::new();
-        for _ in 0..4 {
-            now += Duration::from_secs(3);
-            last = a.tick(now);
+        while let Some(d) = a.next_deadline() {
+            last = a.tick(d);
         }
         assert!(matches!(
             frames(&last)[..],
@@ -892,18 +997,104 @@ mod tests {
         assert_eq!(a.state(), State::AwaitingConnection);
     }
 
+    fn from_peer(link: &Link, command: bool, control: Control, info: &[u8]) -> Frame {
+        Frame {
+            dest: link.local.clone(),
+            source: link.remote.clone(),
+            digis: vec![],
+            command,
+            control,
+            pid: None,
+            info: info.to_vec(),
+        }
+    }
+
+    /// T1 follows the measured round trip: SRT moves an eighth of the way
+    /// toward each sample, and T1 is twice SRT, within its bounds.
+    #[test]
+    fn t1_adapts_to_the_round_trip() {
+        let (mut a, _, mut now) = connected();
+        let before = a.t1();
+        for _ in 0..30 {
+            a.send(PID_NONE, b"x", now);
+            now += Duration::from_millis(300);
+            let rr = Control::S { kind: Supervisory::Rr, nr: a.vs, pf: false };
+            a.receive(&from_peer(&a, false, rr, b""), now);
+        }
+        assert!(a.t1() < before, "{:?} then {:?}", before, a.t1());
+        assert_eq!(a.t1(), T1_MIN, "a 300 ms round trip gives the 1 s floor");
+        // A slow answer pulls it back up.
+        for _ in 0..30 {
+            a.send(PID_NONE, b"x", now);
+            now += Duration::from_secs(5);
+            let rr = Control::S { kind: Supervisory::Rr, nr: a.vs, pf: false };
+            a.receive(&from_peer(&a, false, rr, b""), now);
+        }
+        assert!(a.t1() > Duration::from_secs(9), "{:?}", a.t1());
+    }
+
+    /// An idle link is checked every T3: RR with P set, and an answer puts it
+    /// back to normal; no answer ends it.
+    #[test]
+    fn an_idle_link_is_polled_every_t3() {
+        let (mut a, _, now) = connected();
+        let t3 = now + Duration::from_secs(60);
+        assert_eq!(a.next_deadline(), Some(t3));
+        let f = frames(&a.tick(t3));
+        assert!(f[0].command);
+        assert!(matches!(f[0].control, Control::S { kind: Supervisory::Rr, pf: true, .. }));
+        assert_eq!(a.state(), State::TimerRecovery);
+        let answer = Control::S { kind: Supervisory::Rr, nr: 0, pf: true };
+        a.receive(&from_peer(&a, false, answer, b""), t3);
+        assert_eq!(a.state(), State::Connected);
+        assert_eq!(a.next_deadline(), Some(t3 + Duration::from_secs(60)));
+        // Hearing from the peer pushes the check back.
+        let later = t3 + Duration::from_secs(30);
+        let poll = Control::S { kind: Supervisory::Rr, nr: 0, pf: true };
+        a.receive(&from_peer(&a, true, poll, b""), later);
+        assert_eq!(a.next_deadline(), Some(later + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn test_is_echoed_and_xid_gets_frmr() {
+        let (mut a, _) = pair();
+        let now = Instant::now();
+        let test = Control::U { kind: Unnumbered::Test, pf: true };
+        let f = frames(&a.receive(&from_peer(&a, true, test, b"ping"), now));
+        assert_eq!(f.len(), 1);
+        assert!(!f[0].command);
+        assert_eq!(f[0].control, Control::U { kind: Unnumbered::Test, pf: true });
+        assert_eq!(f[0].info, b"ping");
+        assert_eq!(a.state(), State::Disconnected, "TEST changes nothing");
+
+        let xid = Control::U { kind: Unnumbered::Xid, pf: true };
+        let f = frames(&a.receive(&from_peer(&a, true, xid, &[0x82, 0x80, 0, 0]), now));
+        assert_eq!(f[0].control, Control::U { kind: Unnumbered::Frmr, pf: true });
+        assert_eq!(f[0].info, [0xbf, 0x00, 0x01], "XID's control field, V(R)/V(S) 0, W");
+        // Responses are not answered.
+        let reply = Control::U { kind: Unnumbered::Test, pf: false };
+        assert!(frames(&a.receive(&from_peer(&a, false, reply, b"x"), now)).is_empty());
+    }
+
     #[test]
     fn no_answer_gives_up_after_n2() {
         let (mut a, _) = pair();
-        let mut now = Instant::now();
-        a.connect(now);
-        let mut last = Vec::new();
-        for _ in 0..4 {
-            now += Duration::from_secs(3);
-            last = a.tick(now);
+        let now = Instant::now();
+        let mut sabms = frames(&a.connect(now)).len();
+        let (mut last, mut waits) = (Vec::new(), Vec::new());
+        let mut at = now;
+        while let Some(d) = a.next_deadline() {
+            waits.push(d - at);
+            at = d;
+            last = a.tick(d);
+            sabms += frames(&last).len();
         }
         assert_eq!(last, vec![Event::Disconnected("no answer")]);
         assert_eq!(a.state(), State::Disconnected);
+        assert_eq!(sabms, 4, "the first and N2 (3) more");
+        // T1 backs off: 2 s, then 2^(RC+1) x SRT (SRT starts at 1 s).
+        let secs: Vec<u64> = waits.iter().map(Duration::as_secs).collect();
+        assert_eq!(secs, [2, 4, 8, 16]);
     }
 
     #[test]
