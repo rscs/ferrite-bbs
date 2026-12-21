@@ -103,7 +103,7 @@ impl Conn {
     }
 
     async fn has_key(&self, user: &User, key: &PublicKey) -> bool {
-        let Ok(wanted) = key_line(key) else { return false };
+        let Ok(wanted) = ferrite_mailbox::auth::stored_ssh_key(key) else { return false };
         let id = user.id;
         match self.server.mailbox.store.call(move |s| s.ssh_keys(id)).await {
             Ok(Ok(keys)) => keys.contains(&wanted),
@@ -283,30 +283,6 @@ impl russh::server::Handler for Conn {
 }
 
 /// A public key in the stored form: `algorithm base64`, no comment.
-fn key_line(key: &PublicKey) -> Result<String, String> {
-    let mut k = key.clone();
-    k.set_comment("");
-    k.to_openssh().map(|s| s.trim().to_string()).map_err(|e| e.to_string())
-}
-
-/// Checks a key the user pasted (`ssh-ed25519 AAAA... comment`) and returns
-/// it in the stored form, with its SHA-256 fingerprint.
-pub fn parse_key(line: &str) -> Result<(String, String), String> {
-    let key = PublicKey::from_openssh(line.trim())
-        .map_err(|e| format!("not an OpenSSH public key: {e}"))?;
-    if key.algorithm() != russh::keys::Algorithm::Ed25519 {
-        return Err(format!("{} keys aren't supported here: use an Ed25519 key", key.algorithm()));
-    }
-    Ok((key_line(&key)?, key.fingerprint(HashAlg::Sha256).to_string()))
-}
-
-/// The SHA-256 fingerprint of a stored key, for listings.
-pub fn fingerprint(stored: &str) -> String {
-    PublicKey::from_openssh(stored)
-        .map(|k| k.fingerprint(HashAlg::Sha256).to_string())
-        .unwrap_or_else(|_| "(unreadable key)".into())
-}
-
 /// Loads the host key, or makes one (Ed25519) and saves it, readable only by
 /// the owner.
 pub fn host_key(path: &Path) -> io::Result<PrivateKey> {
@@ -359,11 +335,12 @@ mod tests {
         let again = host_key(&path).unwrap();
         assert_eq!(made.public_key(), again.public_key(), "kept and reloaded");
         let line = made.public_key().to_openssh().unwrap();
-        let (stored, fp) = parse_key(&format!("{line} someone@example.org")).unwrap();
+        let (stored, fp) =
+            ferrite_mailbox::auth::parse_ssh_key(&format!("{line} someone@example.org")).unwrap();
         assert!(stored.starts_with("ssh-ed25519 ") && !stored.contains("example.org"), "{stored}");
         assert!(fp.starts_with("SHA256:"));
-        assert_eq!(fingerprint(&stored), fp);
-        assert!(parse_key("ssh-ed25519 notbase64").is_err());
+        assert_eq!(ferrite_mailbox::auth::ssh_fingerprint(&stored), fp);
+        assert!(ferrite_mailbox::auth::parse_ssh_key("ssh-ed25519 notbase64").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

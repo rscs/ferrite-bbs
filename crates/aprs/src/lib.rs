@@ -5,92 +5,15 @@
 //! reports, position ambiguity) and the APRS-IS documentation (login line,
 //! `TCPIP*` path, `#` server comments).
 
-use std::path::PathBuf;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
-/// The `[aprs]` config section.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Config {
-    /// `host:port` of an APRS-IS server. Empty disables the client.
-    #[serde(default)]
-    pub server: Option<String>,
-    /// The login callsign with SSID, e.g. `Q1ABC-4`. Defaults to the station's.
-    #[serde(default)]
-    pub callsign: Option<String>,
-    /// Server-side filter, e.g. `r/41.05/-73.80/50`.
-    #[serde(default)]
-    pub filter: Option<String>,
-    #[serde(default)]
-    pub beacon: Beacon,
-    /// Where to log received packets. Rotated at `log_max_bytes`.
-    #[serde(default)]
-    pub log: Option<PathBuf>,
-    #[serde(default = "default_log_max")]
-    pub log_max_bytes: u64,
-}
-
-fn default_log_max() -> u64 {
-    5 * 1024 * 1024
-}
-
-/// Position and status beacons.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Beacon {
-    /// Minutes between beacons. 0 turns beacons off.
-    #[serde(default = "default_interval")]
-    pub interval_minutes: u64,
-    /// Latitude and longitude in decimal degrees (north and east positive).
-    #[serde(default)]
-    pub latitude: Option<f64>,
-    #[serde(default)]
-    pub longitude: Option<f64>,
-    /// Position ambiguity, 0 to 4: how many trailing digits to blank.
-    #[serde(default)]
-    pub ambiguity: u8,
-    /// Symbol table (`/` or `\`) and symbol code. `/B` is a BBS.
-    #[serde(default = "default_symbol")]
-    pub symbol: String,
-    /// Text after the position.
-    #[serde(default)]
-    pub comment: Option<String>,
-    /// A ready-made position, e.g. `4103.  N/07348.  WB`, used instead of
-    /// latitude/longitude (JNOS's `aprs bc pos` form).
-    #[serde(default)]
-    pub position: Option<String>,
-    /// A status report, sent with each beacon.
-    #[serde(default)]
-    pub status: Option<String>,
-}
-
-impl Default for Beacon {
-    fn default() -> Self {
-        Self {
-            interval_minutes: default_interval(),
-            latitude: None,
-            longitude: None,
-            ambiguity: 0,
-            symbol: default_symbol(),
-            comment: None,
-            position: None,
-            status: None,
-        }
-    }
-}
-
-fn default_interval() -> u64 {
-    10
-}
-
-fn default_symbol() -> String {
-    "/B".into()
-}
+/// The `[aprs]` settings live in `ferrite-config` with the rest of the
+/// configuration.
+pub use ferrite_config::{Aprs as Config, AprsBeacon as Beacon};
 
 /// The software's tocall: APZ is the range for experimental software.
 pub const TOCALL: &str = "APZFER";

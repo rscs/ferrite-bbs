@@ -699,6 +699,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 name = "ferrite-aprs"
 version = "0.1.0"
 dependencies = [
+ "ferrite-config",
  "serde",
  "tempfile",
  "tokio",
@@ -725,7 +726,6 @@ dependencies = [
 name = "ferrite-config"
 version = "0.1.0"
 dependencies = [
- "ferrite-aprs",
  "ferrite-core",
  "serde",
  "tempfile",
@@ -853,6 +853,7 @@ dependencies = [
  "ferrite-routing",
  "ferrite-store",
  "jiff",
+ "ssh-key",
  "thiserror",
  "tokio",
  "tracing",
@@ -967,7 +968,6 @@ dependencies = [
  "ferrite-config",
  "ferrite-core",
  "ferrite-mailbox",
- "ferrite-ssh",
  "ferrite-store",
  "ferrite-tls",
  "getrandom 0.4.4",

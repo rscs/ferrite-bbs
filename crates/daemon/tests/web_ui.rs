@@ -171,7 +171,7 @@ async fn user_and_sysop_pages() {
     .public_key()
     .to_openssh()
     .unwrap();
-    let (_, fingerprint) = ferrite_ssh::parse_key(&public).unwrap();
+    let (_, fingerprint) = ferrite_mailbox::auth::parse_ssh_key(&public).unwrap();
     let encoded: String = format!("{public} me@example.org")
         .bytes()
         .map(|b| match b {

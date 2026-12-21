@@ -30,7 +30,8 @@ impl client::Handler for Client {
 /// Q3DEF with a password and the public half of `user_key`.
 async fn server(user_key: &PrivateKey) -> SocketAddr {
     let mut store = Store::open_in_memory().unwrap();
-    let (stored, _) = ferrite_ssh::parse_key(&user_key.public_key().to_openssh().unwrap()).unwrap();
+    let (stored, _) =
+        ferrite_mailbox::auth::parse_ssh_key(&user_key.public_key().to_openssh().unwrap()).unwrap();
     store
         .transaction(|tx| {
             let id = tx.upsert_user(&UserRecord { login: "Q3DEF".into(), ..Default::default() })?;

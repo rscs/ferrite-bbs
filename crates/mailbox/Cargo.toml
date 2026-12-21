@@ -16,6 +16,8 @@ ferrite-routing.workspace = true
 ferrite-convers.workspace = true
 tokio = { version = "1.55.0", features = ["io-util", "net", "time", "sync", "macros", "rt"] }
 thiserror = "2.0.21"
+# Parsing users' SSH public keys; the same version russh uses.
+ssh-key = { version = "0.7.1", default-features = false, features = ["std", "sha2"] }
 tracing = "0.1.45"
 jiff = "1.1.1"
 

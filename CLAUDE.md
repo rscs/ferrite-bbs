@@ -33,6 +33,17 @@ Cargo workspace; crates live in `crates/`:
 | `import` | `ferrite-import` | JNOS importer (areas, history, users.dat, WP) with a byte-for-byte check of every area file. |
 | `daemon` | `ferrite-daemon` | Binary `ferrite-bbs`: `run`, `check-config`, `status`, `import-jnos`, `translate-jnos`, `convert-jnos-config`, `route simulate`, `user` (and `user key`), `forward kick`, `nodes broadcast`; the telnet listener; logging; admin socket or pipe; listener registry. |
 
+Layers, each depending only on the ones above it:
+1. `core`, `store`, `tls`, `ax25`
+2. `config` (needs only `core`), `routing`, `convers`, `import`, `axip`, `netrom`
+3. `mailbox`, and services that need only config (`aprs`)
+4. front ends: `telnet`, `ssh`, `smtp`, `pop3`, `imap`, `nntp`, `web`, `irc`, `fwd`
+5. `daemon`, the only crate that knows them all
+
+Front ends never depend on each other (test-only dependencies are fine).
+Shared account logic, such as passwords and SSH keys, lives in
+`mailbox::auth`.
+
 `packaging/` holds the example config and the systemd unit. The production target is
 Fedora x86-64 under systemd, running as an unprivileged user with
 `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW`.

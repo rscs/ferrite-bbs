@@ -72,7 +72,8 @@ pub fn set_roles(db: &Path, call: &str, roles: &str) -> anyhow::Result<()> {
 
 pub fn key_add(db: &Path, call: &str, key: &str) -> anyhow::Result<()> {
     let login = login(call)?;
-    let (stored, fingerprint) = ferrite_ssh::parse_key(key).map_err(|e| anyhow::anyhow!(e))?;
+    let (stored, fingerprint) =
+        ferrite_mailbox::auth::parse_ssh_key(key).map_err(|e| anyhow::anyhow!(e))?;
     let mut store = Store::open(db)?;
     let Some(user) = store.user_by_login(&login)? else { bail!("no such user {login}") };
     store.transaction(|tx| tx.add_ssh_key(user.id, &stored))?;
@@ -89,7 +90,11 @@ pub fn key_list(db: &Path, call: &str) -> anyhow::Result<()> {
         println!("{login} has no SSH keys");
     }
     for k in keys {
-        println!("{}  {}", ferrite_ssh::fingerprint(&k), k.split(' ').next().unwrap_or(""));
+        println!(
+            "{}  {}",
+            ferrite_mailbox::auth::ssh_fingerprint(&k),
+            k.split(' ').next().unwrap_or("")
+        );
     }
     Ok(())
 }
@@ -99,17 +104,18 @@ pub fn key_remove(db: &Path, call: &str, key: &str) -> anyhow::Result<()> {
     let login = login(call)?;
     let mut store = Store::open(db)?;
     let Some(user) = store.user_by_login(&login)? else { bail!("no such user {login}") };
-    let wanted = match ferrite_ssh::parse_key(key) {
+    let wanted = match ferrite_mailbox::auth::parse_ssh_key(key) {
         Ok((stored, _)) => Some(stored),
-        Err(_) => {
-            store.ssh_keys(user.id)?.into_iter().find(|k| ferrite_ssh::fingerprint(k) == key.trim())
-        }
+        Err(_) => store
+            .ssh_keys(user.id)?
+            .into_iter()
+            .find(|k| ferrite_mailbox::auth::ssh_fingerprint(k) == key.trim()),
     };
     let Some(wanted) = wanted else { bail!("{login} has no such key") };
     if !store.transaction(|tx| tx.remove_ssh_key(user.id, &wanted))? {
         bail!("{login} has no such key");
     }
-    println!("{login}: removed {}", ferrite_ssh::fingerprint(&wanted));
+    println!("{login}: removed {}", ferrite_mailbox::auth::ssh_fingerprint(&wanted));
     Ok(())
 }
 

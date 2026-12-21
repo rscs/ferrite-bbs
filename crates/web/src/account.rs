@@ -83,7 +83,7 @@ pub(crate) async fn settings(
     } else {
         body.push_str("<table><tr><th>Fingerprint</th><th></th></tr>");
         for k in &keys {
-            let fp = ferrite_ssh::fingerprint(k);
+            let fp = ferrite_mailbox::auth::ssh_fingerprint(k);
             let _ = write!(
                 body,
                 "<tr><td><code>{}</code></td><td><form method=\"post\" action=\"/settings/keys/remove\">\
@@ -179,7 +179,7 @@ pub(crate) async fn key_add(
     Form(f): Form<KeyForm>,
 ) -> Response {
     let Some(me) = web.session(&headers) else { return Redirect::to("/").into_response() };
-    let Ok((stored, fp)) = ferrite_ssh::parse_key(&f.key) else {
+    let Ok((stored, fp)) = ferrite_mailbox::auth::parse_ssh_key(&f.key) else {
         return Redirect::to("/settings?done=key-bad").into_response();
     };
     let id = me.user_id;

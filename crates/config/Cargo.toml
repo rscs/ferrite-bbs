@@ -9,7 +9,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-ferrite-aprs.workspace = true
 ferrite-core.workspace = true
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
