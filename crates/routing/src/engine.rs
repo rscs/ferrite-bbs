@@ -120,6 +120,7 @@ struct Fields {
     host: String,
     zip: String,
     state: String,
+    country: String,
 }
 
 #[derive(Debug)]
@@ -317,7 +318,11 @@ impl Router {
             && field_ok(&rule.designator, &f.designator)
             && field_ok(&rule.host, &f.host)
             && field_ok(&rule.zip, &f.zip)
-            && field_ok(&rule.state, &f.state))
+            && field_ok(&rule.state, &f.state)
+            // A country rule is for foreign traffic only: domestic has none,
+            // and `*` would otherwise match the empty value.
+            && (rule.country.is_none() || !f.country.is_empty())
+            && field_ok(&rule.country, &f.country))
         .then_some(caps)
     }
 
@@ -545,12 +550,13 @@ impl Router {
                 Class::Internet,
                 Fields { user: user.clone(), host: domain.clone(), ..Default::default() },
             ),
-            Address::Nts { zip, state } => Located::Is(
+            Address::Nts { zip, state, country } => Located::Is(
                 Class::Nts,
                 Fields {
                     user: zip.clone(),
                     zip: zip.clone(),
                     state: state.clone().unwrap_or_default(),
+                    country: country.clone().unwrap_or_default(),
                     ..Default::default()
                 },
             ),
@@ -581,7 +587,7 @@ fn base_call(s: &str) -> String {
     s.split('-').next().unwrap_or(s).to_ascii_lowercase()
 }
 
-/// `$category`, `$designator`, `$user`, `$host`, `$zip`, `$state`, then `$1`..`$9`.
+/// `$category`, `$designator`, `$user`, `$host`, `$zip`, `$state`, `$country`, then `$1`..`$9`.
 fn expand(template: &str, caps: &[String], f: &Fields) -> String {
     let named = template
         .replace("$category", &f.category)
@@ -589,7 +595,8 @@ fn expand(template: &str, caps: &[String], f: &Fields) -> String {
         .replace("$user", &f.user)
         .replace("$host", &f.host)
         .replace("$zip", &f.zip)
-        .replace("$state", &f.state);
+        .replace("$state", &f.state)
+        .replace("$country", &f.country);
     glob::substitute(&named, caps)
 }
 
@@ -609,9 +616,11 @@ fn describe(a: &Address) -> String {
         Address::Bare { user, bbs } => {
             format!("bare, user={user}, bbs={}", bbs.as_deref().unwrap_or("-"))
         }
-        Address::Nts { zip, state } => {
-            format!("nts, zip={zip}, state={}", state.as_deref().unwrap_or("-"))
-        }
+        Address::Nts { zip, state, country } => format!(
+            "nts, zip={zip}, state={}, country={}",
+            state.as_deref().unwrap_or("-"),
+            country.as_deref().unwrap_or("-")
+        ),
         Address::Internet { local, domain } => format!("internet, local={local}, domain={domain}"),
     }
 }

@@ -45,6 +45,14 @@ mod tests {
         deliver = ["q2xyz"]
 
         [[nts]]
+        zip = "crony"
+        deliver = ["cro"]
+
+        [[nts]]
+        country = "*"
+        deliver = ["intl"]
+
+        [[nts]]
         state = "ny"
         zip = "105*"
         deliver = ["nts"]
@@ -71,7 +79,7 @@ mod tests {
         let routes = Routes::parse("test", RULES).unwrap();
         let station = Station { callsign: "Q1ABC".parse().unwrap(), hosts: vec![] };
         let mut dir = Directory::default();
-        for a in ["tech", "all", "tcpip", "nts", "nts_log", "hold"] {
+        for a in ["tech", "all", "tcpip", "nts", "nts_log", "hold", "cro", "intl"] {
             dir.areas.insert(a.into());
         }
         dir.wp_users.insert("q3def".into(), "q4ghi".into());
@@ -143,6 +151,20 @@ mod tests {
         assert_eq!(filed(&r).0, vec!["nts".to_string(), "nts_log".to_string()]);
         let r = route("11201@ntsny", None, Some(T));
         assert_eq!(filed(&r), (vec![], vec!["Q2XYZ".into()]));
+    }
+
+    /// RRI's DTN addressing: certified radiograms to `CROxx@NTSxx` go to the
+    /// state's Certified Radio Operators, by the part before the `@`; foreign
+    /// traffic is `call@-xxx`. Ordinary ZIP traffic is untouched.
+    #[test]
+    fn certified_and_foreign_nts() {
+        assert_eq!(filed(&route("CRONY@NTSNY", None, Some(T))).0, ["cro"]);
+        assert_eq!(filed(&route("crony@ntsny", None, Some(P))).0, ["cro"], "even if sent as SP");
+        assert_eq!(filed(&route("Q5JKL@-DEU", None, Some(T))).0, ["intl"]);
+        assert_eq!(filed(&route("CRODEU@-DEU", None, Some(T))).0, ["intl"]);
+        // `country = "*"` doesn't catch domestic traffic.
+        assert_eq!(filed(&route("10591@ntsny", None, Some(T))).0, ["nts", "nts_log"]);
+        assert_eq!(filed(&route("11201@ntsny", None, Some(T))), (vec![], vec!["Q2XYZ".into()]));
     }
 
     #[test]

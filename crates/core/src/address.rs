@@ -10,18 +10,27 @@
 //!
 //! | Row | Condition                                                   | Result         |
 //! |-----|-------------------------------------------------------------|----------------|
-//! | 1   | host is `nts` + two letters, and type is T or user is digits | NTS            |
-//! | 2   | no `@`, type T                                              | NTS, no state  |
-//! | 3   | no `@`, type B                                              | Flood, no designator |
-//! | 4   | no `@`, type P or unknown                                   | Bare user      |
-//! | 5   | type B                                                      | Flood          |
-//! | 6   | dotted host with a `#region` component                      | Hierarchical   |
-//! | 7   | dotted host ending in a continent code (`noam`, `euro`)     | Hierarchical   |
-//! | 8   | dotted host ending in a country code + short continent (`ita.eu`) | Hierarchical |
-//! | 9   | dotted host ending in a packet country code                 | Hierarchical   |
-//! | 10  | any other dotted host                                       | Internet       |
-//! | 11  | undotted host is a callsign                                 | Bare `user@bbs` |
-//! | 12  | any other undotted host                                     | Flood          |
+//! | 1   | host is `nts` + two letters, and type is T, or user is digits or `cro` + the same two letters | NTS |
+//! | 2   | host is `-` + a two- or three-letter country (`-deu`)       | NTS, foreign   |
+//! | 3   | no `@`, type T                                              | NTS, no state  |
+//! | 4   | no `@`, type B                                              | Flood, no designator |
+//! | 5   | no `@`, type P or unknown                                   | Bare user      |
+//! | 6   | type B                                                      | Flood          |
+//! | 7   | dotted host with a `#region` component                      | Hierarchical   |
+//! | 8   | dotted host ending in a continent code (`noam`, `euro`)     | Hierarchical   |
+//! | 9   | dotted host ending in a country code + short continent (`ita.eu`) | Hierarchical |
+//! | 10  | dotted host ending in a packet country code                 | Hierarchical   |
+//! | 11  | any other dotted host                                       | Internet       |
+//! | 12  | undotted host is a callsign                                 | Bare `user@bbs` |
+//! | 13  | any other undotted host                                     | Flood          |
+//!
+//! Rows 1 and 2 follow the Digital Traffic Network's addressing (Radio Relay
+//! International, "Addressing Traffic to Certified Radio Operators", May
+//! 2024): `zip@NTSxx` where xx is a US state or Canadian province; `call@-xxx`
+//! abroad, where xxx is the three-letter ISO country code; and, for certified
+//! radiograms only (precedence C), `CROxx@NTSxx` or `CROxxx@-xxx`, which hubs
+//! route by the part before the `@` to the Certified Radio Operators for that
+//! state, province, or country.
 //!
 //! Row 8 exists because many BBSs end their hierarchy with a two-letter continent
 //! code (`eu`, `na`, `af`, `oc`, `sa`). Several of those are also DNS top-level
@@ -32,7 +41,7 @@
 //! as for SMTP). Bulletin designators (`ww`, `usa`, `noam`) contain no digit,
 //! while BBS callsigns always do. Real traffic needs this: the author's JNOS spool
 //! holds messages typed P but addressed to `all@usa` and `fbb@ww`, and those are
-//! bulletins. Only type B is trusted outright (row 5).
+//! bulletins. Only type B is trusted outright (row 6).
 //!
 //! Everything is normalized to lower case. The message store keeps the address
 //! exactly as received.
@@ -54,8 +63,11 @@ pub enum Address {
     /// Personal mail with no hierarchy: `user` or `user@bbs`. Routing completes it
     /// from the user table or White Pages before the hierarchical rules run.
     Bare { user: String, bbs: Option<String> },
-    /// An NTS radiogram, `zip@ntsXX`. `state` is the two letters after `nts`.
-    Nts { zip: String, state: Option<String> },
+    /// An NTS radiogram: `zip@ntsXX`, where `state` is the two letters after
+    /// `nts` (a state or province), or foreign, `call@-deu`, where `country`
+    /// is the letters after the dash and `zip` holds the call. A certified
+    /// radiogram's `CROxx` appears as the `zip`.
+    Nts { zip: String, state: Option<String>, country: Option<String> },
     /// An RFC 5322 address with a DNS domain.
     Internet { local: String, domain: String },
 }
@@ -78,8 +90,9 @@ impl fmt::Display for Address {
             }
             Self::Bare { user, bbs: None } => f.write_str(user),
             Self::Bare { user, bbs: Some(b) } => write!(f, "{user}@{b}"),
-            Self::Nts { zip, state: None } => f.write_str(zip),
-            Self::Nts { zip, state: Some(s) } => write!(f, "{zip}@nts{s}"),
+            Self::Nts { zip, country: Some(c), .. } => write!(f, "{zip}@-{c}"),
+            Self::Nts { zip, state: None, .. } => f.write_str(zip),
+            Self::Nts { zip, state: Some(s), .. } => write!(f, "{zip}@nts{s}"),
             Self::Internet { local, domain } => write!(f, "{local}@{domain}"),
         }
     }
@@ -90,6 +103,7 @@ impl fmt::Display for Address {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
     NtsHost,
+    NtsCountry,
     TrafficNoHost,
     BulletinNoHost,
     UserNoHost,
@@ -112,6 +126,7 @@ impl Rule {
     pub fn description(self) -> &'static str {
         match self {
             Self::NtsHost => "host is ntsXX",
+            Self::NtsCountry => "host is -country (foreign NTS)",
             Self::TrafficNoHost => "no host, type T",
             Self::BulletinNoHost => "no host, type B",
             Self::UserNoHost => "no host",
@@ -248,15 +263,25 @@ impl Classifier {
         let Some(host) = host else {
             // Rows 2 to 4.
             return Ok(match kind {
-                Some(MessageType::Traffic) => {
-                    done(Address::Nts { zip: user, state: None }, Rule::TrafficNoHost)
-                }
+                Some(MessageType::Traffic) => done(
+                    Address::Nts { zip: user, state: None, country: None },
+                    Rule::TrafficNoHost,
+                ),
                 Some(MessageType::Bulletin) => {
                     done(Address::Flood { category: user, designator: None }, Rule::BulletinNoHost)
                 }
                 _ => done(Address::Bare { user, bbs: None }, Rule::UserNoHost),
             });
         };
+
+        // Row 2. A foreign NTS destination, `call@-deu`. Nothing else uses a
+        // host starting with a dash, whatever the message type.
+        if let Some(country) = nts_country(host) {
+            return Ok(done(
+                Address::Nts { zip: user, state: None, country: Some(country) },
+                Rule::NtsCountry,
+            ));
+        }
 
         let components: Vec<&str> = host.split('.').collect();
         if components.iter().any(|c| c.is_empty()) {
@@ -265,9 +290,14 @@ impl Classifier {
 
         // Row 1. NTS wins over the message type: a radiogram is never a bulletin.
         if let Some(state) = nts_state(host)
-            && (kind == Some(MessageType::Traffic) || user.bytes().all(|b| b.is_ascii_digit()))
+            && (kind == Some(MessageType::Traffic)
+                || user.bytes().all(|b| b.is_ascii_digit())
+                || user.strip_prefix("cro") == Some(state.as_str()))
         {
-            return Ok(done(Address::Nts { zip: user, state: Some(state) }, Rule::NtsHost));
+            return Ok(done(
+                Address::Nts { zip: user, state: Some(state), country: None },
+                Rule::NtsHost,
+            ));
         }
 
         // Row 5.
@@ -317,6 +347,13 @@ fn done(address: Address, rule: Rule) -> Classified {
 }
 
 /// `ntsny` -> `ny`. Exactly `nts` followed by two ASCII letters.
+/// `-deu` -> `deu`: a dash and two or three letters.
+fn nts_country(host: &str) -> Option<String> {
+    let rest = host.strip_prefix('-')?;
+    ((2..=3).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_alphabetic()))
+        .then(|| rest.to_string())
+}
+
 fn nts_state(host: &str) -> Option<String> {
     let rest = host.strip_prefix("nts")?;
     (rest.len() == 2 && rest.bytes().all(|b| b.is_ascii_alphabetic())).then(|| rest.to_string())
@@ -407,6 +444,28 @@ mod tests {
         let c = class("joe@ntsny", Some(P));
         assert_eq!(c.rule, Rule::DesignatorHost);
         assert_eq!(class("joe@ntsny", Some(T)).rule, Rule::NtsHost);
+        // The NTS packet addressing convention.
+        for (raw, kind) in
+            [("CRONY@NTSNY", Some(P)), ("crony@ntsny", Some(B)), ("CRONY@NTSNY", None)]
+        {
+            let c = class(raw, kind);
+            assert_eq!(c.rule, Rule::NtsHost, "{raw}");
+            assert_eq!(c.address.to_string(), "crony@ntsny");
+        }
+        assert_ne!(
+            class("crotx@ntsny", Some(P)).rule,
+            Rule::NtsHost,
+            "cro + another state isn't the convention"
+        );
+        for (raw, kind) in
+            [("Q4GHI@-DEU", Some(T)), ("LONDON@-GBR", Some(P)), ("CRODEU@-DEU", None)]
+        {
+            let c = class(raw, kind);
+            assert_eq!(c.rule, Rule::NtsCountry, "{raw}");
+            assert!(matches!(&c.address, Address::Nts { country: Some(_), state: None, .. }));
+        }
+        assert_eq!(class("Q4GHI@-DEU", Some(T)).address.to_string(), "q4ghi@-deu");
+        assert_ne!(class("q4ghi@-de.x", Some(T)).rule, Rule::NtsCountry);
         // ntsny.org is a DNS domain, not an NTS address.
         assert_eq!(class("10591@ntsny.org", None).rule, Rule::DnsDomain);
     }
@@ -441,7 +500,8 @@ mod tests {
     #[test]
     fn rule_rows_match_the_table() {
         assert_eq!(Rule::NtsHost.row(), 1);
-        assert_eq!(Rule::ShortContinentSuffix.row(), 8);
-        assert_eq!(Rule::DesignatorHost.row(), 12);
+        assert_eq!(Rule::NtsCountry.row(), 2);
+        assert_eq!(Rule::ShortContinentSuffix.row(), 9);
+        assert_eq!(Rule::DesignatorHost.row(), 13);
     }
 }

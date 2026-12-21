@@ -46,6 +46,18 @@ state = "ny"
 zip = "105*"
 deliver = ["nts"]
 
+# Certified radiograms (RRI): CROxx@NTSxx goes to the Certified Radio
+# Operators for that state, by the part before the @.
+# [[nts]]
+# zip = "crony"
+# deliver = ["q3def"]
+
+# Foreign traffic, call@-xxx (three-letter ISO country code). A country rule
+# never matches domestic traffic.
+# [[nts]]
+# country = "*"
+# deliver = ["q2xyz"]
+
 [[nts]]
 # All other traffic goes back toward the NTS network.
 deliver = ["q2xyz"]

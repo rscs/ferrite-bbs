@@ -117,6 +117,11 @@ pub struct Rule {
     /// NTS sections: the two-letter state, as a glob.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// NTS sections: the country of a foreign destination (`call@-deu`), as a
+    /// glob. Domestic traffic has none, so `country = "*"` matches only
+    /// foreign traffic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
 
     /// Refuse the message.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -269,7 +274,7 @@ impl Routes {
                 let allowed: &[&str] = match name {
                     "flood" => &["category", "designator"],
                     "hierarchical" | "internet" => &["host"],
-                    "nts" => &["zip", "state"],
+                    "nts" => &["zip", "state", "country"],
                     _ => &[],
                 };
                 for (field, set) in [
@@ -278,6 +283,7 @@ impl Routes {
                     ("host", r.host.is_some()),
                     ("zip", r.zip.is_some()),
                     ("state", r.state.is_some()),
+                    ("country", r.country.is_some()),
                 ] {
                     if set && !allowed.contains(&field) {
                         return Err(format!(
