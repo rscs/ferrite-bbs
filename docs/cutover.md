@@ -66,6 +66,8 @@ Then install them:
 
 ```sh
 sudo install -m 0640 -o root -g ferrite /tmp/ferrite.toml /tmp/routes.toml /etc/ferrite-bbs/
+# Only if convert-jnos-config said "secrets written to /tmp/secrets.toml",
+# or you wrote one yourself (forwarding logins):
 sudo install -m 0600 -o ferrite -g ferrite /tmp/secrets.toml /etc/ferrite-bbs/
 sudo runuser -u ferrite -- ferrite-bbs --config /etc/ferrite-bbs/ferrite.toml check-config
 ```
