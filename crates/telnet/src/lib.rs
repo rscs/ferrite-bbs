@@ -1,10 +1,13 @@
 //! Telnet (RFC 854) as a mailbox [`Terminal`].
 //!
 //! Only what a line-oriented BBS needs:
-//! - Option negotiation is answered so clients settle. Suppress-go-ahead
-//!   (RFC 858) is accepted. Echo (RFC 857) is offered only while a password is
-//!   typed, so the client stops echoing it locally. Everything else is refused.
-//!   Subnegotiations are skipped.
+//! - Option negotiation is answered so clients settle. Nothing is offered at
+//!   the start, so clients stay in line mode: they edit and echo the line
+//!   themselves and send it whole. (Offering suppress-go-ahead puts Linux
+//!   `telnet` into character mode with local echo, where Enter shows as `^M`,
+//!   so it's refused even when the client asks.) Echo (RFC 857) is offered
+//!   only while a password is typed, so the client stops echoing it locally.
+//!   Everything else is refused. Subnegotiations are skipped.
 //! - Lines end at CR LF, CR NUL, or a bare LF. Backspace and DEL edit the line.
 //! - 0xFF in output is doubled (IAC IAC). Output lines end in CR LF.
 
@@ -21,6 +24,7 @@ const WILL: u8 = 251;
 const SB: u8 = 250;
 const SE: u8 = 240;
 const OPT_ECHO: u8 = 1;
+#[cfg(test)]
 const OPT_SGA: u8 = 3;
 
 /// The longest input line kept, in bytes. Longer input is split.
@@ -45,7 +49,6 @@ pub struct TelnetTerminal<S> {
     line: Vec<u8>,
     /// Options we have agreed to perform.
     will_echo: bool,
-    will_sga: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> TelnetTerminal<S> {
@@ -57,7 +60,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TelnetTerminal<S> {
             after_cr: false,
             line: Vec::new(),
             will_echo: false,
-            will_sga: false,
         }
     }
 
@@ -105,12 +107,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TelnetTerminal<S> {
         }
     }
 
-    /// Offers suppress-go-ahead, which most clients expect from a BBS.
-    pub async fn start(&mut self) -> io::Result<()> {
-        self.will_sga = true;
-        self.send(&[IAC, WILL, OPT_SGA]).await
-    }
-
     async fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.stream.write_all(bytes).await?;
         self.stream.flush().await
@@ -120,23 +116,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TelnetTerminal<S> {
     /// ends can't loop.
     async fn negotiate(&mut self, verb: u8, opt: u8) -> io::Result<()> {
         match (verb, opt) {
-            (DO, OPT_SGA) if !self.will_sga => {
-                self.will_sga = true;
-                self.send(&[IAC, WILL, OPT_SGA]).await
-            }
-            (DO, OPT_SGA) | (DO, OPT_ECHO) if opt == OPT_SGA || self.will_echo => Ok(()),
+            // Suppress-go-ahead is refused like everything else: agreeing puts
+            // Linux `telnet` into character mode with local echo.
+            (DO, OPT_ECHO) if self.will_echo => Ok(()),
             (DO, o) => self.send(&[IAC, WONT, o]).await,
             (DONT, OPT_ECHO) if self.will_echo => {
                 self.will_echo = false;
                 self.send(&[IAC, WONT, OPT_ECHO]).await
             }
-            (DONT, OPT_SGA) if self.will_sga => {
-                self.will_sga = false;
-                self.send(&[IAC, WONT, OPT_SGA]).await
-            }
             (DONT, _) => Ok(()),
-            // The client offers to do something: accept SGA, refuse the rest.
-            (WILL, OPT_SGA) => Ok(()),
+            // The client offers to do something: refuse it.
             (WILL, o) => self.send(&[IAC, DONT, o]).await,
             (WONT, _) => Ok(()),
             _ => Ok(()),
@@ -331,8 +320,8 @@ mod tests {
         .concat();
         let (lines, replies) = lines_from(&input).await;
         assert_eq!(lines, vec!["hello\u{ff}"]);
-        // Refused TTYPE and NAWS, agreed to SGA.
-        assert_eq!(replies, [IAC, WONT, 24, IAC, DONT, 31, IAC, WILL, OPT_SGA]);
+        // Refused TTYPE, NAWS, and SGA.
+        assert_eq!(replies, [IAC, WONT, 24, IAC, DONT, 31, IAC, WONT, OPT_SGA]);
     }
 
     #[tokio::test]

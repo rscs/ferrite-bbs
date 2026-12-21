@@ -11,9 +11,6 @@ use tokio::net::TcpStream;
 
 pub async fn session(stream: TcpStream, peer: SocketAddr, cx: Arc<Context>, fwd: Arc<Forwarder>) {
     let mut t = TelnetTerminal::new(stream, format!("telnet {peer}"));
-    if t.start().await.is_err() {
-        return;
-    }
     match ferrite_mailbox::run(&mut t, &cx, Identity::Password).await {
         Ok(Ended::Forwarding { login, sid }) => {
             crate::forward::answer(&mut t, &fwd, &login, &sid).await
