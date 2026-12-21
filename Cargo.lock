@@ -859,6 +859,7 @@ dependencies = [
  "ferrite-store",
  "jiff",
  "ssh-key",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",

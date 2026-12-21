@@ -340,3 +340,207 @@ fn each_delivery_is_its_own_row() {
     assert!(s.offer_state(id, "SMTP").is_err());
     assert!(s.transaction(|tx| tx.set_offer_state(id, "SMTP", "sent")).is_err());
 }
+
+/// One message filed in areas `a` and `b`, with a delivery to Q2XYZ; `a`
+/// and `b` held as given. Returns the store (file-backed, in `dir`), the
+/// message, and the two areas.
+fn filed_twice(
+    dir: &std::path::Path,
+    a_hold: Option<Hold>,
+    b_hold: Option<Hold>,
+    b_killed: bool,
+) -> (Store, i64, i64, i64) {
+    let mut s = Store::open(&dir.join("ferrite.db")).unwrap();
+    let (id, a, b) = s
+        .transaction(|tx| {
+            let id = tx.insert_message(&ferrite_store::NewMessage {
+                origin: "test".into(),
+                raw: b"Subject: twice\r\n\r\nbody\r\n".to_vec(),
+                ..Default::default()
+            })?;
+            let a = tx.ensure_area("a", None, AreaKind::Public, true)?;
+            let b = tx.ensure_area("b", None, AreaKind::Public, true)?;
+            tx.add_to_area(id, a, None)?;
+            tx.add_to_area(id, b, None)?;
+            tx.queue_forward(id, "Q2XYZ")?;
+            if let Some(h) = &a_hold {
+                assert!(tx.set_hold(a, 1, Some(h))?);
+            }
+            if let Some(h) = &b_hold {
+                assert!(tx.set_hold(b, 1, Some(h))?);
+            }
+            if b_killed {
+                assert!(tx.kill(b, 1)?);
+            }
+            Ok((id, a, b))
+        })
+        .unwrap();
+    (s, id, a, b)
+}
+
+/// What a sysop and the queue see: per area, (uid, held) of live filings;
+/// the hold queue's size; the delivery's state.
+/// An area's live filings as (uid, held).
+type Filings = Vec<(i64, bool)>;
+
+fn seen(s: &Store, id: i64, a: i64, b: i64) -> (Filings, Filings, usize, String) {
+    let area =
+        |x| s.list_area(x, 1).unwrap().into_iter().map(|e| (e.uid, e.held.is_some())).collect();
+    // A refused (killed) message's deliveries are dropped: "gone".
+    let state = s
+        .delivery_state(&ferrite_store::QueueKey::new(id, "Q2XYZ", None))
+        .unwrap()
+        .unwrap_or_else(|| "gone".into());
+    (area(a), area(b), s.held_messages().unwrap().len(), state)
+}
+
+/// F121, F122: a move onto a live copy held differently is refused and
+/// changes nothing; a copy is unaffected; equal holds, different reasons, no
+/// hold, a killed target, and a move within an area work as before. Each
+/// result is read again after reopening the store, and the held filing that
+/// remains can still be released (or refused) as usual.
+#[test]
+fn refiling_onto_a_copy_keeps_holds_and_visibility() {
+    use ferrite_store::Refiled;
+    let manual = || Some(Hold::Manual);
+    struct Case {
+        name: &'static str,
+        a: Option<Hold>,
+        b: Option<Hold>,
+        b_killed: bool,
+        keep: bool,
+        to_b: bool,
+        result: fn(Refiled) -> bool,
+        after: (Filings, Filings, usize, &'static str),
+    }
+    let cases = [
+        Case {
+            name: "held source, visible target, move: refused",
+            a: manual(),
+            b: None,
+            b_killed: false,
+            keep: false,
+            to_b: true,
+            result: |r| r == Refiled::Conflict(1),
+            after: (vec![(1, true)], vec![(1, false)], 1, "held"),
+        },
+        Case {
+            name: "held source, visible target, copy: unchanged",
+            a: manual(),
+            b: None,
+            b_killed: false,
+            keep: true,
+            to_b: true,
+            result: |r| r == Refiled::AlreadyThere(1),
+            after: (vec![(1, true)], vec![(1, false)], 1, "held"),
+        },
+        Case {
+            name: "visible source, held target, move: refused",
+            a: None,
+            b: manual(),
+            b_killed: false,
+            keep: false,
+            to_b: true,
+            result: |r| r == Refiled::Conflict(1),
+            after: (vec![(1, false)], vec![(1, true)], 1, "held"),
+        },
+        Case {
+            name: "visible source, held target, copy: unchanged",
+            a: None,
+            b: manual(),
+            b_killed: false,
+            keep: true,
+            to_b: true,
+            result: |r| r == Refiled::AlreadyThere(1),
+            after: (vec![(1, false)], vec![(1, true)], 1, "held"),
+        },
+        Case {
+            name: "both held alike, move",
+            a: manual(),
+            b: manual(),
+            b_killed: false,
+            keep: false,
+            to_b: true,
+            result: |r| r == Refiled::AlreadyThere(1),
+            after: (vec![], vec![(1, true)], 1, "held"),
+        },
+        Case {
+            name: "held for different reasons, move",
+            a: Some(Hold::Age),
+            b: manual(),
+            b_killed: false,
+            keep: false,
+            to_b: true,
+            result: |r| r == Refiled::AlreadyThere(1),
+            after: (vec![], vec![(1, true)], 1, "held"),
+        },
+        Case {
+            name: "neither held, move",
+            a: None,
+            b: None,
+            b_killed: false,
+            keep: false,
+            to_b: true,
+            result: |r| r == Refiled::AlreadyThere(1),
+            after: (vec![], vec![(1, false)], 0, "pending"),
+        },
+        Case {
+            name: "held source, killed target, move: filed anew, still held",
+            a: manual(),
+            b: None,
+            b_killed: true,
+            keep: false,
+            to_b: true,
+            result: |r| matches!(r, Refiled::Copied(n) if n > 1),
+            after: (vec![], vec![(2, true)], 1, "held"),
+        },
+        Case {
+            name: "held, moved within its own area",
+            a: manual(),
+            b: None,
+            b_killed: false,
+            keep: false,
+            to_b: false,
+            result: |r| r == Refiled::AlreadyThere(1),
+            after: (vec![(1, true)], vec![(1, false)], 1, "held"),
+        },
+    ];
+    for c in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, id, a, b) = filed_twice(dir.path(), c.a, c.b, c.b_killed);
+        let target = if c.to_b { b } else { a };
+        let r = s.transaction(|tx| tx.copy_or_move(a, 1, target, c.keep)).unwrap();
+        assert!((c.result)(r), "{}: {r:?}", c.name);
+        drop(s);
+        let mut s = Store::open(&dir.path().join("ferrite.db")).unwrap();
+        let (in_a, in_b, held, state) = seen(&s, id, a, b);
+        let (want_a, want_b, want_held, want_state) = &c.after;
+        assert_eq!(
+            (&in_a, &in_b, held, state.as_str()),
+            (want_a, want_b, *want_held, *want_state),
+            "{}",
+            c.name
+        );
+
+        // The held filing left is released the usual way, and then the
+        // delivery goes; or killed, and then it doesn't.
+        if held == 1 {
+            let (area, uid) = {
+                let h = &s.held_messages().unwrap()[0];
+                (h.1, h.2.uid)
+            };
+            let release = !c.name.contains("different");
+            s.transaction(
+                |tx| {
+                    if release { tx.set_hold(area, uid, None) } else { tx.kill(area, uid) }
+                },
+            )
+            .unwrap();
+            let (_, _, held, state) = seen(&s, id, a, b);
+            assert_eq!(held, 0, "{}", c.name);
+            let want = if release { "pending" } else { "gone" };
+            let queued = s.forward_queue("Q2XYZ", 10).unwrap().len();
+            assert_eq!((state.as_str(), queued), (want, usize::from(release)), "{}", c.name);
+        }
+    }
+}

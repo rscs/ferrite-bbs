@@ -1076,6 +1076,11 @@ impl<'a> Session<'a> {
                 ferrite_store::Refiled::AlreadyThere(there) => {
                     writeln!(out, "Message {n} {verb} {target}, where it was already #{there}.")
                 }
+                ferrite_store::Refiled::Conflict(there) => writeln!(
+                    out,
+                    "Message {n} not moved: {target} already has it as #{there}, and one copy \
+                     is held while the other isn't. Release, hold, or kill one copy first."
+                ),
                 ferrite_store::Refiled::NoSource => writeln!(out, "Message {n}: not found."),
             };
         }

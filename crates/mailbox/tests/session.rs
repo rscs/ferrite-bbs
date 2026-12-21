@@ -569,3 +569,35 @@ async fn setrole_parses_the_whole_line() {
         assert_eq!(roles().await, after, "{input}");
     }
 }
+
+/// F121, F122 at the prompt: MM onto a copy that's held while this one
+/// isn't is refused and says why; nothing moves.
+#[tokio::test]
+async fn mm_onto_a_copy_held_differently_is_refused() {
+    let (cx, store) = context(vec![]);
+    let (_, out) =
+        session(&cx, &["q3def", "secret-3", "SB tech@ww", "Twice filed", "Body.", "/EX", "B"])
+            .await;
+    assert!(out.contains("Message"), "{out}");
+    let uid = store
+        .call(|s| {
+            let tech = s.area_id("tech")?.unwrap();
+            let uid = s.list_area(tech, 0)?.last().unwrap().uid;
+            s.transaction(|tx| {
+                let review = tx.ensure_area("review", None, AreaKind::Public, true)?;
+                if let ferrite_store::Refiled::Copied(u) =
+                    tx.copy_or_move(tech, uid, review, true)?
+                {
+                    tx.set_hold(review, u, Some(&ferrite_store::Hold::Manual))?;
+                }
+                Ok(uid)
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, out) =
+        session(&cx, &["q1abc", "sysop-pw", "A tech", &format!("MM {uid} review"), "L", "B"]).await;
+    assert!(out.contains(&format!("Message {uid} not moved: review already has it")), "{out}");
+    assert!(out.contains("Twice filed"), "still listed in tech: {out}");
+}

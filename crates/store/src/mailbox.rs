@@ -151,6 +151,12 @@ pub enum Refiled {
     Copied(i64),
     /// The target already had it, live, under this number.
     AlreadyThere(i64),
+    /// A move found the target already holding a live copy (this number)
+    /// that is held where the source isn't, or the other way round. Nothing
+    /// changed: removing the source would either lose the last hold (and
+    /// strand the deliveries it pauses) or the last filing readers can see.
+    /// The sysop releases, holds, or kills one first (F121, F122).
+    Conflict(i64),
     /// No such message in the source.
     NoSource,
 }
@@ -907,11 +913,32 @@ impl Tx<'_> {
         Ok(n)
     }
 
+    /// Whether moving `uid` from `from_area` to `to_area` would meet a live
+    /// copy there with a different hold state: the target's number if so.
+    pub fn refile_conflict(&self, from_area: i64, uid: i64, to_area: i64) -> Result<Option<i64>> {
+        if from_area == to_area {
+            return Ok(None);
+        }
+        Ok(self
+            .tx
+            .query_row(
+                "SELECT t.uid FROM message_areas s JOIN message_areas t
+                   ON t.message_id = s.message_id AND t.area_id = ?3 AND t.killed_at IS NULL
+                 WHERE s.area_id = ?1 AND s.uid = ?2 AND s.killed_at IS NULL
+                   AND (s.hold_reason IS NULL) <> (t.hold_reason IS NULL)",
+                params![from_area, uid, to_area],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// Copies a message into another area (`keep` true) or moves it there,
     /// all in this transaction. A move removes the source only once the
     /// message is live in the target. A killed copy in the target doesn't
     /// count: it's replaced by a live one under a new number (an IMAP client
-    /// was told the old number is gone, and it must not come back).
+    /// was told the old number is gone, and it must not come back). A move
+    /// onto a live copy held differently changes nothing
+    /// ([`Refiled::Conflict`]).
     pub fn copy_or_move(
         &self,
         from_area: i64,
@@ -929,6 +956,9 @@ impl Tx<'_> {
             )
             .optional()?;
         let Some((message_id, reason, detail)) = row else { return Ok(Refiled::NoSource) };
+        if !keep && let Some(there) = self.refile_conflict(from_area, uid, to_area)? {
+            return Ok(Refiled::Conflict(there));
+        }
         let live: Option<i64> = self
             .tx
             .query_row(

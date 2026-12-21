@@ -1214,13 +1214,17 @@ impl Session {
                 let uids: Vec<i64> = idx.iter().map(|&i| sel.msgs[i].entry.uid).collect();
                 let (from, to, keep) = (src.area_id, dest.area_id, !moving);
                 // One transaction: every source is checked first, and a move
-                // lets go of each only once it's live in the target.
-                let missing = self
+                // lets go of each only once it's live in the target. A move
+                // onto a copy held differently refuses the lot (F121, F122).
+                let refused = self
                     .store(move |s| {
                         s.transaction(|tx| {
                             for u in &uids {
                                 if !tx.is_live(from, *u)? {
-                                    return Ok(Some(*u));
+                                    return Ok(Some((*u, false)));
+                                }
+                                if !keep && tx.refile_conflict(from, *u, to)?.is_some() {
+                                    return Ok(Some((*u, true)));
                                 }
                             }
                             for u in &uids {
@@ -1230,10 +1234,20 @@ impl Session {
                         })
                     })
                     .await?;
-                if let Some(u) = missing {
-                    return Ok(Err(format!(
-                        "[EXPUNGEISSUED] message UID {u} is gone; nothing done"
-                    )));
+                match refused {
+                    Some((u, false)) => {
+                        return Ok(Err(format!(
+                            "[EXPUNGEISSUED] message UID {u} is gone; nothing done"
+                        )));
+                    }
+                    Some((u, true)) => {
+                        return Ok(Err(format!(
+                            "[CANNOT] message UID {u} is already in {} with a different hold: \
+                             release, hold, or delete one copy first; nothing done",
+                            dest.area
+                        )));
+                    }
+                    None => {}
                 }
                 tracing::info!(by = %user.login, from = %src.area, to = %dest.area, n = idx.len(), moving, "imap: refiled");
                 Ok(Ok(if moving { self.forget(idx) } else { Vec::new() }))

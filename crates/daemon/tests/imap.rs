@@ -483,6 +483,42 @@ async fn own_folders_and_refiling() {
         .unwrap();
     assert_eq!(archive.iter().filter_map(|e| e.subject.clone()).collect::<Vec<_>>(), [subject]);
     assert!(tech.iter().all(|e| e.uid != uid), "gone from tech");
+
+    // F121, F122: a move onto a copy held differently is refused whole, and
+    // nothing changes; COPY still works.
+    let (uid, before) = store
+        .call(|s| {
+            let archive = s.area_id("archive")?.unwrap();
+            let first = s
+                .list_area(archive, 0)?
+                .into_iter()
+                .find(|e| e.held.is_none())
+                .expect("one visible");
+            s.transaction(|tx| {
+                let review = tx.ensure_area("review", None, AreaKind::Public, false)?;
+                if let ferrite_store::Refiled::Copied(u) =
+                    tx.copy_or_move(archive, first.uid, review, true)?
+                {
+                    tx.set_hold(review, u, Some(&ferrite_store::Hold::Manual))?;
+                }
+                Ok(())
+            })?;
+            Ok::<_, ferrite_store::StoreError>((first.uid, s.list_area(archive, 0)?.len()))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    op.ok("SELECT archive").await;
+    let (untagged, done) = op.cmd(&format!("UID MOVE {uid} review")).await;
+    assert!(done.contains("NO [CANNOT]") && done.contains("different hold"), "{done}");
+    assert!(untagged.iter().all(|l| !l.contains("EXPUNGE")), "{untagged:?}");
+    let still = store
+        .call(|s| s.list_area(s.area_id("archive")?.unwrap(), 0).map(|l| l.len()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still, before, "archive unchanged");
+    op.ok(&format!("UID COPY {uid} review")).await;
 }
 
 /// Uploads `raw` to Sent.
