@@ -56,11 +56,14 @@ pub enum Event {
         reason: String,
     },
     /// A channel message, or (`channel` None) a private message to this
-    /// session.
+    /// session. A `notice` is IRC's kind that clients mustn't answer
+    /// automatically; the convers link has no such kind, so one from there
+    /// is never a notice (F64).
     Message {
         channel: Option<u16>,
         from: Who,
         text: String,
+        notice: bool,
     },
     Topic {
         channel: u16,
@@ -210,6 +213,9 @@ struct Remote {
 #[derive(Debug, Default)]
 struct Chan {
     topic: Option<Topic>,
+    /// The (time, host) of the last topic change accepted, kept when the
+    /// topic is cleared: an older change arriving later is ignored (F67).
+    topic_at: Option<(i64, String)>,
     modes: BTreeSet<char>,
     /// Operators by name.
     ops: BTreeSet<String>,
@@ -769,7 +775,7 @@ impl Hub {
                     st.to_channel(
                         channel,
                         None,
-                        &Event::Message { channel: Some(channel), from, text },
+                        &Event::Message { channel: Some(channel), from, text, notice: false },
                     );
                 }
             }
@@ -788,7 +794,12 @@ impl Hub {
                 for id in ids {
                     st.deliver(
                         id,
-                        Event::Message { channel: None, from: from.clone(), text: text.clone() },
+                        Event::Message {
+                            channel: None,
+                            from: from.clone(),
+                            text: text.clone(),
+                            notice: false,
+                        },
                     );
                 }
             }
@@ -796,6 +807,14 @@ impl Hub {
                 let text = proto::clean(&text);
                 let by = st.remote_who(&name, &host);
                 let c = st.channels.entry(channel).or_default();
+                // Only a newer change replaces the topic: by time, then host
+                // name, so every host settles on the same one (F67).
+                let at = (time, host.to_ascii_lowercase());
+                if c.topic_at.as_ref().is_some_and(|last| at <= *last) {
+                    tracing::debug!(channel, time, %host, "convers: older topic ignored");
+                    return None;
+                }
+                c.topic_at = Some(at);
                 c.topic =
                     (!text.is_empty()).then(|| Topic { text: text.clone(), by: name, host, time });
                 st.to_channel(channel, None, &Event::Topic { channel, by, text });
@@ -923,6 +942,15 @@ impl Session {
 
     /// Sends text to a channel the session is in. Long text is split.
     pub fn say(&self, channel: u16, text: &str) -> Result<(), Refused> {
+        self.say_as(channel, text, false)
+    }
+
+    /// [`say`](Self::say), as a notice (IRC NOTICE).
+    pub fn say_notice(&self, channel: u16, text: &str) -> Result<(), Refused> {
+        self.say_as(channel, text, true)
+    }
+
+    fn say_as(&self, channel: u16, text: &str, notice: bool) -> Result<(), Refused> {
         let st = self.hub.lock();
         let l = st.locals.get(&self.id).expect("session is registered");
         if !l.channels.contains(&channel) {
@@ -935,7 +963,12 @@ impl Session {
             st.to_channel(
                 channel,
                 Some(self.id),
-                &Event::Message { channel: Some(channel), from: who.clone(), text: piece.clone() },
+                &Event::Message {
+                    channel: Some(channel),
+                    from: who.clone(),
+                    text: piece.clone(),
+                    notice,
+                },
             );
             if announce {
                 st.send_link(&Line::Cmsg { name: who.name.clone(), channel, text: piece });
@@ -947,6 +980,15 @@ impl Session {
     /// A private message, to a nick or a convers name, here or on the
     /// network. Returns who it went to.
     pub fn private(&self, to: &str, text: &str) -> Result<Who, Refused> {
+        self.private_as(to, text, false)
+    }
+
+    /// [`private`](Self::private), as a notice (IRC NOTICE).
+    pub fn private_notice(&self, to: &str, text: &str) -> Result<Who, Refused> {
+        self.private_as(to, text, true)
+    }
+
+    fn private_as(&self, to: &str, text: &str, notice: bool) -> Result<Who, Refused> {
         let st = self.hub.lock();
         let l = st.locals.get(&self.id).expect("session is registered");
         if l.no_send {
@@ -985,7 +1027,12 @@ impl Session {
                 for p in &pieces {
                     st.deliver(
                         *id,
-                        Event::Message { channel: None, from: from.clone(), text: p.clone() },
+                        Event::Message {
+                            channel: None,
+                            from: from.clone(),
+                            text: p.clone(),
+                            notice,
+                        },
                     );
                 }
             }
@@ -1012,7 +1059,9 @@ impl Session {
         Ok(target)
     }
 
-    pub fn set_topic(&self, channel: u16, text: &str) -> Result<(), Refused> {
+    /// Sets a channel's topic. Returns the text as stored (cleaned, and cut
+    /// to the longest a topic may be), which is what everyone sees (F66).
+    pub fn set_topic(&self, channel: u16, text: &str) -> Result<String, Refused> {
         let mut st = self.hub.lock();
         let l = st.locals.get(&self.id).expect("session is registered");
         if !l.channels.contains(&channel) {
@@ -1025,8 +1074,11 @@ impl Session {
             return Err(Refused::TopicLocked);
         }
         let text: String = proto::clean(text).chars().take(MAX_TEXT).collect();
-        let time = now();
-        st.channels.entry(channel).or_default().topic = (!text.is_empty()).then(|| Topic {
+        let c = st.channels.entry(channel).or_default();
+        // A change made here is the newest, even if a peer's clock is ahead.
+        let time = now().max(c.topic_at.as_ref().map_or(0, |(t, _)| t + 1));
+        c.topic_at = Some((time, who.host.to_ascii_lowercase()));
+        c.topic = (!text.is_empty()).then(|| Topic {
             text: text.clone(),
             by: who.name.clone(),
             host: who.host.clone(),
@@ -1038,9 +1090,15 @@ impl Session {
             &Event::Topic { channel, by: who.clone(), text: text.clone() },
         );
         if announce {
-            st.send_link(&Line::Topi { name: who.name, host: who.host, time, channel, text });
+            st.send_link(&Line::Topi {
+                name: who.name,
+                host: who.host,
+                time,
+                channel,
+                text: text.clone(),
+            });
         }
-        Ok(())
+        Ok(text)
     }
 
     /// Changes nick. Others in shared channels are told.

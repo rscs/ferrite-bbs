@@ -146,11 +146,14 @@ async fn connect_and_serve(
     let mut r = BufReader::new(r);
     w.write_all(format!("{}\r\n", login_line(call, passcode, cfg.filter.as_deref())).as_bytes())
         .await?;
-    tracing::info!(%server, %call, "aprs-is: logged in");
+    tracing::info!(%server, %call, "aprs-is: login sent");
 
+    // Beacons go only once the server says this login is verified, on this
+    // connection: an unverified login is receive-only (F68).
     let interval = Duration::from_secs(cfg.beacon.interval_minutes * 60);
-    let beacons_on = cfg.beacon.interval_minutes > 0 && passcode >= 0;
-    let mut next_beacon = tokio::time::Instant::now() + Duration::from_secs(5);
+    let wants_beacons = cfg.beacon.interval_minutes > 0 && passcode >= 0;
+    let mut verified = false;
+    let mut next_beacon = tokio::time::Instant::now();
     let mut line = Vec::new();
     loop {
         tokio::select! {
@@ -161,14 +164,33 @@ async fn connect_and_serve(
                 let text = String::from_utf8_lossy(&line).trim_end().to_string();
                 line.clear();
                 if let Some(c) = text.strip_prefix('#') {
-                    if c.contains("logresp") {
-                        tracing::info!(reply = %c.trim(), "aprs-is: login reply");
+                    match logresp(c, call) {
+                        Some(true) => {
+                            tracing::info!(reply = %c.trim(), "aprs-is: login verified");
+                            if !verified {
+                                verified = true;
+                                next_beacon = tokio::time::Instant::now() + Duration::from_secs(5);
+                            }
+                        }
+                        Some(false) => {
+                            if wants_beacons {
+                                tracing::warn!(
+                                    reply = %c.trim(),
+                                    "aprs-is: login not verified (check the passcode); \
+                                     receive-only, no beacons"
+                                );
+                            } else {
+                                tracing::info!(reply = %c.trim(), "aprs-is: receive-only login");
+                            }
+                            verified = false;
+                        }
+                        None => {}
                     }
                 } else if !text.is_empty() {
                     log_packet(cfg, &text).await;
                 }
             }
-            () = tokio::time::sleep_until(next_beacon), if beacons_on => {
+            () = tokio::time::sleep_until(next_beacon), if wants_beacons && verified => {
                 if let Some(info) = position_report(&cfg.beacon) {
                     w.write_all(format!("{}\r\n", packet(call, &info)).as_bytes()).await?;
                 }
@@ -180,6 +202,20 @@ async fn connect_and_serve(
             }
             () = stopped(&mut stop) => return Ok(()),
         }
+    }
+}
+
+/// A server comment that answers a login (`logresp CALL verified, server X`
+/// or `... unverified, ...`) for `call`: whether it was verified. `None` for
+/// anything else, or a reply about another call.
+fn logresp(comment: &str, call: &str) -> Option<bool> {
+    let mut w = comment.split_whitespace();
+    if !w.next()?.eq_ignore_ascii_case("logresp") || !w.next()?.eq_ignore_ascii_case(call) {
+        return None;
+    }
+    match w.next()?.trim_end_matches(',').to_ascii_lowercase().as_str() {
+        "verified" => Some(true),
+        _ => Some(false),
     }
 }
 
@@ -219,6 +255,14 @@ mod tests {
         assert_eq!(format_position(91.0, 0.0, 0), None);
         // Rounding up to 60 minutes carries into the degrees.
         assert_eq!(format_position(40.99999, 0.0, 0).unwrap().0, "4100.00N");
+    }
+
+    #[test]
+    fn login_replies() {
+        assert_eq!(logresp(" logresp Q1ABC verified, server T2TEST", "Q1ABC"), Some(true));
+        assert_eq!(logresp(" logresp q1abc unverified, server T2TEST", "Q1ABC"), Some(false));
+        assert_eq!(logresp(" logresp Q2XYZ verified, server T2TEST", "Q1ABC"), None, "not us");
+        assert_eq!(logresp(" aprsc 2.1 server", "Q1ABC"), None);
     }
 
     #[test]

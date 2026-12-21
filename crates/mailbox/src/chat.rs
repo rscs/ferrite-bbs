@@ -31,8 +31,15 @@ fn show(who: &Who) -> String {
 
 fn render(e: &Event) -> String {
     match e {
-        Event::Message { channel: Some(_), from, text } => format!("<{}> {text}\n", from.nick),
-        Event::Message { channel: None, from, text } => format!("<*{}*> {text}\n", from.nick),
+        // A notice shows as IRC clients show one.
+        Event::Message { channel: Some(_), from, text, notice: true } => {
+            format!("-{}- {text}\n", from.nick)
+        }
+        Event::Message { channel: None, from, text, notice: true } => {
+            format!("-*{}*- {text}\n", from.nick)
+        }
+        Event::Message { channel: Some(_), from, text, .. } => format!("<{}> {text}\n", from.nick),
+        Event::Message { channel: None, from, text, .. } => format!("<*{}*> {text}\n", from.nick),
         Event::Join { who, .. } => format!("*** {}@{} joined\n", show(who), who.host),
         Event::Part { who, reason, .. } if reason.is_empty() => format!("*** {} left\n", who.nick),
         Event::Part { who, reason, .. } => format!("*** {} left: {reason}\n", who.nick),
@@ -144,7 +151,7 @@ pub(crate) async fn run<T: Terminal>(
                             t.write_text(&text).await?;
                         }
                         "t" | "topic" => match session.set_topic(here, rest) {
-                            Ok(()) => t.write_text(&format!("*** Topic set: {rest}\n")).await?,
+                            Ok(text) => t.write_text(&format!("*** Topic set: {text}\n")).await?,
                             Err(e) => t.write_text(&format!("*** {e}\n")).await?,
                         },
                         "nick" | "n" if !rest.is_empty() => match session.set_nick(rest) {

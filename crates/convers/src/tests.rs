@@ -60,7 +60,8 @@ fn local_chat() {
         [Event::Message {
             channel: Some(9090),
             from: Who { nick: "pat".into(), name: "pat".into(), host: "q1abc".into() },
-            text: "hello".into()
+            text: "hello".into(),
+            notice: false
         }]
     );
     assert!(drain(&mut rb).is_empty(), "no echo to the sender");
@@ -173,7 +174,7 @@ fn linked_network() {
     hub.received(line("UMSG q3def pat for pat"));
     let ev = drain(&mut ra);
     assert!(
-        matches!(&ev[0], Event::Message { channel: Some(9090), from, text } if from.nick == "q3def" && from.host == "node_b" && text == "good evening"),
+        matches!(&ev[0], Event::Message { channel: Some(9090), from, text, notice: false } if from.nick == "q3def" && from.host == "node_b" && text == "good evening"),
         "{ev:?}"
     );
     assert!(

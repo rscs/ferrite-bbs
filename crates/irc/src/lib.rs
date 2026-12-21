@@ -728,13 +728,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Conn<'_, S> {
                 match channel(target) {
                     Some(c) => {
                         self.pace().await;
-                        self.session().say(c, &text).map(|()| None)
+                        if notice {
+                            self.session().say_notice(c, &text).map(|()| None)
+                        } else {
+                            self.session().say(c, &text).map(|()| None)
+                        }
                     }
                     None => Err(Refused::NoSuchChannel),
                 }
             } else {
                 self.pace().await;
-                self.session().private(target, &text).map(Some)
+                if notice {
+                    self.session().private_notice(target, &text).map(Some)
+                } else {
+                    self.session().private(target, &text).map(Some)
+                }
             };
             match result {
                 Ok(_) => {
@@ -776,8 +784,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Conn<'_, S> {
                 let text = text.to_string();
                 self.pace().await;
                 match self.session().set_topic(c, &text) {
-                    Ok(()) => {
-                        let line = format!(":{} TOPIC {name} :{text}", self.my_mask());
+                    // What the hub stored, as everyone else sees it (F66).
+                    Ok(stored) => {
+                        let line = format!(":{} TOPIC {name} :{stored}", self.my_mask());
                         self.send(&line).await
                     }
                     Err(Refused::NotInChannel) => {
@@ -800,9 +809,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Conn<'_, S> {
             .iter()
             .map(|m| format!("{}{}", if m.op { "@" } else { "" }, m.who.nick))
             .collect();
-        // Keep each reply well under 512 bytes.
-        for chunk in names.chunks(20) {
-            self.numeric("353", &["=", &chan(c), &chunk.join(" ")]).await?;
+        // Each reply within 512 bytes, CRLF included: as many whole names as
+        // fit after the prefix (F65).
+        let prefix = format!(":{} 353 {} = {} :", self.server.hostname, self.me(), chan(c));
+        let room = 510usize.saturating_sub(prefix.len()).max(64);
+        for line in pack(&names, room) {
+            self.numeric("353", &["=", &chan(c), &line]).await?;
         }
         self.numeric("366", &[&chan(c), "End of /NAMES list"]).await
     }
@@ -903,11 +915,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Conn<'_, S> {
             Event::Part { channel, who, reason } => {
                 format!(":{} PART {} :{reason}", mask(&who), chan(channel))
             }
-            Event::Message { channel: Some(c), from, text } => {
-                format!(":{} PRIVMSG {} :{text}", mask(&from), chan(c))
+            Event::Message { channel: Some(c), from, text, notice } => {
+                format!(":{} {} {} :{text}", mask(&from), kind(notice), chan(c))
             }
-            Event::Message { channel: None, from, text } => {
-                format!(":{} PRIVMSG {} :{text}", mask(&from), self.me())
+            Event::Message { channel: None, from, text, notice } => {
+                format!(":{} {} {} :{text}", mask(&from), kind(notice), self.me())
             }
             Event::Topic { channel, by, text } => {
                 format!(":{} TOPIC {} :{text}", mask(&by), chan(channel))
@@ -921,5 +933,50 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Conn<'_, S> {
             }
         };
         self.relay(&line).await
+    }
+}
+
+/// The IRC command a hub message goes out as.
+fn kind(notice: bool) -> &'static str {
+    if notice { "NOTICE" } else { "PRIVMSG" }
+}
+
+/// Space-separated lines of whole `items`, each at most `room` bytes (an item
+/// longer than that gets a line of its own).
+fn pack(items: &[String], room: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for item in items {
+        if !line.is_empty() && line.len() + 1 + item.len() > room {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(item);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pack;
+
+    #[test]
+    fn names_pack_by_length() {
+        let names: Vec<String> = (0..50).map(|i| format!("nick{i:026}")).collect();
+        let lines = pack(&names, 100);
+        assert!(lines.iter().all(|l| l.len() <= 100), "{lines:?}");
+        let back: Vec<&str> = lines.iter().flat_map(|l| l.split(' ')).collect();
+        assert_eq!(
+            back,
+            names.iter().map(String::as_str).collect::<Vec<_>>(),
+            "each once, in order"
+        );
+        assert_eq!(pack(&["x".repeat(150)], 100).len(), 1, "too long for a line: alone");
+        assert!(pack(&[], 100).is_empty());
     }
 }

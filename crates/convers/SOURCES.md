@@ -14,6 +14,7 @@ repo), so most of it is **unverified** beyond what that capture showed.
 | `CMSG <name> <channel> <text>` | Observed both ways | Verified. |
 | `UMSG <from>[:<nick>] <to> <text>` | Observed from the hub only | Sending: **unverified**; we use the same form. |
 | `TOPI <name> <host> <time> <channel> <text>` | Observed from the hub only | Sending: **unverified**; same form. An empty text clearing the topic: assumed. |
+| Ordering of `TOPI` from different hosts | Not observed | Our policy: a change replaces the topic only if its (time, host) is later than the last accepted one, kept even when the topic is cleared; a change made here counts as newest. **Unverified** against what other conversd hosts do. |
 | `OPER conversd <channel> <name>`, `MODE <channel> +t` | Observed from the hub | We enforce `+t` for topics locally (operators only): our choice. |
 | `DEST <node> <n> <software> <hops> <via>` | Observed | `n` changes over time (round-trip time?); shown raw. |
 | `PING` from the hub, `PONG -1` back | Observed | Verified. |
