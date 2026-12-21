@@ -763,6 +763,7 @@ fn print_status(r: &StatusReport) {
     for l in &r.listeners {
         let state = match &l.state {
             ListenerState::Starting => "starting".to_string(),
+            ListenerState::Stopped => "stopped".to_string(),
             ListenerState::Listening => "listening".to_string(),
             ListenerState::Failed { error } => format!("FAILED: {error}"),
         };

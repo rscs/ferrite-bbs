@@ -303,3 +303,28 @@ async fn cancelling_https_frees_the_port() {
             .unwrap_or_else(|e| panic!("port still held (mid handshake: {mid_handshake}): {e}"));
     }
 }
+
+/// F113: asked to stop, the web server (plain and TLS) returns cleanly and
+/// its address is free again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_web_server_stops_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    for use_tls in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let until = async move {
+            let _ = rx.await;
+        };
+        let serving = if use_tls {
+            tokio::spawn(web().serve_tls_until(listener, tls(dir.path()), until))
+        } else {
+            tokio::spawn(web().serve_until(listener, until))
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tx.send(()).unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), serving).await;
+        assert!(matches!(ended, Ok(Ok(Ok(())))), "tls {use_tls}: {ended:?}");
+        TcpListener::bind(addr).await.unwrap_or_else(|e| panic!("tls {use_tls}: still held: {e}"));
+    }
+}

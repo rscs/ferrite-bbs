@@ -414,18 +414,28 @@ pub async fn run_until(
             }
         };
         record(registry::ListenerState::Starting);
+        let stop = stop_rx.clone();
         tokio::spawn(async move {
             match tokio::net::TcpListener::bind(addr).await {
                 Ok(l) => {
                     tracing::info!(service = "web", %addr, "listening");
                     record(registry::ListenerState::Listening);
-                    let served = match tls.clone() {
-                        Some(tls) => web.serve_tls(l, tls).await,
-                        None => web.serve(l).await,
+                    // Served until the daemon stops; how it ended is recorded
+                    // either way (F113).
+                    let info = registry::ListenerInfo {
+                        name: "web".into(),
+                        transport: if tls.is_some() { "https" } else { "http" }.into(),
+                        address: addr.to_string(),
+                        state: registry::ListenerState::Listening,
                     };
-                    if let Err(e) = served {
-                        tracing::error!(error = %e, "web server stopped");
-                    }
+                    let until = listen::stopped(stop.clone());
+                    let serving = async move {
+                        match tls {
+                            Some(tls) => web.serve_tls_until(l, tls, until).await,
+                            None => web.serve_until(l, until).await,
+                        }
+                    };
+                    listen::supervise(registry.clone(), info, serving, stop).await;
                 }
                 Err(e) => {
                     tracing::error!(service = "web", %addr, error = %e, "listener failed to start");

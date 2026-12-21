@@ -110,7 +110,19 @@ impl Web {
 
     /// Serves on `listener` until the process ends.
     pub async fn serve(self, listener: tokio::net::TcpListener) -> std::io::Result<()> {
-        axum::serve(listener, self.router().into_make_service_with_connect_info::<Peer>()).await
+        self.serve_until(listener, std::future::pending()).await
+    }
+
+    /// Serves on `listener` until `stop` resolves, then finishes the
+    /// requests under way and returns `Ok`.
+    pub async fn serve_until(
+        self,
+        listener: tokio::net::TcpListener,
+        stop: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> std::io::Result<()> {
+        axum::serve(listener, self.router().into_make_service_with_connect_info::<Peer>())
+            .with_graceful_shutdown(stop)
+            .await
     }
 
     /// The session a request belongs to, with the account as the database
@@ -175,6 +187,16 @@ impl Web {
         listener: tokio::net::TcpListener,
         tls: Arc<ferrite_tls::Tls>,
     ) -> std::io::Result<()> {
+        self.serve_tls_until(listener, tls, std::future::pending()).await
+    }
+
+    /// [`serve_tls`](Self::serve_tls) until `stop` resolves.
+    pub async fn serve_tls_until(
+        self,
+        listener: tokio::net::TcpListener,
+        tls: Arc<ferrite_tls::Tls>,
+        stop: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> std::io::Result<()> {
         let local = listener.local_addr()?;
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         // The accept loop is part of this future, not a detached task, and
@@ -211,7 +233,8 @@ impl Web {
         let serving = axum::serve(
             TlsListener { rx, local },
             self.router().into_make_service_with_connect_info::<Peer>(),
-        );
+        )
+        .with_graceful_shutdown(stop);
         tokio::select! {
             r = serving => r,
             () = accepting => Err(std::io::Error::other("https: the accept loop ended")),

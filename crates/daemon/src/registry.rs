@@ -27,6 +27,8 @@ pub enum ListenerState {
     /// Configured, not bound yet.
     Starting,
     Listening,
+    /// Stopped because the daemon asked it to.
+    Stopped,
     Failed {
         error: String,
     },

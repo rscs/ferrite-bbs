@@ -87,3 +87,93 @@ async fn run<F, Fut>(
         }
     }
 }
+
+/// Runs a listener's serving future (bound already, and recorded as
+/// listening) and records how it ended: stopped, when `stop` asked for it;
+/// failed otherwise, with the error, or "stopped unexpectedly" if it just
+/// returned. So `status` and readiness never show a listener as up after its
+/// server has gone (F113).
+pub async fn supervise<Fut>(
+    registry: Arc<Registry>,
+    mut info: ListenerInfo,
+    serving: Fut,
+    stop: watch::Receiver<bool>,
+) where
+    Fut: Future<Output = std::io::Result<()>>,
+{
+    let result = serving.await;
+    let asked = *stop.borrow();
+    info.state = match (result, asked) {
+        (Ok(()), true) => ListenerState::Stopped,
+        (Ok(()), false) => {
+            tracing::error!(service = %info.name, address = %info.address, "listener stopped unexpectedly");
+            ListenerState::Failed { error: "stopped unexpectedly".into() }
+        }
+        (Err(e), _) => {
+            tracing::error!(service = %info.name, address = %info.address, error = %e, "listener failed");
+            ListenerState::Failed { error: e.to_string() }
+        }
+    };
+    registry.set_listener(info);
+}
+
+/// Resolves once `stop` turns true.
+pub async fn stopped(mut stop: watch::Receiver<bool>) {
+    let _ = stop.wait_for(|s| *s).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registry() -> Arc<Registry> {
+        let config: ferrite_config::Config =
+            toml::from_str("[station]\ncallsign = 'Q1ABC'").unwrap();
+        let r = Arc::new(Registry::new("test".into(), &config));
+        r.startup_done();
+        r
+    }
+
+    fn info(state: ListenerState) -> ListenerInfo {
+        ListenerInfo {
+            name: "web".into(),
+            transport: "http".into(),
+            address: "127.0.0.1:1".into(),
+            state,
+        }
+    }
+
+    fn state(r: &Registry) -> ListenerState {
+        r.status().listeners[0].state.clone()
+    }
+
+    /// F113: a server that bound and then failed, or just returned, is
+    /// recorded as failed, and the daemon isn't ready; one stopped on request
+    /// is recorded as stopped.
+    #[tokio::test]
+    async fn a_listener_is_recorded_as_it_ended() {
+        let (_tx, stop) = watch::channel(false);
+        let r = registry();
+        r.set_listener(info(ListenerState::Listening));
+        assert!(r.ready());
+        supervise(
+            r.clone(),
+            info(ListenerState::Listening),
+            async { Err(std::io::Error::other("boom")) },
+            stop.clone(),
+        )
+        .await;
+        assert_eq!(state(&r), ListenerState::Failed { error: "boom".into() });
+        assert!(!r.ready());
+
+        let r = registry();
+        supervise(r.clone(), info(ListenerState::Listening), async { Ok(()) }, stop.clone()).await;
+        assert_eq!(state(&r), ListenerState::Failed { error: "stopped unexpectedly".into() });
+
+        let (tx, stop) = watch::channel(false);
+        let r = registry();
+        tx.send(true).unwrap();
+        supervise(r.clone(), info(ListenerState::Listening), async { Ok(()) }, stop).await;
+        assert_eq!(state(&r), ListenerState::Stopped);
+    }
+}
