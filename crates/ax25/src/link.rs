@@ -714,9 +714,11 @@ impl Link {
         match self.state {
             State::AwaitingConnection => out.push(self.u(true, Unnumbered::Sabm, true)),
             State::AwaitingRelease => out.push(self.u(true, Unnumbered::Disc, true)),
-            State::Connected | State::TimerRecovery
-                if !self.unacked.is_empty() || self.peer_busy =>
-            {
+            // An enquiry is out and unanswered: ask again, whatever caused it
+            // (data outstanding, a busy peer, or an idle poll); N2 tries
+            // bound it (F19).
+            State::TimerRecovery => out.push(self.s(true, Supervisory::Rr, true)),
+            State::Connected if !self.unacked.is_empty() || self.peer_busy => {
                 // Ask where the peer is before resending anything (6.4.11).
                 self.state = State::TimerRecovery;
                 out.push(self.s(true, Supervisory::Rr, true));
@@ -1233,6 +1235,38 @@ mod tests {
         assert!(b.set_busy(false, now).is_empty(), "no change, nothing sent");
     }
 
+    /// F19: an idle poll that's never answered is asked again on T1 until N2,
+    /// then the link closes; a late answer brings it back.
+    #[test]
+    fn an_unanswered_idle_poll_retries_then_closes() {
+        let (mut a, _, now) = connected();
+        let t3 = now + Duration::from_secs(60);
+        a.tick(t3);
+        assert_eq!(a.state(), State::TimerRecovery);
+        let mut enquiries = 1;
+        let mut last = Vec::new();
+        while let Some(d) = a.next_deadline() {
+            last = a.tick(d);
+            enquiries += frames(&last)
+                .iter()
+                .filter(|f| matches!(f.control, Control::S { pf: true, .. }) && f.command)
+                .count();
+        }
+        assert!(last.contains(&Event::Disconnected("link failed: too many retries")), "{last:?}");
+        assert_eq!(enquiries, 3, "the first, then N2 - 1 more before giving up");
+
+        // Late answer: back to normal, and queued data goes.
+        let (mut a, _, now) = connected();
+        a.tick(now + Duration::from_secs(60));
+        let d = a.next_deadline().unwrap();
+        a.tick(d);
+        assert_eq!(a.state(), State::TimerRecovery);
+        let answer = Control::S { kind: Supervisory::Rr, nr: 0, pf: true };
+        a.receive(&from_peer(&a, false, answer, b""), d);
+        assert_eq!(a.state(), State::Connected);
+        assert!(!frames(&a.send(PID_NONE, b"next", d)).is_empty());
+    }
+
     #[test]
     fn no_answer_gives_up_after_n2() {
         let (mut a, _) = pair();
@@ -1273,6 +1307,22 @@ mod tests {
         let out = c.receive(&i, now);
         assert!(
             matches!(&out[..], [Event::Transmit(f)] if matches!(f.control, Control::U { kind: Unnumbered::Dm, .. }))
+        );
+    }
+
+    #[test]
+    fn review_lost_idle_poll() {
+        let (mut a, _, _) = connected();
+        let idle = a.next_deadline().unwrap();
+        assert!(!frames(&a.tick(idle)).is_empty());
+        let retry = a.next_deadline().unwrap();
+        let _ = a.tick(retry);
+        let sent = a.send(0xf0, b"next", retry);
+        assert!(
+            a.state() != State::TimerRecovery || a.next_deadline().is_some() || !sent.is_empty(),
+            "state={:?}, backlog={}, no retry",
+            a.state(),
+            a.backlog()
         );
     }
 }

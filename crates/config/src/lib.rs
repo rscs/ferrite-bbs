@@ -842,6 +842,9 @@ fn default_maxframe() -> u8 {
     4
 }
 
+/// The largest NET/ROM packet ferrite sends: a 20-byte header and 236 bytes.
+pub const NETROM_PACKET: usize = 256;
+
 fn default_paclen() -> usize {
     256
 }
@@ -964,6 +967,17 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
         && !l.rsplit_once(':').is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok())
     {
         return Err(invalid("convers.link is host:port, e.g. \"hub.example.org:3600\""));
+    }
+    // A NET/ROM packet (a 20-byte header and up to 236 bytes of data) must fit
+    // in one AX.25 frame: a smaller paclen would split it, and the far end
+    // decodes each piece as a packet of its own (F25).
+    if config.netrom.call.is_some()
+        && let Some(port) = config.axip.iter().find(|p| p.paclen < NETROM_PACKET)
+    {
+        return Err(invalid(&format!(
+            "[[axip]] {}: paclen {} is too small for NET/ROM; it must be at least {NETROM_PACKET}",
+            port.name, port.paclen
+        )));
     }
 
     let mut warnings = Vec::new();
@@ -1124,6 +1138,23 @@ mod tests {
         let text = "[station]\ncallsign = \"Q1ABC\"\n[paths]\nsecrets_file = \"secrets.toml\"\n";
         let err = load(&write(dir.path(), "ferrite.toml", text)).unwrap_err();
         assert!(err.to_string().contains("secrets.toml:1:"), "{err}");
+    }
+
+    /// F25: with NET/ROM, every AX.25 port's paclen must hold a whole
+    /// NET/ROM packet.
+    #[test]
+    fn netrom_needs_a_paclen_that_holds_its_packets() {
+        let port = |paclen: usize| {
+            format!(
+                "[station]\ncallsign = \"Q1ABC\"\n[netrom]\ncall = \"Q1ABC-7\"\nalias = \"QNODE\"\n\
+                 [[axip]]\nname = \"TO-Q2XYZ\"\nkind = \"udp\"\npeer = \"192.0.2.1:10093\"\n\
+                 neighbor = \"Q2XYZ-7\"\npaclen = {paclen}\n"
+            )
+        };
+        let err = parse_err(&port(128));
+        assert!(err.to_string().contains("paclen 128 is too small for NET/ROM"), "{err}");
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load(&write(dir.path(), "ferrite.toml", &port(256))).is_ok());
     }
 
     #[test]

@@ -100,6 +100,8 @@ pub enum Out {
 enum CState {
     Connecting,
     Connected,
+    /// Closed by us: sending what's queued, then disconnecting (F20).
+    Closing,
     Disconnecting,
 }
 
@@ -333,7 +335,7 @@ impl Node {
     fn pump(&mut self, circuit: Circuit, now: Instant) -> Vec<Out> {
         let timeout = self.params.timeout;
         let Some(c) = self.circuits.get(&circuit) else { return vec![] };
-        if c.state != CState::Connected || c.peer_choked {
+        if !matches!(c.state, CState::Connected | CState::Closing) || c.peer_choked {
             return vec![];
         }
         let mut sends = Vec::new();
@@ -352,14 +354,36 @@ impl Node {
             let p = self.packet(&remote, Hdr(ti, tid, vs, vr), Opcode::Info, 0, data);
             sends.push(Out::Send { neighbor, packet: p });
         }
+        let drained = self.circuits.get(&circuit).is_some_and(|c| {
+            c.state == CState::Closing && c.pending.is_empty() && c.unacked.is_empty()
+        });
+        if drained {
+            sends.extend(self.abort(circuit, now));
+        }
         sends
     }
 
-    /// Closes a circuit.
+    /// Closes a circuit gracefully: what's queued is still sent and
+    /// acknowledged (bounded by the usual retries), then it disconnects.
     pub fn close(&mut self, circuit: Circuit, now: Instant) -> Vec<Out> {
+        let Some(c) = self.circuits.get_mut(&circuit) else { return vec![] };
+        match c.state {
+            CState::Connected => {
+                c.state = CState::Closing;
+                self.pump(circuit, now)
+            }
+            CState::Closing | CState::Disconnecting => vec![],
+            CState::Connecting => self.abort(circuit, now),
+        }
+    }
+
+    /// Disconnects a circuit at once, dropping anything not yet sent.
+    pub fn abort(&mut self, circuit: Circuit, now: Instant) -> Vec<Out> {
         let timeout = self.params.timeout;
         let Some(c) = self.circuits.get_mut(&circuit) else { return vec![] };
         c.state = CState::Disconnecting;
+        c.pending.clear();
+        c.unacked.clear();
         c.deadline = Some(now + timeout);
         c.retries = 0;
         let (remote, ti, tid, neighbor) =
@@ -474,13 +498,18 @@ impl Node {
                 };
                 // Acknowledge what the peer has received.
                 let outstanding = c.vs.wrapping_sub(c.va);
-                if p.rx.wrapping_sub(c.va) <= outstanding {
+                if p.rx.wrapping_sub(c.va) <= outstanding && p.rx != c.va {
                     while c.va != p.rx {
                         c.unacked.pop_front();
                         c.va = c.va.wrapping_add(1);
                         c.retries = 0;
                     }
-                    c.deadline = if c.unacked.is_empty() { None } else { Some(now + timeout) };
+                    // Progress restarts the data timer; an unchanged N(R)
+                    // doesn't (F22). While disconnecting the disconnect owns
+                    // the timer (F21).
+                    if c.state != CState::Disconnecting {
+                        c.deadline = if c.unacked.is_empty() { None } else { Some(now + timeout) };
+                    }
                 }
                 c.peer_choked = p.flags & CHOKE != 0;
                 let mut resend = Vec::new();
@@ -613,7 +642,7 @@ impl Node {
                         ),
                     });
                 }
-                CState::Connected => {
+                CState::Connected | CState::Closing => {
                     for (seq, data) in unacked {
                         out.push(Out::Send {
                             neighbor: nb.clone(),
@@ -807,5 +836,58 @@ mod tests {
         }
         assert_eq!(last, vec![Out::Closed { circuit: c, reason: "timed out" }]);
         assert!(x.connect(&a("Q3DEF"), &a("Q9ZZZ-7"), now).is_err(), "no route");
+    }
+
+    #[test]
+    fn review_ack_during_close() {
+        // F21. Adapted: with a graceful close, the disconnect request goes out
+        // once the last data is acknowledged, not from close() itself. Every
+        // disconnect request is lost here; the late data acknowledgement must
+        // not cancel the retry timer, and the slot must be reclaimed at last.
+        let (mut x, mut y) = pair();
+        let now = Instant::now();
+        let (c, outs) = x.connect(&a("Q3DEF"), &a("Q2XYZ-7"), now).unwrap();
+        run(&mut x, &mut y, outs, true, now, &mut |_| false);
+        let mut first = x.send(c, b"last", now);
+        first.extend(x.close(c, now));
+        let mut lose_disc =
+            |b: &[u8]| Packet::decode(b).is_some_and(|p| p.opcode == Opcode::DisconnectRequest);
+        run(&mut x, &mut y, first, true, now, &mut lose_disc);
+        assert!(x.next_deadline().is_some(), "lost disconnect has no retry timer");
+        let mut closed = false;
+        while let Some(d) = x.next_deadline() {
+            closed |= x.tick(d).iter().any(|o| matches!(o, Out::Closed { .. }));
+        }
+        assert!(closed && x.backlog(c) == 0, "the slot is reclaimed after the retries");
+    }
+
+    #[test]
+    fn review_ack_progress() {
+        let (mut x, mut y) = pair();
+        let now = Instant::now();
+        let (c, outs) = x.connect(&a("Q3DEF"), &a("Q2XYZ-7"), now).unwrap();
+        let (_, _, ev) = run(&mut x, &mut y, outs, true, now, &mut |_| false);
+        let d = ev
+            .iter()
+            .find_map(|e| if let Out::Incoming { circuit, .. } = e { Some(*circuit) } else { None })
+            .unwrap();
+        let _lost = x.send(c, b"lost", now);
+        let later = now + Duration::from_secs(20);
+        let opposite = y.send(d, b"hi", later);
+        run(&mut x, &mut y, opposite, false, later, &mut |_| false);
+        assert!(!x.tick(now + Duration::from_secs(31)).is_empty(), "no retransmit at 31s");
+    }
+
+    #[test]
+    fn review_drain_on_close() {
+        let (mut x, mut y) = pair();
+        let now = Instant::now();
+        let (c, outs) = x.connect(&a("Q3DEF"), &a("Q2XYZ-7"), now).unwrap();
+        run(&mut x, &mut y, outs, true, now, &mut |_| false);
+        let payload = b"0123456789abcdef-last";
+        let mut events = x.send(c, payload, now);
+        events.extend(x.close(c, now));
+        let (_, received, _) = run(&mut x, &mut y, events, true, now, &mut |_| false);
+        assert_eq!(received, payload);
     }
 }
