@@ -225,21 +225,11 @@ impl<'a> Part<'a> {
     }
 }
 
-/// Splits at the blank line. The header keeps the blank line.
+/// Splits at the blank line ([`ferrite_core::message::split`], the rule
+/// every reader shares). The header keeps the blank line, as BODY[HEADER]
+/// returns it (RFC 3501 section 6.4.5).
 pub fn split_header(data: &[u8]) -> (&[u8], &[u8]) {
-    if data.starts_with(b"\r\n") {
-        return data.split_at(2);
-    }
-    if data.starts_with(b"\n") {
-        return data.split_at(1);
-    }
-    let crlf = data.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4);
-    let lf = data.windows(2).position(|w| w == b"\n\n").map(|i| i + 2);
-    match (crlf, lf) {
-        (Some(a), Some(b)) => data.split_at(a.min(b)),
-        (Some(a), None) | (None, Some(a)) => data.split_at(a),
-        (None, None) => (data, &data[data.len()..]),
-    }
+    data.split_at(ferrite_core::message::split(data).body_start)
 }
 
 /// The header block's fields, unfolded, in order.
@@ -580,5 +570,30 @@ mod tests {
         );
         let not = select_fields(h, &["subject".into(), "date".into(), "message-id".into()], true);
         assert_eq!(not, b"From: Q3DEF@Q1ABC.#NJ.USA.NOAM\r\nTo: tech@WW\r\n\r\n".to_vec());
+    }
+
+    /// F128's next cases: a multipart with a folded subject, a quoted
+    /// boundary parameter, a Latin-1 text part with a leading dot and
+    /// trailing blank lines, and a base64 binary attachment. Each part's
+    /// payload is exactly the bytes between its blank line and the next
+    /// delimiter, never re-encoded. `crates/daemon/tests/import_cli.rs`
+    /// checks the same file survives import and storage byte for byte.
+    #[test]
+    fn multipart_payloads_are_exact() {
+        let raw: &[u8] = include_bytes!("../testdata/multipart.eml");
+        let text: &[u8] = include_bytes!("../testdata/multipart-part1.bin");
+        let blob: &[u8] = include_bytes!("../testdata/multipart-part2.bin");
+        let m = Part::parse(raw);
+        assert_eq!((m.kind.as_str(), m.subtype.as_str()), ("multipart", "mixed"));
+        assert_eq!(m.param("boundary"), Some("=_b (x):y"));
+        assert_eq!(m.children.len(), 2);
+        let one = m.at(&[1]).unwrap();
+        assert_eq!(one.param("charset"), Some("iso-8859-1"));
+        assert_eq!(one.body, text, "the text part, byte for byte");
+        let two = m.at(&[2]).unwrap();
+        assert_eq!(two.encoding.as_deref(), Some("BASE64"));
+        assert_eq!(two.body, blob, "the attachment, as sent");
+        let subject = fields(m.header).into_iter().find(|(n, _)| n.eq_ignore_ascii_case("subject"));
+        assert_eq!(subject.map(|(_, v)| v).as_deref(), Some("A folded subject line"));
     }
 }

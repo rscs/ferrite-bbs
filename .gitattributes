@@ -1,0 +1,2 @@
+# Test fixtures are exact bytes (CRLF, Latin-1, binary): never convert them.
+crates/imap/testdata/** binary

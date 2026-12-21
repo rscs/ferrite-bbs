@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+ferrite-core.workspace = true
 ferrite-mailbox.workspace = true
 ferrite-store.workspace = true
 ferrite-tls = { version = "0.1.0", path = "../tls" }

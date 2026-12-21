@@ -148,15 +148,18 @@ async fn send(io: &mut Io, data: &[u8]) -> io::Result<()> {
 }
 
 /// A multi-line block: dot-stuffed lines, then the terminating dot.
+/// A multi-line response: `first`, then `body` with every line ending in
+/// CRLF (stored mail may use bare LF) and dot-stuffed, then the dot
+/// (RFC 3977 section 3.1.1).
 fn block(first: &str, body: &[u8]) -> Vec<u8> {
     let mut out = format!("{first}\r\n").into_bytes();
     for line in body.split_inclusive(|&b| b == b'\n') {
-        if line.starts_with(b".") {
+        let bare = line.strip_suffix(b"\n").unwrap_or(line);
+        let bare = bare.strip_suffix(b"\r").unwrap_or(bare);
+        if bare.starts_with(b".") {
             out.push(b'.');
         }
-        out.extend_from_slice(line);
-    }
-    if !out.ends_with(b"\n") {
+        out.extend_from_slice(bare);
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(b".\r\n");
@@ -172,21 +175,19 @@ fn lines_block(first: &str, lines: &[String]) -> Vec<u8> {
     block(first, body.as_bytes())
 }
 
-/// Splits a stored message at the blank line; the header keeps its line
-/// endings but not the blank line.
+/// Splits a stored message at the blank line ([`ferrite_core::message::split`]);
+/// the header keeps its line endings but not the blank line.
 fn split(raw: &[u8]) -> (&[u8], &[u8]) {
-    match raw.windows(4).position(|w| w == b"\r\n\r\n") {
-        Some(i) => (&raw[..i + 2], &raw[i + 4..]),
-        None if raw.starts_with(b"\r\n") => (&raw[..0], &raw[2..]),
-        None => (raw, &raw[raw.len()..]),
-    }
+    let s = ferrite_core::message::split(raw);
+    (&raw[..s.header_end], &raw[s.body_start..])
 }
 
 /// The value of a header field, unfolded.
 fn field(header: &[u8], name: &str) -> Option<String> {
     let text = String::from_utf8_lossy(header);
     let mut found: Option<String> = None;
-    for line in text.split("\r\n") {
+    // Lines end in CRLF, or bare LF in some stored mail.
+    for line in text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)) {
         if line.starts_with([' ', '\t']) {
             if let Some(v) = found.as_mut() {
                 v.push(' ');
@@ -1005,6 +1006,10 @@ fn article<'a>(raw: &'a [u8], group: &str, host: &str, e: &ListEntry) -> (Vec<u8
         out.extend_from_slice(format!("Path: {host}!not-for-mail\r\n").as_bytes());
     }
     out.extend_from_slice(header);
+    // A header with no blank line after it may lack a final line end.
+    if !out.is_empty() && !out.ends_with(b"\n") {
+        out.extend_from_slice(b"\r\n");
+    }
     if field(header, "Message-ID").is_none() {
         out.extend_from_slice(format!("Message-ID: <{}@{host}>\r\n", e.message_id).as_bytes());
     }
@@ -1062,5 +1067,70 @@ mod tests {
             b"222 4 <77@q1abc.example.org>\r\nbody\r\n..dot\r\n.\r\n".to_vec()
         );
         assert_eq!(field(&h, "message-id").as_deref(), Some("<77@q1abc.example.org>"));
+    }
+
+    /// F127: HEAD, BODY, and ARTICLE describe the same message whatever its
+    /// line endings: LF only, no header, mixed, a header with no body, and
+    /// headerless text. On the wire every line ends in CRLF and a leading dot
+    /// is doubled.
+    #[test]
+    fn head_body_and_article_agree() {
+        let e = ListEntry {
+            uid: 1,
+            message_id: 9,
+            bid: None,
+            kind: Some('B'),
+            size: 0,
+            to_addr: None,
+            from_addr: None,
+            subject: None,
+            date_sent: None,
+            received_at: None,
+            held: None,
+            read: false,
+        };
+        let cases: &[(&[u8], &[&str], &[&str])] = &[
+            (b"Subject: hi\n\nfirst\n.second\n", &["Subject: hi"], &["first", "..second"]),
+            (b"\r\nfirst\r\n\r\nsecond\r\n", &[], &["first", "", "second"]),
+            (
+                b"Subject: hi\n\r\nfirst\r\n\r\nsecond\r\n",
+                &["Subject: hi"],
+                &["first", "", "second"],
+            ),
+            (b"Subject: hi\r\nX-Note: header only", &["Subject: hi", "X-Note: header only"], &[]),
+            (b"no header here\r\nat all\r\n", &[], &["no header here", "at all"]),
+        ];
+        let added = ["Path: q1abc.example.org!not-for-mail", "Message-ID: <9@q1abc.example.org>"];
+        for &(raw, head, body) in cases {
+            let (h, b) = article(raw, "", "q1abc.example.org", &e);
+            let lines = |block: Vec<u8>| -> Vec<String> {
+                let text = String::from_utf8(block).unwrap();
+                assert!(!text.replace("\r\n", "").contains('\n'), "bare LF on the wire: {text:?}");
+                let mut l: Vec<String> = text.split("\r\n").map(String::from).collect();
+                assert_eq!(l.pop().as_deref(), Some(""), "{text:?}");
+                assert_eq!(l.pop().as_deref(), Some("."), "{text:?}");
+                l.remove(0);
+                l
+            };
+            let mut want_head: Vec<String> = vec![added[0].into()];
+            want_head.extend(head.iter().map(|s| s.to_string()));
+            want_head.push(added[1].into());
+            let got_head = lines(block("221", &h));
+            assert_eq!(got_head, want_head, "HEAD of {:?}", String::from_utf8_lossy(raw));
+            let got_body = lines(block("222", b));
+            assert_eq!(got_body, body, "BODY of {:?}", String::from_utf8_lossy(raw));
+            let mut whole = h.clone();
+            whole.extend_from_slice(b"\r\n");
+            whole.extend_from_slice(b);
+            let mut want = want_head.clone();
+            want.push(String::new());
+            want.extend(body.iter().map(|s| s.to_string()));
+            assert_eq!(
+                lines(block("220", &whole)),
+                want,
+                "ARTICLE of {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
     }
 }

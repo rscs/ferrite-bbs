@@ -104,3 +104,24 @@ fn the_report_shows_how_current_the_source_is() {
     assert!(row(&after).contains(" 2 "), "{after}");
     assert!(row(&after).ends_with("2_Q3DEF"), "{after}");
 }
+
+/// F128's next cases, through import and storage: the multipart fixture
+/// the IMAP tests take apart (a binary attachment, a folded subject, a
+/// quoted boundary, a Latin-1 part with a leading dot, trailing blank lines)
+/// comes out of the store exactly as it was in the spool.
+#[test]
+fn a_multipart_message_survives_import_byte_for_byte() {
+    let eml: &[u8] = include_bytes!("../../imap/testdata/multipart.eml");
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir(d.path().join("mail")).unwrap();
+    let mut spool = b"From q3def Sat Dec 19 14:51:19 2026\r\n".to_vec();
+    spool.extend_from_slice(eml);
+    std::fs::write(d.path().join("mail/tech.txt"), &spool).unwrap();
+    let out = import(d.path());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    let store = ferrite_store::Store::open(&d.path().join("result.db")).unwrap();
+    let tech = store.area_id("tech").unwrap().unwrap();
+    let entry = store.list_area(tech, 0).unwrap().remove(0);
+    let (_, raw) = store.read_message(tech, entry.uid, 0).unwrap().unwrap();
+    assert_eq!(raw.raw, eml, "stored byte for byte");
+}

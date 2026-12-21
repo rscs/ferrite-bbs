@@ -816,6 +816,7 @@ dependencies = [
 name = "ferrite-imap"
 version = "0.1.0"
 dependencies = [
+ "ferrite-core",
  "ferrite-mailbox",
  "ferrite-store",
  "ferrite-tls",
