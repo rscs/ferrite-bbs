@@ -8,6 +8,7 @@ pub mod access;
 pub mod auth;
 mod chat;
 pub mod deliver;
+pub mod paging;
 pub mod session;
 pub mod terminal;
 pub mod wp;

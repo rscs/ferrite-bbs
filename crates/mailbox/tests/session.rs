@@ -344,3 +344,23 @@ async fn an_rri_batch_pasted_at_the_prompt() {
         [(Some('T'), Some("52548@ntsia".into())), (Some('T'), Some("54457@ntswi".into()))]
     );
 }
+
+/// PAGE sets the page length, saved with the account; long output stops at
+/// the more-prompt, Enter continues, Q drops the rest.
+#[tokio::test]
+async fn paging_at_the_prompt() {
+    let (cx, _) = context(vec![]);
+    let (_, out) = session(&cx, &["q3def", "secret-3", "PAGE 5", "?", "", "q", "PAGE", "B"]).await;
+    assert!(out.contains("Paging: 5 lines per page."), "{out}");
+    assert_eq!(out.matches("-- more: Enter continues, Q stops --").count(), 2, "{out}");
+    assert!(!out.contains("PASSWD          change"), "Q dropped the end of the help:\n{out}");
+    // Saved: the next login pages the same way; PAGE 0 turns it off.
+    let (_, out) = session(&cx, &["q3def", "secret-3", "PAGE", "PAGE 0", "?", "B"]).await;
+    assert!(out.contains("Paging: 5 lines per page."), "{out}");
+    assert!(out.contains("Paging is off."), "{out}");
+    assert!(!out.contains("-- more"), "{out}");
+    assert!(out.contains("PASSWD          change"), "{out}");
+    // Out of range.
+    let (_, out) = session(&cx, &["q3def", "secret-3", "PAGE 2", "B"]).await;
+    assert!(out.contains("Usage: PAGE n"), "{out}");
+}

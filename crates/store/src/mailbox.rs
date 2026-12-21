@@ -55,6 +55,8 @@ pub struct User {
     pub roles: String,
     pub expert: bool,
     pub last_login_at: Option<i64>,
+    /// Lines per page at the BBS prompt: `None` automatic, `Some(0)` off.
+    pub page_lines: Option<i64>,
 }
 
 impl User {
@@ -119,11 +121,11 @@ fn user_row(r: &Row<'_>) -> rusqlite::Result<User> {
         roles: r.get(7)?,
         expert: r.get(8)?,
         last_login_at: r.get(9)?,
+        page_lines: r.get(10)?,
     })
 }
 
-const USER_COLUMNS: &str =
-    "id, login, callsign, name, home_bbs, email, password_hash, roles, expert, last_login_at";
+const USER_COLUMNS: &str = "id, login, callsign, name, home_bbs, email, password_hash, roles, expert, last_login_at, page_lines";
 
 /// A message waiting in the forward queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -484,6 +486,13 @@ impl Tx<'_> {
     pub fn set_password_hash(&self, user_id: i64, hash: &str) -> Result<()> {
         self.tx
             .execute("UPDATE users SET password_hash = ?2 WHERE id = ?1", params![user_id, hash])?;
+        Ok(())
+    }
+
+    /// A user's page length: `None` automatic, `Some(0)` off.
+    pub fn set_page_lines(&self, user_id: i64, lines: Option<i64>) -> Result<()> {
+        self.tx
+            .execute("UPDATE users SET page_lines = ?2 WHERE id = ?1", params![user_id, lines])?;
         Ok(())
     }
 

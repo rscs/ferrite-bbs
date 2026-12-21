@@ -26,6 +26,8 @@ const SE: u8 = 240;
 const OPT_ECHO: u8 = 1;
 #[cfg(test)]
 const OPT_SGA: u8 = 3;
+/// Negotiate About Window Size (RFC 1073): the client reports its screen.
+const OPT_NAWS: u8 = 31;
 
 /// The longest input line kept, in bytes. Longer input is split.
 pub const MAX_LINE: usize = 4096;
@@ -49,6 +51,12 @@ pub struct TelnetTerminal<S> {
     line: Vec<u8>,
     /// Options we have agreed to perform.
     will_echo: bool,
+    /// We asked the client for its window size (DO NAWS).
+    naws_asked: bool,
+    /// The client's screen, `(columns, rows)`, from NAWS.
+    size: Option<(u16, u16)>,
+    /// The subnegotiation being received.
+    sub: Vec<u8>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> TelnetTerminal<S> {
@@ -60,6 +68,47 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TelnetTerminal<S> {
             after_cr: false,
             line: Vec::new(),
             will_echo: false,
+            naws_asked: false,
+            size: None,
+            sub: Vec::new(),
+        }
+    }
+
+    /// For a session we answered: asks the client to report its window size,
+    /// so long output can be paged to fit. Clients that don't do NAWS refuse,
+    /// and nothing changes.
+    pub async fn start(&mut self) -> io::Result<()> {
+        self.naws_asked = true;
+        self.send(&[IAC, DO, OPT_NAWS]).await
+    }
+
+    /// One byte of a subnegotiation (after IAC SB). A NAWS report sets the
+    /// window size; anything else is skipped.
+    fn sub_byte(&mut self, b: u8) {
+        match self.state {
+            State::Sub if b == IAC => self.state = State::SubIac,
+            State::Sub => {
+                if self.sub.len() < 64 {
+                    self.sub.push(b);
+                }
+            }
+            State::SubIac if b == SE => {
+                self.state = State::Data;
+                if let [OPT_NAWS, w1, w0, h1, h0, ..] = self.sub[..] {
+                    let (cols, rows) = (u16::from_be_bytes([w1, w0]), u16::from_be_bytes([h1, h0]));
+                    self.size = (cols > 0 && rows > 0).then_some((cols, rows));
+                }
+                self.sub.clear();
+            }
+            State::SubIac => {
+                // IAC IAC is a data byte 255; anything else is malformed and
+                // skipped.
+                if b == IAC && self.sub.len() < 64 {
+                    self.sub.push(IAC);
+                }
+                self.state = State::Sub;
+            }
+            _ => {}
         }
     }
 
@@ -89,7 +138,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TelnetTerminal<S> {
                 State::Iac => {
                     self.state = match b {
                         WILL | WONT | DO | DONT => State::Option(b),
-                        SB => State::Sub,
+                        SB => {
+                            self.sub.clear();
+                            State::Sub
+                        }
                         _ => State::Data,
                     }
                 }
@@ -97,12 +149,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TelnetTerminal<S> {
                     self.state = State::Data;
                     self.negotiate(verb, b).await?;
                 }
-                State::Sub => {
-                    if b == IAC {
-                        self.state = State::SubIac;
-                    }
-                }
-                State::SubIac => self.state = if b == SE { State::Data } else { State::Sub },
+                State::Sub | State::SubIac => self.sub_byte(b),
             }
         }
     }
@@ -125,7 +172,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TelnetTerminal<S> {
                 self.send(&[IAC, WONT, OPT_ECHO]).await
             }
             (DONT, _) => Ok(()),
-            // The client offers to do something: refuse it.
+            // The client will report its window size: welcome, and if we
+            // didn't ask, say yes.
+            (WILL, OPT_NAWS) if self.naws_asked => Ok(()),
+            (WILL, OPT_NAWS) => {
+                self.naws_asked = true;
+                self.send(&[IAC, DO, OPT_NAWS]).await
+            }
+            // The client offers to do something else: refuse it.
             (WILL, o) => self.send(&[IAC, DONT, o]).await,
             (WONT, _) => Ok(()),
             _ => Ok(()),
@@ -196,7 +250,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
                     match b {
                         IAC => self.line.push(IAC),
                         WILL | WONT | DO | DONT => self.state = State::Option(b),
-                        SB => self.state = State::Sub,
+                        SB => {
+                            self.sub.clear();
+                            self.state = State::Sub;
+                        }
                         _ => {} // NOP, AYT, and the rest: ignored
                     }
                 }
@@ -204,12 +261,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
                     self.state = State::Data;
                     self.negotiate(verb, b).await?;
                 }
-                State::Sub => {
-                    if b == IAC {
-                        self.state = State::SubIac;
-                    }
-                }
-                State::SubIac => self.state = if b == SE { State::Data } else { State::Sub },
+                State::Sub | State::SubIac => self.sub_byte(b),
             }
             if done {
                 return Ok(Some(std::mem::take(&mut self.line)));
@@ -241,6 +293,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
             }
             _ => Ok(()),
         }
+    }
+
+    fn size(&self) -> Option<(u16, u16)> {
+        self.size
     }
 
     async fn bridge(&mut self, mut remote: tokio::net::TcpStream) -> io::Result<()> {
@@ -320,8 +376,32 @@ mod tests {
         .concat();
         let (lines, replies) = lines_from(&input).await;
         assert_eq!(lines, vec!["hello\u{ff}"]);
-        // Refused TTYPE, NAWS, and SGA.
-        assert_eq!(replies, [IAC, WONT, 24, IAC, DONT, 31, IAC, WONT, OPT_SGA]);
+        // Refused TTYPE and SGA; NAWS accepted.
+        assert_eq!(replies, [IAC, WONT, 24, IAC, DO, OPT_NAWS, IAC, WONT, OPT_SGA]);
+    }
+
+    #[tokio::test]
+    async fn naws_reports_the_window_size() {
+        // 80 x 255: the 255 is doubled inside the subnegotiation.
+        let input = [
+            &[IAC, WILL, OPT_NAWS][..],
+            &[IAC, SB, OPT_NAWS, 0, 80, 0, IAC, IAC, IAC, SE],
+            b"hi\r\n",
+            &[IAC, SB, OPT_NAWS, 0, 120, 0, 40, IAC, SE],
+            b"again\r\n",
+        ]
+        .concat();
+        let (client, server) = duplex(4096);
+        let mut t = TelnetTerminal::new(server, "test");
+        let (mut cr, mut cw) = tokio::io::split(client);
+        cw.write_all(&input).await.unwrap();
+        assert_eq!(t.read_line().await.unwrap().as_deref(), Some("hi"));
+        assert_eq!(t.size(), Some((80, 255)));
+        assert_eq!(t.read_line().await.unwrap().as_deref(), Some("again"));
+        assert_eq!(t.size(), Some((120, 40)), "a resize");
+        let mut reply = [0u8; 3];
+        tokio::io::AsyncReadExt::read_exact(&mut cr, &mut reply).await.unwrap();
+        assert_eq!(reply, [IAC, DO, OPT_NAWS]);
     }
 
     #[tokio::test]

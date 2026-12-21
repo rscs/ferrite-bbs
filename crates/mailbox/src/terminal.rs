@@ -64,6 +64,28 @@ pub trait Terminal: Send {
     fn write_bytes(&mut self, _bytes: &[u8]) -> impl Future<Output = io::Result<()>> + Send {
         async { Err(io::Error::new(io::ErrorKind::Unsupported, "not a binary connection")) }
     }
+    /// The client's screen, `(columns, rows)`, if it reports it (telnet NAWS,
+    /// the SSH pty). It may change during the session.
+    fn size(&self) -> Option<(u16, u16)> {
+        None
+    }
+    /// Lines per page when neither the user nor the client says: 24, or 0
+    /// (no paging) where pausing costs a round trip over the air.
+    fn default_page_lines(&self) -> u16 {
+        24
+    }
+    /// Paging controls, for the pager the session runs on (see
+    /// `crate::paging`); other terminals ignore them. The user's page length
+    /// (`None` automatic, `Some(0)` off).
+    fn set_page_lines(&mut self, _lines: Option<u16>) {}
+    /// The user's setting and the page length in effect (0 for off).
+    fn page_lines(&self) -> (Option<u16>, usize) {
+        (None, 0)
+    }
+    /// Turns paging off while something else owns the screen (chat).
+    fn suspend_paging(&mut self, _suspended: bool) {}
+    /// A new page starts here (the session's prompt).
+    fn reset_paging(&mut self) {}
     /// Where the user is connected from, for logs, e.g. `telnet 44.68.41.2:51000`.
     fn peer(&self) -> String;
 }

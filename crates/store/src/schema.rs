@@ -166,4 +166,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     -- Sent is found by origin ("mailbox:LOGIN", "smtp:LOGIN", ...).
     CREATE INDEX messages_origin ON messages (origin);
     "#,
+    // 6: a user's page length at the BBS prompt. NULL: automatic; 0: off.
+    r#"
+    ALTER TABLE users ADD COLUMN page_lines INTEGER;
+    "#,
 ];

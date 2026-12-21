@@ -25,6 +25,8 @@ pub struct SshTerminal {
     after_cr: bool,
     /// Inside an escape sequence (arrow keys and the like), which is ignored.
     escape: Escape,
+    /// The pty size, `cols << 16 | rows`, updated on window changes.
+    size: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl std::fmt::Debug for SshTerminal {
@@ -61,7 +63,14 @@ impl SshTerminal {
             peer,
             after_cr: false,
             escape: Escape::None,
+            size: Default::default(),
         }
+    }
+
+    /// Shares the pty size the connection keeps up to date.
+    pub fn with_size(mut self, size: std::sync::Arc<std::sync::atomic::AtomicU32>) -> Self {
+        self.size = size;
+        self
     }
 
     async fn send(&self, data: Vec<u8>) -> io::Result<()> {
@@ -235,6 +244,12 @@ impl Terminal for SshTerminal {
     async fn set_echo(&mut self, echo: bool) -> io::Result<()> {
         self.echo = echo;
         Ok(())
+    }
+
+    fn size(&self) -> Option<(u16, u16)> {
+        let v = self.size.load(std::sync::atomic::Ordering::Relaxed);
+        let (cols, rows) = ((v >> 16) as u16, (v & 0xffff) as u16);
+        (cols > 0 && rows > 0).then_some((cols, rows))
     }
 
     fn peer(&self) -> String {

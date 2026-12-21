@@ -90,8 +90,16 @@ struct Conn {
 #[derive(Default)]
 struct Chan {
     pty: bool,
+    /// The pty's size, `cols << 16 | rows` (0: unknown), shared with the
+    /// session's terminal so resizes reach it.
+    size: Arc<std::sync::atomic::AtomicU32>,
     /// Keystrokes for the running mailbox session.
     input: Option<mpsc::Sender<Vec<u8>>>,
+}
+
+/// A pty size for sharing: columns and rows, each capped at 65535.
+fn pack_size(cols: u32, rows: u32) -> u32 {
+    (cols.min(0xffff) << 16) | rows.min(0xffff)
 }
 
 impl Conn {
@@ -175,8 +183,8 @@ impl russh::server::Handler for Conn {
         &mut self,
         channel: ChannelId,
         _term: &str,
-        _cols: u32,
-        _rows: u32,
+        cols: u32,
+        rows: u32,
         _pix_w: u32,
         _pix_h: u32,
         _modes: &[(russh::Pty, u32)],
@@ -185,10 +193,26 @@ impl russh::server::Handler for Conn {
         match self.channels.get_mut(&channel) {
             Some(c) => {
                 c.pty = true;
+                c.size.store(pack_size(cols, rows), std::sync::atomic::Ordering::Relaxed);
                 session.channel_success(channel)
             }
             None => session.channel_failure(channel),
         }
+    }
+
+    async fn window_change_request(
+        &mut self,
+        channel: ChannelId,
+        cols: u32,
+        rows: u32,
+        _pix_w: u32,
+        _pix_h: u32,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if let Some(c) = self.channels.get(&channel) {
+            c.size.store(pack_size(cols, rows), std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     async fn shell_request(
@@ -206,7 +230,8 @@ impl russh::server::Handler for Conn {
         chan.input = Some(tx);
         let handle = session.handle();
         let term =
-            SshTerminal::new(rx, handle.clone(), channel, chan.pty, format!("ssh {}", self.peer));
+            SshTerminal::new(rx, handle.clone(), channel, chan.pty, format!("ssh {}", self.peer))
+                .with_size(chan.size.clone());
         let (cx, peer) = (self.server.mailbox.clone(), self.peer);
         tokio::spawn(async move {
             let mut term = term;

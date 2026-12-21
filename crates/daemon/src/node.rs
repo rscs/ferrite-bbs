@@ -150,6 +150,11 @@ impl Terminal for CircuitTerminal {
         true
     }
 
+    /// No paging by default over the air: each pause costs a round trip.
+    fn default_page_lines(&self) -> u16 {
+        0
+    }
+
     async fn read_bytes(&mut self, n: usize) -> io::Result<Option<Vec<u8>>> {
         while self.buf.len() < n {
             match self.recv().await {

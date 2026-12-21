@@ -51,6 +51,7 @@ mod tests {
             roles: roles.into(),
             expert: false,
             last_login_at: None,
+            page_lines: None,
         }
     }
 

@@ -134,7 +134,14 @@ pub async fn run<T: Terminal>(t: &mut T, cx: &Context, identity: Identity) -> io
     let id = cx.next_id.fetch_add(1, Ordering::Relaxed);
     lock(&cx.online).insert(id, user.login.clone());
     tracing::info!(user = %user.login, peer = %t.peer(), "mailbox login");
-    let result = Session::new(cx, user).run(t).await;
+    // Interactive output is paged. A BBS logging in to forward never is.
+    let setting = if user.has_role("bbs") {
+        Some(0)
+    } else {
+        user.page_lines.map(|n| u16::try_from(n.max(0)).unwrap_or(u16::MAX))
+    };
+    let mut paged = crate::paging::Paged::new(t, setting, cx.idle_timeout);
+    let result = Session::new(cx, user).run(&mut paged).await;
     lock(&cx.online).remove(&id);
     result
 }
@@ -319,6 +326,7 @@ impl<'a> Session<'a> {
         }
 
         loop {
+            t.reset_paging();
             self.prompt(t).await?;
             let line = match read(t, self.cx).await? {
                 Ok(l) => l,
@@ -406,7 +414,11 @@ impl<'a> Session<'a> {
             "NODES" => self.nodes(t, rest).await?,
             "CONV" | "CHAT" if self.cx.chat.is_some() => {
                 let hub = self.cx.chat.clone().expect("checked");
-                if let Some(ended) = crate::chat::run(t, self.cx, &hub, &self.user, rest).await? {
+                // Chat arrives on its own; a more-prompt would hold it up.
+                t.suspend_paging(true);
+                let ended = crate::chat::run(t, self.cx, &hub, &self.user, rest).await;
+                t.suspend_paging(false);
+                if let Some(ended) = ended? {
                     return Ok(Flow::End(ended));
                 }
             }
@@ -421,6 +433,8 @@ impl<'a> Session<'a> {
             "USERS" if sysop => self.users(t).await?,
             "SETROLE" if sysop => self.set_role(t, rest).await?,
             "PASSWD" => self.passwd(t, rest).await?,
+            // OP is FBB's name for it.
+            "PAGE" | "OP" => self.page(t, rest).await?,
             _ => t.write_text(&format!("Unknown command {cmd}. Type ? for help.\n")).await?,
         }
         Ok(Flow::Continue)
@@ -440,6 +454,7 @@ impl<'a> Session<'a> {
              X               expert mode on/off\n\
              NODES [node]    the NET/ROM node table, or the routes to one node\n\
              I  U  B         info, who's online, bye\n\
+             PAGE [n|AUTO]   lines per page (0 for no paging)\n\
              PASSWD          change your password\n",
         );
         if self.cx.chat.is_some() {
@@ -458,6 +473,37 @@ impl<'a> Session<'a> {
             );
         }
         t.write_text(&h).await
+    }
+
+    /// `PAGE`: show the page length; `PAGE n` sets it (0 for off); `PAGE
+    /// AUTO` follows the screen again.
+    async fn page<T: Terminal>(&mut self, t: &mut T, rest: &str) -> io::Result<()> {
+        let rest = rest.trim();
+        if !rest.is_empty() {
+            let setting = if rest.eq_ignore_ascii_case("auto") {
+                None
+            } else {
+                match rest.parse::<u16>() {
+                    Ok(n) if n == 0 || (4..=500).contains(&n) => Some(n),
+                    _ => {
+                        return t
+                            .write_text("Usage: PAGE n (4 to 500), PAGE 0 for none, or PAGE AUTO\n")
+                            .await;
+                    }
+                }
+            };
+            let (id, stored) = (self.user.id, setting.map(i64::from));
+            self.store(move |s| s.transaction(|tx| tx.set_page_lines(id, stored))).await?;
+            self.user.page_lines = stored;
+            t.set_page_lines(setting);
+        }
+        let (setting, now) = t.page_lines();
+        let how = match (setting, now) {
+            (Some(0), _) | (None, 0) => "Paging is off.".to_string(),
+            (Some(n), _) => format!("Paging: {n} lines per page."),
+            (None, n) => format!("Paging: {n} lines per page (automatic)."),
+        };
+        t.write_text(&format!("{how}\n")).await
     }
 
     // ---- areas ----
