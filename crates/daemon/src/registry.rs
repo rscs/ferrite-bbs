@@ -24,8 +24,12 @@ pub struct ListenerInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum ListenerState {
+    /// Configured, not bound yet.
+    Starting,
     Listening,
-    Failed { error: String },
+    Failed {
+        error: String,
+    },
 }
 
 /// The status report returned by the admin `status` command.
@@ -36,9 +40,18 @@ pub struct StatusReport {
     pub started_at: jiff::Timestamp,
     pub uptime_seconds: u64,
     pub config_path: String,
-    /// The configuration in effect, after defaults and path resolution. Secrets
-    /// are not part of it.
+    /// The configuration in effect, after defaults and path resolution: what
+    /// the daemon started with, plus what reloads applied live. Secrets are
+    /// not part of it.
     pub config: serde_json::Value,
+    /// The configuration as the files now say, when it differs from what's in
+    /// effect in a way that waits for a restart (see `pending_restart`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed: Option<serde_json::Value>,
+    /// Every configured listener has started, and none failed: the station
+    /// is serving (F61). Running isn't enough to be ready.
+    #[serde(default)]
+    pub ready: bool,
     /// When the configuration was last reloaded, if it has been.
     #[serde(default)]
     pub reloaded_at: Option<jiff::Timestamp>,
@@ -115,7 +128,12 @@ pub struct Registry {
     started: Instant,
     config_path: String,
     config: RwLock<serde_json::Value>,
+    proposed: RwLock<Option<serde_json::Value>>,
     reloaded: RwLock<(Option<jiff::Timestamp>, Vec<String>)>,
+    /// Startup has spawned everything it starts.
+    started_all: std::sync::atomic::AtomicBool,
+    /// The routing rules in use, for checking partner names (F63).
+    routes: RwLock<Option<ferrite_core::Live<ferrite_routing::Routes>>>,
     listeners: RwLock<Vec<ListenerInfo>>,
     sessions: RwLock<std::collections::BTreeMap<u64, SessionInfo>>,
     next_session: std::sync::atomic::AtomicU64,
@@ -132,7 +150,10 @@ impl Registry {
             started: Instant::now(),
             config_path,
             config: RwLock::new(serde_json::to_value(config).unwrap_or(serde_json::Value::Null)),
+            proposed: RwLock::new(None),
             reloaded: RwLock::new((None, Vec::new())),
+            started_all: std::sync::atomic::AtomicBool::new(false),
+            routes: RwLock::new(None),
             listeners: RwLock::new(Vec::new()),
             sessions: RwLock::new(std::collections::BTreeMap::new()),
             next_session: std::sync::atomic::AtomicU64::new(1),
@@ -193,13 +214,60 @@ impl Registry {
         hook.ok_or_else(|| "reloading isn't available".to_string())?()
     }
 
-    /// Records a reload: the configuration now in effect, and what waits for
-    /// a restart.
-    pub fn reloaded(&self, config: &Config, pending_restart: Vec<String>) {
-        *self.config.write().unwrap_or_else(|e| e.into_inner()) =
-            serde_json::to_value(config).unwrap_or(serde_json::Value::Null);
+    /// Records a reload: the configuration now in effect (startup values,
+    /// with what applied live), the files' version if it differs in a way
+    /// that waits for a restart, and what waits (F56, F57).
+    pub fn reloaded(
+        &self,
+        effective: serde_json::Value,
+        proposed: Option<serde_json::Value>,
+        pending_restart: Vec<String>,
+    ) {
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = effective;
+        *self.proposed.write().unwrap_or_else(|e| e.into_inner()) = proposed;
         *self.reloaded.write().unwrap_or_else(|e| e.into_inner()) =
             (Some(jiff::Timestamp::now()), pending_restart);
+    }
+
+    /// The routing rules partner names are checked against.
+    pub fn set_routes(&self, routes: ferrite_core::Live<ferrite_routing::Routes>) {
+        *self.routes.write().unwrap_or_else(|e| e.into_inner()) = Some(routes);
+    }
+
+    /// Keeps the partner list to those `partners` names, adding new ones.
+    pub fn reconcile_partners(&self, partners: &[ferrite_routing::Partner]) {
+        let mut known = self.partners.write().unwrap_or_else(|e| e.into_inner());
+        known.retain(|call, _| partners.iter().any(|p| p.call.eq_ignore_ascii_case(call)));
+        for p in partners {
+            let call = p.call.to_uppercase();
+            known.entry(call.clone()).or_insert_with(|| PartnerInfo {
+                call,
+                connect: p.connect.clone().unwrap_or_default(),
+                ..Default::default()
+            });
+        }
+    }
+
+    /// Startup has spawned every listener and worker it starts.
+    pub fn startup_done(&self) {
+        self.started_all.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Serving: startup is done, and every listener is listening (none still
+    /// starting, none failed).
+    pub fn ready(&self) -> bool {
+        self.started_all.load(std::sync::atomic::Ordering::SeqCst)
+            && self
+                .listeners
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .all(|l| l.state == ListenerState::Listening)
+    }
+
+    /// Connections in progress.
+    pub fn open_sessions(&self) -> usize {
+        self.sessions.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn set_broadcast(&self, tx: tokio::sync::mpsc::Sender<()>) {
@@ -215,11 +283,16 @@ impl Registry {
             );
         }
         if let Some(p) = &partner {
-            let known = self
-                .partners
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains_key(&p.to_ascii_uppercase());
+            // The rules as they are now, not the last round's list (F63).
+            let routes = self.routes.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let known = match routes {
+                Some(r) => r.get().partner.iter().any(|x| x.call.eq_ignore_ascii_case(p)),
+                None => self
+                    .partners
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&p.to_ascii_uppercase()),
+            };
             if !known {
                 return Err(format!("no forwarding partner {}", p.to_ascii_uppercase()));
             }
@@ -246,6 +319,8 @@ impl Registry {
             uptime_seconds: self.started.elapsed().as_secs(),
             config_path: self.config_path.clone(),
             config: self.config.read().unwrap_or_else(|e| e.into_inner()).clone(),
+            proposed: self.proposed.read().unwrap_or_else(|e| e.into_inner()).clone(),
+            ready: self.ready(),
             reloaded_at: self.reloaded.read().unwrap_or_else(|e| e.into_inner()).0,
             pending_restart: self.reloaded.read().unwrap_or_else(|e| e.into_inner()).1.clone(),
             listeners,

@@ -24,7 +24,22 @@ use tokio::sync::watch;
 use crate::registry::Registry;
 
 /// Runs the daemon until it receives Ctrl-C or SIGTERM.
+/// How long shutdown waits for connections and workers to finish.
+const DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Runs the daemon until SIGTERM or Ctrl-C.
 pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
+    run_until(loaded, shutdown_signal(), DRAIN).await
+}
+
+/// Runs the daemon until `shutdown` resolves. Shutdown then stops new
+/// connections and signals every worker, waits up to `drain` for connections
+/// and workers to finish, and lets the store finish what it was given (F62).
+pub async fn run_until(
+    loaded: Loaded,
+    shutdown: impl std::future::Future<Output = ()>,
+    drain: std::time::Duration,
+) -> anyhow::Result<()> {
     let config = &loaded.config;
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -42,11 +57,25 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         );
     }
 
+    // TLS files first: a certificate that can't be read stops startup before
+    // anything is opened or started (F60).
+    let tls = match &config.tls {
+        Some(t) => {
+            let loaded = ferrite_tls::Tls::load(&t.cert, &t.key)
+                .with_context(|| format!("loading the TLS certificate {}", t.cert.display()))?;
+            tracing::info!(cert = %t.cert.display(), "tls: certificate loaded");
+            Some(loaded)
+        }
+        None => None,
+    };
+
     std::fs::create_dir_all(&config.paths.data_dir)
         .with_context(|| format!("creating data directory {}", config.paths.data_dir.display()))?;
 
     let registry = Arc::new(Registry::new(loaded.path.display().to_string(), config));
     let (stop_tx, stop_rx) = watch::channel(false);
+    // Workers that shutdown waits for.
+    let mut workers = tokio::task::JoinSet::new();
 
     // The store, on its own thread.
     let db = config.paths.database();
@@ -81,7 +110,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         max_channels: 20,
     });
     if let Some(addr) = config.convers.link.as_ref().filter(|_| !isolated) {
-        tokio::spawn(ferrite_convers::link::run(
+        workers.spawn(ferrite_convers::link::run(
             chat.clone(),
             ferrite_convers::link::Settings::new(addr.clone()),
             stop_rx.clone(),
@@ -97,6 +126,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         )
         .with_chat(chat.clone()),
     );
+    registry.set_routes(mailbox.routes.clone());
 
     let forwarder = Arc::new(ferrite_fwd::Forwarder {
         store: mailbox.store.clone(),
@@ -133,9 +163,9 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         isolated,
     };
     let (logins, interval) = (sched.logins.clone(), sched.interval.clone());
-    tokio::spawn(forward::scheduler(sched, kick_rx, stop_rx.clone()));
+    workers.spawn(forward::scheduler(sched, kick_rx, stop_rx.clone()));
     let expire = Live::new(config.expire.clone());
-    tokio::spawn(forward::expiry(mailbox.store.clone(), expire.clone(), stop_rx.clone()));
+    workers.spawn(forward::expiry(mailbox.store.clone(), expire.clone(), stop_rx.clone()));
 
     if config.aprs.server.is_some() && !isolated {
         let call =
@@ -143,7 +173,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         // Like JNOS: without a configured passcode, compute it from the call.
         let passcode =
             loaded.secrets.aprs_passcode.map_or_else(|| ferrite_aprs::passcode(&call), i32::from);
-        tokio::spawn(ferrite_aprs::run(config.aprs.clone(), call, passcode, stop_rx.clone()));
+        workers.spawn(ferrite_aprs::run(config.aprs.clone(), call, passcode, stop_rx.clone()));
     }
 
     // White Pages: forget stale entries daily, whether or not this station
@@ -151,7 +181,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
     let (sends, expires) = wp_tasks(&config.wp);
     if expires {
         let (cx, age, mut stop) = (mailbox.clone(), config.wp.age_days, stop_rx.clone());
-        tokio::spawn(async move {
+        workers.spawn(async move {
             let mut wait = std::time::Duration::from_secs(10 * 60);
             loop {
                 tokio::select! {
@@ -174,7 +204,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
     // an hour later; the others wait for the next round (F51).
     if sends {
         let (cx, wpc, mut stop) = (mailbox.clone(), config.wp.clone(), stop_rx.clone());
-        tokio::spawn(async move {
+        workers.spawn(async move {
             let mut wait = std::time::Duration::from_secs(10 * 60);
             let mut retry: Option<Vec<String>> = None;
             loop {
@@ -243,19 +273,11 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         ));
     }
 
-    // TLS for every service that offers it.
-    let tls = match &config.tls {
-        Some(t) => {
-            let loaded = ferrite_tls::Tls::load(&t.cert, &t.key)
-                .with_context(|| format!("loading the TLS certificate {}", t.cert.display()))?;
-            tracing::info!(cert = %t.cert.display(), "tls: certificate loaded");
-            tokio::spawn(
-                loaded.clone().watch(std::time::Duration::from_secs(300), stop_rx.clone()),
-            );
-            Some(loaded)
-        }
-        None => None,
-    };
+    // TLS for every service that offers it (loaded at the start), reloaded
+    // when the files change.
+    if let Some(t) = &tls {
+        workers.spawn(t.clone().watch(std::time::Duration::from_secs(300), stop_rx.clone()));
+    }
 
     let smtp = Arc::new(ferrite_smtp::Server {
         mailbox: mailbox.clone(),
@@ -315,7 +337,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         unrecorded: Default::default(),
     };
     if !isolated {
-        tokio::spawn(client.run(std::time::Duration::from_secs(60), stop_rx.clone()));
+        workers.spawn(client.run(std::time::Duration::from_secs(60), stop_rx.clone()));
     }
 
     for addr in &config.finger.listen {
@@ -339,8 +361,14 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         let web_permit = permit_for(|c| c.web.permit.clone());
         let web = ferrite_web::Web::new(mailbox.clone(), Vec::new(), move || {
             let s = reg.status();
+            // Alive isn't ready: "ok" only when every listener is up (F61).
+            let failed = s
+                .listeners
+                .iter()
+                .any(|l| matches!(l.state, registry::ListenerState::Failed { .. }));
             serde_json::json!({
-                "status": "ok",
+                "status": if s.ready { "ok" } else if failed { "degraded" } else { "starting" },
+                "ready": s.ready,
                 "version": s.version,
                 "uptime_seconds": s.uptime_seconds,
                 "listeners": s.listeners,
@@ -349,15 +377,19 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         })
         .with_permit(web_permit);
         let registry = registry.clone();
-        tokio::spawn(async move {
-            let record = |state| {
+        let record = {
+            let (registry, https) = (registry.clone(), tls.is_some());
+            move |state| {
                 registry.set_listener(registry::ListenerInfo {
                     name: "web".into(),
-                    transport: if tls.is_some() { "https" } else { "http" }.into(),
+                    transport: if https { "https" } else { "http" }.into(),
                     address: addr.to_string(),
                     state,
                 })
-            };
+            }
+        };
+        record(registry::ListenerState::Starting);
+        tokio::spawn(async move {
             match tokio::net::TcpListener::bind(addr).await {
                 Ok(l) => {
                     tracing::info!(service = "web", %addr, "listening");
@@ -650,31 +682,86 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
     }
 
     let endpoint = loaded.admin_socket();
+    registry.set_listener(registry::ListenerInfo {
+        name: "admin".into(),
+        transport: "local".into(),
+        address: endpoint.display().to_string(),
+        state: registry::ListenerState::Starting,
+    });
     let mut admin = tokio::spawn({
         let registry = registry.clone();
         async move { admin::serve(&endpoint, registry, stop_rx).await }
     });
+    registry.startup_done();
 
-    tokio::select! {
-        () = shutdown_signal() => {
-            tracing::info!("shutdown requested");
-            let _ = stop_tx.send(true);
-            // Let the admin task remove its socket.
-            if let Err(e) = (&mut admin).await.context("admin task panicked")? {
-                tracing::warn!(error = %e, "admin endpoint stopped with an error");
-            }
-        }
+    let store = mailbox.store.clone();
+    let mut shutdown = std::pin::pin!(shutdown);
+    let fatal = tokio::select! {
+        () = &mut shutdown => None,
         result = &mut admin => {
             // The admin task ends before shutdown only when it couldn't start.
             // Another daemon owning the endpoint is fatal; anything else has
             // already been logged and recorded, and the daemon keeps running.
-            result.context("admin task panicked")??;
-            shutdown_signal().await;
-            tracing::info!("shutdown requested");
+            match result.context("admin task panicked").and_then(|r| r) {
+                Err(e) => Some(e),
+                Ok(()) => {
+                    shutdown.await;
+                    None
+                }
+            }
         }
+    };
+    tracing::info!("shutting down");
+    // Stop taking connections, and tell every worker, on every path (F62).
+    let _ = stop_tx.send(true);
+    if !admin.is_finished()
+        && let Ok(Err(e)) = (&mut admin).await
+    {
+        tracing::warn!(error = %e, "admin endpoint stopped with an error");
+    }
+    drain_work(&registry, &mut workers, drain).await;
+    // What the store was given before this finishes first.
+    if tokio::time::timeout(drain, store.call(|_| ())).await.is_err() {
+        tracing::warn!("the store didn't finish in time");
     }
     tracing::info!("ferrite-bbs stopped");
-    Ok(())
+    match fatal {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Waits for connections in progress and the workers to finish, up to
+/// `drain`; then says what's left, which ends with the process.
+async fn drain_work(
+    registry: &Registry,
+    workers: &mut tokio::task::JoinSet<()>,
+    drain: std::time::Duration,
+) {
+    let deadline = tokio::time::Instant::now() + drain;
+    while workers.join_next_with_deadline(deadline).await.is_some() {}
+    while registry.open_sessions() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let (left, sessions) = (workers.len(), registry.open_sessions());
+    if left > 0 || sessions > 0 {
+        tracing::warn!(workers = left, sessions, "shutdown: not finished in time; ending them");
+    }
+    workers.abort_all();
+}
+
+/// [`tokio::task::JoinSet::join_next`], until `deadline`.
+trait JoinUntil {
+    async fn join_next_with_deadline(&mut self, deadline: tokio::time::Instant) -> Option<()>;
+}
+
+impl JoinUntil for tokio::task::JoinSet<()> {
+    async fn join_next_with_deadline(&mut self, deadline: tokio::time::Instant) -> Option<()> {
+        match tokio::time::timeout_at(deadline, self.join_next()).await {
+            Ok(Some(_)) => Some(()),
+            _ => None,
+        }
+    }
 }
 
 async fn shutdown_signal() {

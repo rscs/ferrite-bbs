@@ -10,6 +10,16 @@
 //! - everything else (listeners, ports, AXIP, NET/ROM, convers, APRS, TLS
 //!   files, paths, logging) needs a restart: the reload says which, and leaves
 //!   them as they are.
+//!
+//! `status` shows the configuration in effect: what the daemon started with,
+//! with the live parts as last reloaded. Until a restart, what waits for it
+//! is listed against the startup values, so putting a setting back clears
+//! it, and the files' version is shown beside it (F56, F57).
+//!
+//! The routing rules come from the file the daemon started with. If that file
+//! was there and has gone, the reload fails and the rules in use stay: a file
+//! being replaced mustn't leave the station with none (F58). An empty file
+//! clears them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -56,10 +66,14 @@ pub struct Reloader {
     pub expire: Live<ferrite_config::Expire>,
     pub permits: Vec<(Live<Vec<Cidr>>, PermitOf)>,
     pub registry: Arc<crate::registry::Registry>,
+    /// The configuration the daemon started with: what's in effect for
+    /// everything that needs a restart.
+    startup: (Config, Secrets),
     /// The files as last loaded.
     current: Mutex<(Config, Secrets)>,
-    /// Changes waiting for a restart, reported until there is one.
-    pending: Mutex<BTreeSet<String>>,
+    /// Whether the routing rules in use came from the file (and not the
+    /// built-in defaults, for want of one).
+    routes_from_file: Mutex<bool>,
 }
 
 impl std::fmt::Debug for Reloader {
@@ -93,8 +107,9 @@ impl Reloader {
             expire,
             permits,
             registry,
+            routes_from_file: Mutex::new(config.paths.routes_file.exists()),
+            startup: (config.clone(), secrets.clone()),
             current: Mutex::new((config, secrets)),
-            pending: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -102,22 +117,39 @@ impl Reloader {
     /// says what it did. On an error nothing changes.
     pub fn reload(&self) -> Result<String, String> {
         let loaded = ferrite_config::load(&self.path).map_err(|e| format!("{e:#}"))?;
-        let routes_path = &loaded.config.paths.routes_file;
+        let (startup, startup_secrets) = &self.startup;
+        // Paths need a restart, so the rules come from the startup path.
+        let routes_path = &startup.paths.routes_file;
+        let mut from_file = self.routes_from_file.lock().unwrap_or_else(|e| e.into_inner());
         let routes = if routes_path.exists() {
-            Routes::load(routes_path).map_err(|e| format!("{e:#}"))?
+            Some(Routes::load(routes_path).map_err(|e| format!("{e:#}"))?)
+        } else if *from_file {
+            return Err(format!(
+                "{} is missing; the routing rules in use stay (an empty file clears them)",
+                routes_path.display()
+            ));
         } else {
-            Routes::default()
+            None
         };
 
         let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        let (applied, restart) = diff(&current.0, &current.1, &loaded.config, &loaded.secrets);
+        // What this reload changes, and what differs from startup in a way
+        // only a restart applies (recomputed each time, so a revert clears).
+        let (applied, _) = diff(&current.0, &current.1, &loaded.config, &loaded.secrets);
+        let (_, restart) = diff(startup, startup_secrets, &loaded.config, &loaded.secrets);
 
         // Live now.
         let new = &loaded.config;
-        let n = routes.partner.len();
-        let summary =
-            format!("{} ({n} partner{})", routes_path.display(), if n == 1 { "" } else { "s" });
-        self.routes.set(routes);
+        let summary = match routes {
+            Some(routes) => {
+                let n = routes.partner.len();
+                self.routes.set(routes);
+                *from_file = true;
+                format!("{} ({n} partner{})", routes_path.display(), if n == 1 { "" } else { "s" })
+            }
+            None => format!("{} (not found; built-in defaults)", routes_path.display()),
+        };
+        drop(from_file);
         self.mailbox.set(new.mailbox.clone());
         self.hold_older_than.set(hold_older_than(new));
         self.interval.set(forward_interval(new));
@@ -129,10 +161,11 @@ impl Reloader {
         *current = (loaded.config.clone(), loaded.secrets.clone());
         drop(current);
 
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        pending.extend(restart);
-        let pending: Vec<String> = pending.iter().cloned().collect();
-        self.registry.reloaded(&loaded.config, pending.clone());
+        let pending = restart;
+        let proposed =
+            (!pending.is_empty()).then(|| serde_json::Value::Object(to_map(&loaded.config)));
+        self.registry.reloaded(effective(startup, &loaded.config), proposed, pending.clone());
+        self.registry.reconcile_partners(&self.routes.get().partner);
 
         let mut msg = format!("reloaded {}: routing rules {summary}", self.path.display());
         if !applied.is_empty() {
@@ -193,6 +226,28 @@ fn diff(
         restart.push("the APRS passcode".into());
     }
     (applied, restart)
+}
+
+/// The configuration in effect after reloading `loaded`: `startup`, with the
+/// live sections and every listener's `permit` taken from `loaded`.
+fn effective(startup: &Config, loaded: &Config) -> serde_json::Value {
+    let (mut out, new) = (to_map(startup), to_map(loaded));
+    for k in LIVE {
+        match new.get(*k) {
+            Some(v) => out.insert((*k).to_string(), v.clone()),
+            None => out.remove(*k),
+        };
+    }
+    for k in LISTENERS {
+        let permit = new.get(*k).and_then(|v| v.get("permit")).cloned();
+        if let Some(o) = out.get_mut(*k).and_then(|v| v.as_object_mut()) {
+            match permit {
+                Some(p) => o.insert("permit".into(), p),
+                None => o.remove("permit"),
+            };
+        }
+    }
+    serde_json::Value::Object(out)
 }
 
 fn to_map(c: &Config) -> serde_json::Map<String, serde_json::Value> {

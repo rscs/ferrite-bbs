@@ -685,6 +685,22 @@ impl Default for Expire {
     }
 }
 
+impl Expire {
+    /// `at` as (hour, minute), or `None` if it isn't `HH:MM` with an hour
+    /// 0 to 23 and a minute 0 to 59. Loading refuses a config where it isn't.
+    pub fn time(&self) -> Option<(i8, i8)> {
+        let (h, m) = self.at.trim().split_once(':')?;
+        let digits = |s: &str, len: std::ops::RangeInclusive<usize>| {
+            len.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+        };
+        if !digits(h, 1..=2) || !digits(m, 2..=2) {
+            return None;
+        }
+        let (h, m): (i8, i8) = (h.parse().ok()?, m.parse().ok()?);
+        ((0..24).contains(&h) && (0..60).contains(&m)).then_some((h, m))
+    }
+}
+
 fn default_bulletin_days() -> u64 {
     30
 }
@@ -953,6 +969,12 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
         || !config.pop3.listen_tls.is_empty();
     if config.tls.is_none() && wants_tls {
         return Err(invalid("listen_tls is set, but there's no [tls] cert and key"));
+    }
+    if config.expire.time().is_none() {
+        return Err(invalid(&format!(
+            "expire.at is a time of day, HH:MM UTC (e.g. \"02:15\"), not {:?}",
+            config.expire.at
+        )));
     }
     if config.convers.default_channel > 32767 {
         return Err(invalid("convers.default_channel is a channel number, 0 to 32767"));

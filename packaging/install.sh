@@ -89,7 +89,13 @@ sum_of() { sha256sum < "$1" | cut -d' ' -f1; }
 started() {
     systemctl start "$SERVICE" || true
     sleep "${FERRITE_START_WAIT:-5}"
-    systemctl is-active --quiet "$SERVICE"
+    systemctl is-active --quiet "$SERVICE" || return 1
+    # Running isn't serving: wait until every listener is up and none failed.
+    # A binary too old to say is taken at its word.
+    if "$BIN" help ready >/dev/null 2>&1; then
+        runuser -u ferrite -- "$BIN" --config "$ETC/ferrite.toml" ready \
+            --wait "${FERRITE_READY_WAIT:-30}"
+    fi
 }
 
 # Stops the service and makes sure it stopped: a database can't be copied or

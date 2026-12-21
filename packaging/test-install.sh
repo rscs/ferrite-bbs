@@ -25,14 +25,17 @@ expect() {
     if "$@"; then ok "$what"; else bad "$what"; fi
 }
 
-# A fake ferrite-bbs: its version, a config check, and the database path.
-# A "broken" one fails to start (see the systemctl stand-in).
+# A fake ferrite-bbs: its version, a config check, the database path, and
+# readiness. A "broken" one fails to start (see the systemctl stand-in); an
+# "unready" one runs but never becomes ready.
 fake_binary() {
     cat <<EOF
 #!/usr/bin/env bash
 # fake ferrite-bbs $1 ${2:-}
 case "\$*" in
     --version) echo "ferrite-bbs $1" ;;
+    "help ready") exit 0 ;;
+    *" ready --wait "*) if grep -q '^# fake .* unready$' "\$0"; then exit 1; fi ;;
     *"check-config --database") echo "\$FAKE_DB" ;;
     *check-config) exit 0 ;;
 esac
@@ -58,7 +61,8 @@ setup() {
     fake_binary 1.0 > "$BIN"
     fake_binary 2.0 > "$T/v2"
     fake_binary 2.0 broken > "$T/v2-broken"
-    chmod +x "$BIN" "$T/v2" "$T/v2-broken"
+    fake_binary 2.0 unready > "$T/v2-unready"
+    chmod +x "$BIN" "$T/v2" "$T/v2-broken" "$T/v2-unready"
     echo v1-data > "$DB"
     echo active > "$T/state/service"
     shim systemctl '
@@ -129,6 +133,14 @@ expect "the database is this upgrade's backup" contents "$DB" v1-data
 replaced=$(find "$R/srv/bbs/backups" -maxdepth 1 -name 'replaced-*' | head -n 1)
 expect "the migrated database is kept" contents "$replaced/ferrite.db" migrated
 expect "the failed binary is kept" grep -q broken "$BIN.failed"
+expect "running the old version" active
+teardown
+
+echo "# an upgrade that runs but never becomes ready is rolled back"
+setup
+expect "the upgrade reports failure" bash -c '! "$0" "$1" > /dev/null 2>&1' "$INSTALL" "$T/v2-unready"
+expect "the old binary is back" version 1.0
+expect "the database is this upgrade's backup" contents "$DB" v1-data
 expect "running the old version" active
 teardown
 

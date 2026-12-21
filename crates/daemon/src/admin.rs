@@ -47,7 +47,11 @@ fn handle(request: &str, registry: &Registry) -> Response {
         Ok(Request::ForwardKick { partner }) => {
             let who = partner.clone().unwrap_or_else(|| "all partners".into());
             match registry.kick(partner) {
-                Ok(()) => Response::Ok { message: format!("forwarding to {who} now") },
+                Ok(()) => Response::Ok {
+                    message: format!(
+                        "asked the scheduler to forward to {who} now; `status` shows the result"
+                    ),
+                },
                 Err(e) => Response::Error { message: e },
             }
         }

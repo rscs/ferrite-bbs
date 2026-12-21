@@ -294,8 +294,11 @@ having changed nothing. Next it backs up the database to `backups/` beside
 it, keeping the last five. Each backup has a manifest naming the database and
 the two binaries, and checksums. The script keeps the old binary as
 `/usr/bin/ferrite-bbs.previous`, installs the new one, and starts the service
-again. If the new binary doesn't start, the old binary and this upgrade's
-own backup are put back automatically.
+again. It then waits up to 30 seconds for `ferrite-bbs ready`: every
+configured listener up, and none failed. If the new binary doesn't start, or
+starts but never becomes ready, the old binary and this upgrade's own backup
+are put back automatically. `ferrite-bbs ready` and `status` (`ready yes`) say
+the same at any time, as does the web's `/health` (`"ready": true`).
 
 To go back later:
 

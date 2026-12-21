@@ -112,8 +112,10 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|s| *s).await;
 }
 
-/// Updates each partner's queue depth in the registry, for `status`.
+/// Updates each partner's queue depth in the registry, for `status`, and
+/// drops partners the rules no longer name (F63).
 async fn publish(store: &StoreHandle, partners: &[Partner], registry: &crate::registry::Registry) {
+    registry.reconcile_partners(partners);
     let Ok(Ok(counts)) = store.call(|s| s.forward_counts()).await else { return };
     for p in partners {
         let call = p.call.to_uppercase();
@@ -232,12 +234,8 @@ pub async fn expiry(
     loop {
         // Read each day, so a reload changes the time and the age.
         let cfg = settings.get();
-        let (h, m) = cfg
-            .at
-            .split_once(':')
-            .and_then(|(h, m)| Some((h.parse::<i8>().ok()?, m.parse::<i8>().ok()?)))
-            .filter(|(h, m)| (0..24).contains(h) && (0..60).contains(m))
-            .unwrap_or((2, 15));
+        // Checked when the config was loaded (F59).
+        let (h, m) = cfg.time().unwrap_or((2, 15));
         let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::UTC);
         let today = now.date().at(h, m, 0, 0).to_zoned_datetime(jiff::tz::TimeZone::UTC).ok();
         let next = match today {

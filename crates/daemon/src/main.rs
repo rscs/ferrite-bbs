@@ -31,6 +31,17 @@ enum Command {
         #[arg(long)]
         database: bool,
     },
+    /// Wait until a running daemon is serving: every configured listener up,
+    /// none failed. Exits 0 when it is, 1 if it isn't by the deadline (the
+    /// installer uses this before calling an upgrade good).
+    Ready {
+        /// The admin socket or pipe. Defaults to the one named in the config.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// How long to wait, in seconds.
+        #[arg(long, default_value = "30")]
+        wait: u64,
+    },
     /// Show what a running daemon is doing.
     Status {
         /// The admin socket or pipe. Defaults to the one named in the config.
@@ -215,6 +226,7 @@ fn main() -> ExitCode {
         Command::Run => run(config_path),
         Command::CheckConfig { database } => check_config(config_path, database),
         Command::Status { socket, json } => status(config_path, socket, json),
+        Command::Ready { socket, wait } => ready(config_path, socket, wait),
         Command::ImportJnos { dir, db, unread } => import_jnos(dir, db, unread),
         Command::TranslateJnos { dir, output, callsign } => {
             route_cmd::station(&config_path, callsign.as_deref())
@@ -265,6 +277,15 @@ fn check_config(config_path: PathBuf, database: bool) -> anyhow::Result<ExitCode
             Ok(ExitCode::SUCCESS)
         }
         Ok(loaded) => {
+            // The certificate and key as startup loads them, so a file this
+            // user can't read fails here, not after the old daemon has been
+            // stopped (F60).
+            if let Some(t) = &loaded.config.tls
+                && let Err(e) = ferrite_tls::Tls::load(&t.cert, &t.key)
+            {
+                eprintln!("{}: [tls]: {e:#}", config_path.display());
+                return Ok(ExitCode::FAILURE);
+            }
             for w in &loaded.warnings {
                 eprintln!("warning: {w}");
             }
@@ -330,6 +351,44 @@ fn control(
             Ok(ExitCode::FAILURE)
         }
         Response::Status(_) => Ok(ExitCode::SUCCESS),
+    }
+}
+
+/// Polls the daemon until it's ready or `wait` seconds pass.
+fn ready(config_path: PathBuf, socket: Option<PathBuf>, wait: u64) -> anyhow::Result<ExitCode> {
+    let endpoint = match socket {
+        Some(s) => s,
+        None => ferrite_config::load(&config_path)?.admin_socket(),
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
+    let rt = runtime()?;
+    loop {
+        let report = match rt.block_on(admin::request(&endpoint, &Request::Status)) {
+            Ok(Response::Status(r)) => Some(r),
+            _ => None,
+        };
+        if let Some(r) = &report
+            && r.ready
+        {
+            println!("ready");
+            return Ok(ExitCode::SUCCESS);
+        }
+        if std::time::Instant::now() >= deadline {
+            match report {
+                None => eprintln!("not ready: no answer from {}", endpoint.display()),
+                Some(r) => {
+                    for l in r.listeners.iter().filter(|l| l.state != ListenerState::Listening) {
+                        let why = match &l.state {
+                            ListenerState::Failed { error } => error.clone(),
+                            _ => "not started".into(),
+                        };
+                        eprintln!("not ready: {} {}: {why}", l.name, l.address);
+                    }
+                }
+            }
+            return Ok(ExitCode::FAILURE);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
     }
 }
 
@@ -577,11 +636,16 @@ fn print_status(r: &StatusReport) {
         println!("station    {station}");
     }
     println!("config     {}", r.config_path);
+    println!("ready      {}", if r.ready { "yes" } else { "NO: see listeners" });
     if let Some(t) = r.reloaded_at {
         println!("reloaded   {t}");
     }
     if !r.pending_restart.is_empty() {
-        println!("restart    needed for {}", r.pending_restart.join(", "));
+        println!(
+            "restart    needed for {} (shown here as running; `status --json` has the files' \
+             version under \"proposed\")",
+            r.pending_restart.join(", ")
+        );
     }
     if r.listeners.is_empty() {
         println!("listeners  none");
@@ -590,6 +654,7 @@ fn print_status(r: &StatusReport) {
     }
     for l in &r.listeners {
         let state = match &l.state {
+            ListenerState::Starting => "starting".to_string(),
             ListenerState::Listening => "listening".to_string(),
             ListenerState::Failed { error } => format!("FAILED: {error}"),
         };
