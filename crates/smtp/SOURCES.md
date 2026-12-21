@@ -15,3 +15,8 @@ This crate is written clean-room. See the clean-room rules in `CLAUDE.md`.
 | `Received:` trace line | RFC 5321 section 4.4 | |
 | `user%host@us` local source routing | Long-standing convention, used by the author's JNOS rewrite rules | |
 | `XLZW` (JNOS LZW compression) | Observed in the author's JNOS configuration (`smtp sendlzw/reclzw`) | Not offered; a client trying it gets 502. **Unverified** whether stock JNOS falls back. Needs the SMTP capture. |
+| Acceptance: one reply for the whole message, stored for every recipient or none | RFC 5321 sections 4.2.5 and 6.1 | A `250` covers all recipients; any failure stores nothing and answers `451`, so a retry can't duplicate. |
+| Client replies: 251 to RCPT, HELO when EHLO is unknown (500, 502, 504) | RFC 5321 sections 3.4 and 4.1.4 | |
+| Null MX | RFC 7505 | A permanent failure, with no fallback to the domain's address. |
+| No MX records: the domain itself; NXDOMAIN: no such domain | RFC 5321 section 5.1 | Decided from hickory-resolver's typed error (response code), not its wording. |
+| Retries | Our schedule (1 min to 12 h), with the next attempt time stored | The queue asks for what's due before limiting the batch. A delivery the store couldn't record isn't repeated while the daemon runs. |

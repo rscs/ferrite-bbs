@@ -17,13 +17,13 @@ Cargo workspace; crates live in `crates/`:
 | `mailbox` | `ferrite-mailbox` | BBS session (login, MBL/JNOS-style commands, sysop commands, gateways, `CONV` chat) over a transport-neutral `Terminal`; `deliver::post`, the one path for posting (route, file, forward queue, BID). |
 | `telnet` | `ferrite-telnet` | RFC 854 transport implementing `Terminal`. |
 | `ssh` | `ferrite-ssh` | SSH server (russh with ring): the mailbox by BBS password or Ed25519 key (`user key add`), pty line editing; host key made on first start. |
-| `smtp` | `ferrite-smtp` | SMTP server (local delivery, `%` source routes, relay list, per-RCPT routing) and the client that drains the `SMTP` forward queue (MX via hickory-resolver, or a smarthost). |
-| `imap` | `ferrite-imap` | IMAP4rev1: INBOX is the personal mailbox, areas are folders; `\Seen` is BBS read state, EXPUNGE kills; Sent (a view of what you sent), Drafts (stored), Trash (moving there kills); MOVE, sysop refiling; IDLE, STARTTLS. |
+| `smtp` | `ferrite-smtp` | SMTP server (local delivery, `%` source routes, relay list, per-RCPT routing) and the client that drains the `SMTP` forward queue (MX via hickory-resolver, or a smarthost). A message's recipients are stored all or nothing (`deliver::post_all`). |
+| `imap` | `ferrite-imap` | IMAP4rev1: INBOX is the personal mailbox, areas are folders; `\Seen` is BBS read state, EXPUNGE kills; Sent (a view of what you sent, plus uploads that aren't copies), Drafts (stored), Trash (moving there kills; no COPY or APPEND); MOVE, sysop refiling in one transaction; IDLE, STARTTLS. |
 | `tls` | `ferrite-tls` | rustls (ring) with certificate files reloaded on change; the type-erased stream used for STARTTLS. |
 | `nntp` | `ferrite-nntp` | NNTP reader: public areas as newsgroups, AUTHINFO, OVER/HDR, POST files a bulletin through routing; STARTTLS. |
 | `convers` | `ferrite-convers` | Convers chat: the hub every front end shares (channels 0 to 32767, topics, who may send), the host protocol, and the host link to a convers hub with reconnects. |
 | `irc` | `ferrite-irc` | IRC server for the hub: `#9090` is convers channel 9090; BBS logins by SASL PLAIN or `PASS`; IRCv3 `sasl`, `server-time`, `echo-message`, `multi-prefix`. |
-| `pop3` | `ferrite-pop3` | POP3 for a user's personal mailbox; deletions kill in the BBS. |
+| `pop3` | `ferrite-pop3` | POP3 for a user's personal mailbox; deletions kill in the BBS. STLS and port 995; passwords only under TLS (or loopback, or `plaintext_auth`); one session per mailbox. |
 | `aprs` | `ferrite-aprs` | APRS-IS client: login with filter, position (with ambiguity) and status beacons, rotated packet log, reconnect backoff. |
 | `web` | `ferrite-web` | axum web UI: login (BBS accounts, cookie sessions), areas (filter, pages, mark read), search, read (reply, kill, prev/next), send, settings (registration, password, SSH keys), sysop hold queue, users and roles, forward queue, `/health`, Atom feeds (`/feed/{area}`, Basic auth too); HTTPS. |
 | `ax25` | `ferrite-ax25` | AX.25 frames (address, control, PID, FCS) and the sans-IO connected-mode link (window, T1/N2, REJ, RNR). |

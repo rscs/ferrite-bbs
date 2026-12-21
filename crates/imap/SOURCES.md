@@ -18,7 +18,7 @@ This crate is written clean-room. See the clean-room rules in `CLAUDE.md`.
 | LITERAL+ | RFC 7888 | |
 | MOVE | RFC 6851 | Without UIDPLUS, so no COPYUID. |
 | Special-use folders (`\Sent`, `\Drafts`, `\Trash`) | RFC 6154 | Sent is a view and Trash is always empty: our design. |
-| APPEND, COPY | RFC 3501 sections 6.3.11 and 6.4.7 | APPEND reaches Drafts only (Sent and Trash accept and drop). Literals after login up to 8 MiB. |
+| APPEND, COPY, MOVE | RFC 3501 sections 6.3.11 and 6.4.7; RFC 6851 | An `OK` means it's stored. APPEND to Drafts is kept; to Sent, a copy of a message sent here (same Message-ID) is recognized and anything else is kept as an unfiled message shown in Sent; to Trash it's refused. COPY to Trash is refused and leaves the source untouched; MOVE to Trash kills. Sysop refiling between areas is one transaction: a move lets go of the source only once the target is live. Literals after login up to 8 MiB. |
 | ALREADYEXISTS, TRYCREATE | RFC 5530; RFC 3501 | |
 | Header fields and folding | RFC 5322 | |
 | MIME: Content-Type and parameters, multipart boundaries, message/rfc822, multipart/digest defaults | RFC 2045, RFC 2046 | RFC 2231 parameter continuations and RFC 2047 encoded words are passed through as is. |
