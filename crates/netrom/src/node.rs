@@ -334,8 +334,22 @@ impl Node {
 
     fn pump(&mut self, circuit: Circuit, now: Instant) -> Vec<Out> {
         let timeout = self.params.timeout;
-        let Some(c) = self.circuits.get(&circuit) else { return vec![] };
-        if !matches!(c.state, CState::Connected | CState::Closing) || c.peer_choked {
+        let Some(c) = self.circuits.get_mut(&circuit) else { return vec![] };
+        // A close whose data is all acknowledged disconnects now, even if the
+        // last acknowledgement choked us: choke stops data, not the
+        // disconnect (F26).
+        if c.state == CState::Closing && c.pending.is_empty() && c.unacked.is_empty() {
+            return self.abort(circuit, now);
+        }
+        if !matches!(c.state, CState::Connected | CState::Closing) {
+            return vec![];
+        }
+        if c.peer_choked {
+            // Waiting for the peer to unchoke. A closing circuit keeps a timer
+            // so it can't wait forever: its retries end it.
+            if c.state == CState::Closing {
+                c.deadline.get_or_insert(now + timeout);
+            }
             return vec![];
         }
         let mut sends = Vec::new();
@@ -876,6 +890,78 @@ mod tests {
         let opposite = y.send(d, b"hi", later);
         run(&mut x, &mut y, opposite, false, later, &mut |_| false);
         assert!(!x.tick(now + Duration::from_secs(31)).is_empty(), "no retransmit at 31s");
+    }
+
+    /// F26: the last acknowledgement of a closing circuit carries CHOKE. The
+    /// circuit must still disconnect, not wait for an unchoke that may never
+    /// come.
+    #[test]
+    fn a_choked_final_ack_still_closes() {
+        let (mut x, mut y) = pair();
+        let now = Instant::now();
+        let (c, outs) = x.connect(&a("Q3DEF"), &a("Q2XYZ-7"), now).unwrap();
+        run(&mut x, &mut y, outs, true, now, &mut |_| false);
+        let sent = x.send(c, b"last", now);
+        x.close(c, now);
+        // Deliver the data, then answer for y with a choked acknowledgement.
+        let Out::Send { packet, .. } = &sent[0] else { panic!("{sent:?}") };
+        let info = Packet::decode(packet).unwrap();
+        let ack = Packet {
+            origin: info.dest.clone(),
+            dest: info.origin.clone(),
+            ttl: 7,
+            index: info.index,
+            id: info.id,
+            tx: 0,
+            rx: info.tx.wrapping_add(1),
+            opcode: Opcode::InfoAck,
+            flags: CHOKE,
+            payload: vec![],
+        };
+        // The index/id the ack must carry are x's own circuit numbers.
+        let ack = Packet { index: c, id: x.circuits[&c].id, ..ack };
+        let outs = x.receive(&a("Q2XYZ-7"), &ack.encode(), now);
+        let disc = outs.iter().any(|o| {
+            matches!(o, Out::Send { packet, .. }
+            if Packet::decode(packet).is_some_and(|p| p.opcode == Opcode::DisconnectRequest))
+        });
+        assert!(disc, "disconnects despite the choke: {outs:?}");
+        assert!(x.next_deadline().is_some(), "and retries it");
+        let _ = &mut y;
+    }
+
+    /// F22 across the sequence wrap: sequence numbers near 255 wrap to 0, and
+    /// an unchanged N(R) still doesn't postpone retransmission; data delivered
+    /// across the wrap arrives whole and in order.
+    #[test]
+    fn sequence_numbers_wrap() {
+        let (mut x, mut y) = pair();
+        let now = Instant::now();
+        let (c, outs) = x.connect(&a("Q3DEF"), &a("Q2XYZ-7"), now).unwrap();
+        let (_, _, ev) = run(&mut x, &mut y, outs, true, now, &mut |_| false);
+        let d = ev
+            .iter()
+            .find_map(|e| if let Out::Incoming { circuit, .. } = e { Some(*circuit) } else { None })
+            .unwrap();
+        // Both ends just before the wrap.
+        let xc = x.circuits.get_mut(&c).unwrap();
+        (xc.vs, xc.va) = (254, 254);
+        y.circuits.get_mut(&d).unwrap().vr = 254;
+        let payload: Vec<u8> = (0..40u8).collect();
+        let outs = x.send(c, &payload, now);
+        let (_, got, _) = run(&mut x, &mut y, outs, true, now, &mut |_| false);
+        assert_eq!(got, payload, "whole and in order across the wrap");
+        assert!(x.circuits[&c].vs < 254, "it wrapped");
+
+        // Lose one packet; reverse traffic with the old N(R) keeps arriving.
+        let lost = x.send(c, b"lost", now);
+        assert!(!lost.is_empty());
+        for s in [10u64, 20, 25] {
+            let t = now + Duration::from_secs(s);
+            let reverse = y.send(d, b"hi", t);
+            run(&mut x, &mut y, reverse, false, t, &mut |_| false);
+        }
+        assert!(!x.tick(now + Duration::from_secs(31)).is_empty(), "retransmitted on time");
     }
 
     #[test]
