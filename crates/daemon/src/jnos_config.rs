@@ -113,6 +113,13 @@ struct Seen {
 }
 
 pub fn convert(autoexec: &str) -> Conversion {
+    convert_with_secrets(autoexec, "secrets.toml")
+}
+
+/// [`convert`], naming `secrets_file` (as the config should say it:
+/// relative to the config's directory, or absolute) as the secrets file
+/// (F80).
+pub fn convert_with_secrets(autoexec: &str, secrets_file: &str) -> Conversion {
     let mut s = Seen::default();
     let mut notes: Vec<String> = Vec::new();
     let mut note = |n: usize, msg: &str| notes.push(format!("line {n}: {msg}"));
@@ -351,7 +358,7 @@ pub fn convert(autoexec: &str) -> Conversion {
     let _ = writeln!(c, "\n[paths]");
     let _ = writeln!(c, "# data_dir = \"/var/lib/ferrite-bbs\"");
     if secrets.is_some() {
-        let _ = writeln!(c, "secrets_file = \"secrets.toml\"   # written alongside this file");
+        let _ = writeln!(c, "secrets_file = {}   # written with this file", q(secrets_file));
     } else {
         let _ = writeln!(c, "# secrets_file = \"secrets.toml\"");
     }

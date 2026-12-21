@@ -134,6 +134,8 @@ pub struct Registry {
     started_all: std::sync::atomic::AtomicBool,
     /// The routing rules in use, for checking partner names (F63).
     routes: RwLock<Option<ferrite_core::Live<ferrite_routing::Routes>>>,
+    /// The store, whose worker must be running to be ready (F85).
+    store: RwLock<Option<ferrite_store::StoreHandle>>,
     listeners: RwLock<Vec<ListenerInfo>>,
     sessions: RwLock<std::collections::BTreeMap<u64, SessionInfo>>,
     next_session: std::sync::atomic::AtomicU64,
@@ -154,6 +156,7 @@ impl Registry {
             reloaded: RwLock::new((None, Vec::new())),
             started_all: std::sync::atomic::AtomicBool::new(false),
             routes: RwLock::new(None),
+            store: RwLock::new(None),
             listeners: RwLock::new(Vec::new()),
             sessions: RwLock::new(std::collections::BTreeMap::new()),
             next_session: std::sync::atomic::AtomicU64::new(1),
@@ -248,15 +251,27 @@ impl Registry {
         }
     }
 
+    /// The store readiness depends on.
+    pub fn set_store(&self, store: ferrite_store::StoreHandle) {
+        *self.store.write().unwrap_or_else(|e| e.into_inner()) = Some(store);
+    }
+
+    /// Whether the store worker is running (true if there's none to check).
+    pub fn store_alive(&self) -> bool {
+        self.store.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_none_or(|s| s.is_alive())
+    }
+
     /// Startup has spawned every listener and worker it starts.
     pub fn startup_done(&self) {
         self.started_all.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Serving: startup is done, and every listener is listening (none still
-    /// starting, none failed).
+    /// Serving: startup is done, the store worker is running, and every
+    /// listener is listening (none still starting, none failed). Reads no
+    /// database, so a busy store doesn't slow it.
     pub fn ready(&self) -> bool {
         self.started_all.load(std::sync::atomic::Ordering::SeqCst)
+            && self.store_alive()
             && self
                 .listeners
                 .read()
@@ -353,5 +368,45 @@ pub struct SessionGuard {
 impl Drop for SessionGuard {
     fn drop(&mut self) {
         self.registry.sessions.write().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registry() -> Registry {
+        let config: Config = toml::from_str("[station]\ncallsign = 'Q1ABC'").unwrap();
+        Registry::new("test".into(), &config)
+    }
+
+    /// F85: ready needs the store worker running; a busy store doesn't make
+    /// the check wait.
+    #[test]
+    fn ready_needs_the_store() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let r = registry();
+        let store =
+            ferrite_store::StoreHandle::spawn(ferrite_store::Store::open_in_memory().unwrap());
+        r.set_store(store.clone());
+        r.startup_done();
+        assert!(r.ready());
+        // A slow job: the check doesn't wait for it.
+        let slow = store.clone();
+        let busy = rt.spawn(async move {
+            slow.call(|_| std::thread::sleep(std::time::Duration::from_millis(500))).await
+        });
+        let t = Instant::now();
+        assert!(r.ready());
+        assert!(t.elapsed() < std::time::Duration::from_millis(100));
+        rt.block_on(busy).unwrap().unwrap();
+        store.shutdown();
+        for _ in 0..100 {
+            if !store.is_alive() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!r.ready(), "the store worker has ended");
     }
 }

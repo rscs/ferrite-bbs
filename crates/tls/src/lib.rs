@@ -3,15 +3,16 @@
 //!
 //! The certificate chain and private key are PEM files named in the config,
 //! typically kept up to date by certbot. [`Tls::watch`] checks the files'
-//! modification times and swaps in the new certificate when they change.
-//! Existing connections keep the one they started with.
+//! contents (not just their times, which a copy can keep) and swaps in the
+//! new certificate when they change and load. Existing connections keep the
+//! one they started with.
 //!
 //! rustls with the `ring` provider; no OpenSSL.
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use rustls::ServerConfig;
 use rustls_pki_types::pem::PemObject;
@@ -44,7 +45,10 @@ pub enum TlsError {
 #[derive(Debug)]
 struct Loaded {
     config: Arc<ServerConfig>,
-    stamps: (Option<SystemTime>, Option<SystemTime>),
+    /// SHA-256 of the two files as loaded, to see when they change.
+    files: [Vec<u8>; 2],
+    /// SHA-256 of the leaf certificate, for the log.
+    fingerprint: String,
 }
 
 /// The current server certificate.
@@ -66,11 +70,21 @@ pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-fn stamp(p: &Path) -> Option<SystemTime> {
-    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+fn digest(bytes: &[u8]) -> Vec<u8> {
+    ring::digest::digest(&ring::digest::SHA256, bytes).as_ref().to_vec()
 }
 
-fn build(cert: &Path, key: &Path) -> Result<ServerConfig, TlsError> {
+/// The files' digests now; unreadable files digest as nothing.
+fn digests(cert: &Path, key: &Path) -> [Vec<u8>; 2] {
+    [cert, key].map(|p| std::fs::read(p).map(|b| digest(&b)).unwrap_or_default())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The server config, and the leaf certificate's fingerprint.
+fn build(cert: &Path, key: &Path) -> Result<(ServerConfig, String), TlsError> {
     let shown = |p: &Path| p.display().to_string();
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert)
         .map_err(|e| TlsError::Pem { path: shown(cert), message: e.to_string() })?
@@ -79,6 +93,7 @@ fn build(cert: &Path, key: &Path) -> Result<ServerConfig, TlsError> {
     if certs.is_empty() {
         return Err(TlsError::NoCerts { path: shown(cert) });
     }
+    let fingerprint = hex(&digest(certs[0].as_ref()));
     let key = PrivateKeyDer::from_pem_file(key)
         .map_err(|e| TlsError::Pem { path: shown(key), message: e.to_string() })?;
     let provider = provider();
@@ -86,7 +101,7 @@ fn build(cert: &Path, key: &Path) -> Result<ServerConfig, TlsError> {
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
-    Ok(config)
+    Ok((config, fingerprint))
 }
 
 impl Tls {
@@ -97,12 +112,18 @@ impl Tls {
             std::fs::metadata(p)
                 .map_err(|source| TlsError::Read { path: p.display().to_string(), source })?;
         }
-        let config = Arc::new(build(cert, key)?);
+        let files = digests(cert, key);
+        let (config, fingerprint) = build(cert, key)?;
         Ok(Arc::new(Self {
             cert: cert.into(),
             key: key.into(),
-            current: RwLock::new(Loaded { config, stamps: (stamp(cert), stamp(key)) }),
+            current: RwLock::new(Loaded { config: Arc::new(config), files, fingerprint }),
         }))
+    }
+
+    /// The SHA-256 fingerprint of the certificate in use (hex).
+    pub fn fingerprint(&self) -> String {
+        self.current.read().unwrap_or_else(|e| e.into_inner()).fingerprint.clone()
     }
 
     /// An acceptor for one new connection, with the current certificate.
@@ -110,15 +131,17 @@ impl Tls {
         TlsAcceptor::from(self.current.read().unwrap_or_else(|e| e.into_inner()).config.clone())
     }
 
-    /// Reloads if either file has changed. A bad new pair is reported and the
-    /// old certificate stays in use. Returns whether it reloaded.
+    /// Reloads if either file's contents have changed (F83). A bad or
+    /// half-written new pair is reported and the old certificate stays in
+    /// use; it's tried again on the next check. Returns whether it reloaded.
     pub fn reload_if_changed(&self) -> Result<bool, TlsError> {
-        let now = (stamp(&self.cert), stamp(&self.key));
-        if self.current.read().unwrap_or_else(|e| e.into_inner()).stamps == now {
+        let now = digests(&self.cert, &self.key);
+        if self.current.read().unwrap_or_else(|e| e.into_inner()).files == now {
             return Ok(false);
         }
-        let config = Arc::new(build(&self.cert, &self.key)?);
-        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Loaded { config, stamps: now };
+        let (config, fingerprint) = build(&self.cert, &self.key)?;
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) =
+            Loaded { config: Arc::new(config), files: now, fingerprint };
         Ok(true)
     }
 
@@ -134,9 +157,11 @@ impl Tls {
                 r = stop.changed() => if r.is_err() || *stop.borrow() { return },
             }
             match self.reload_if_changed() {
-                Ok(true) => {
-                    tracing::info!(cert = %self.cert.display(), "tls: certificate reloaded")
-                }
+                Ok(true) => tracing::info!(
+                    cert = %self.cert.display(),
+                    sha256 = %self.fingerprint(),
+                    "tls: certificate reloaded"
+                ),
                 Ok(false) => {}
                 Err(e) => {
                     tracing::warn!(error = %e, "tls: new certificate files don't load; keeping the old one")

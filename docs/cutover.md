@@ -114,8 +114,12 @@ passed, and never over an existing file. After a failure nothing is left
 behind, so fix the cause and run it again. A byte check can't tell where one
 message ends and the next begins, so also read the warnings. A line that looks
 like a message separator but has no header after it is reported with its file
-offset. Compare the per-area counts with what JNOS shows. The replay shows any
-message the new rules would file somewhere other than where JNOS put it. Fix
+offset. Compare the per-area counts with what JNOS shows. The replay opens the
+database read-only and fails if it's missing or has nothing to compare. It
+says how many messages it replayed, how many were left out and why, and for
+how many it compared forwarding queues too (only mail ferrite itself queued
+has any). It shows any message the new rules would file somewhere other than
+where JNOS put it. Fix
 the rules and replay again until there are no differences you can't explain.
 Keep the original JNOS spool and a separate backup of the database until well
 after the cutover.

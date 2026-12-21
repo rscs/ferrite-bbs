@@ -127,6 +127,7 @@ pub async fn run_until(
         .with_chat(chat.clone()),
     );
     registry.set_routes(mailbox.routes.clone());
+    registry.set_store(mailbox.store.clone());
 
     let forwarder = Arc::new(ferrite_fwd::Forwarder {
         store: mailbox.store.clone(),
@@ -172,7 +173,7 @@ pub async fn run_until(
             config.aprs.callsign.clone().unwrap_or_else(|| config.station.callsign.to_string());
         // Like JNOS: without a configured passcode, compute it from the call.
         let passcode =
-            loaded.secrets.aprs_passcode.map_or_else(|| ferrite_aprs::passcode(&call), i32::from);
+            loaded.secrets.aprs_passcode.unwrap_or_else(|| ferrite_aprs::passcode(&call));
         workers.spawn(ferrite_aprs::run(config.aprs.clone(), call, passcode, stop_rx.clone()));
     }
 
@@ -366,9 +367,11 @@ pub async fn run_until(
                 .listeners
                 .iter()
                 .any(|l| matches!(l.state, registry::ListenerState::Failed { .. }));
+            let store = if reg.store_alive() { "ok" } else { "stopped" };
             serde_json::json!({
-                "status": if s.ready { "ok" } else if failed { "degraded" } else { "starting" },
+                "status": if s.ready { "ok" } else if failed || store != "ok" { "degraded" } else { "starting" },
                 "ready": s.ready,
+                "store": store,
                 "version": s.version,
                 "uptime_seconds": s.uptime_seconds,
                 "listeners": s.listeners,
@@ -720,10 +723,11 @@ pub async fn run_until(
         tracing::warn!(error = %e, "admin endpoint stopped with an error");
     }
     drain_work(&registry, &mut workers, drain).await;
-    // What the store was given before this finishes first.
+    // What the store was given before this finishes first; then it closes.
     if tokio::time::timeout(drain, store.call(|_| ())).await.is_err() {
         tracing::warn!("the store didn't finish in time");
     }
+    store.shutdown();
     tracing::info!("ferrite-bbs stopped");
     match fatal {
         Some(e) => Err(e),

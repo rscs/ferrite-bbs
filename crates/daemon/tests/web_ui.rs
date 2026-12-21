@@ -339,3 +339,35 @@ async fn the_hold_queue_releases_and_refuses() {
     assert_eq!(waiting("Q2XYZ").await, 1, "released: it goes");
     assert_eq!(waiting("Q4GHI").await, 0, "killed: it doesn't");
 }
+
+/// Sets Q3DEF's roles in the database, as `ferrite-bbs user roles` does.
+async fn set_roles(store: &StoreHandle, roles: &'static str) {
+    store
+        .call(move |s| {
+            let id = s.user_by_login("Q3DEF")?.unwrap().id;
+            s.transaction(|tx| tx.set_roles(id, roles))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// F84: an open session follows the account as the database has it: a role
+/// given or taken outside this web server (the CLI, another listener)
+/// applies on the next request, and a disabled account is logged out.
+#[tokio::test(flavor = "multi_thread")]
+async fn sessions_follow_the_account() {
+    let (addr, store) = server().await;
+    let me = Http::login(addr, "q3def").await;
+    assert_eq!(me.get("/sysop/users").await.0, 303, "not a sysop");
+    set_roles(&store, "user,sysop").await;
+    assert_eq!(me.get("/sysop/users").await.0, 200, "made a sysop elsewhere");
+    set_roles(&store, "user").await;
+    assert_eq!(me.get("/sysop/users").await.0, 303, "and not any more");
+    set_roles(&store, "user,disabled").await;
+    let (_, home) = me.get("/").await;
+    assert!(home.contains("name=\"password\""), "disabled: logged out: {home}");
+    set_roles(&store, "user").await;
+    let (_, home) = me.get("/").await;
+    assert!(home.contains("name=\"password\""), "the session ended for good: {home}");
+}

@@ -113,12 +113,38 @@ impl Web {
         axum::serve(listener, self.router().into_make_service_with_connect_info::<Peer>()).await
     }
 
-    fn session(&self, headers: &HeaderMap) -> Option<Login> {
+    /// The session a request belongs to, with the account as the database
+    /// has it now: roles changed by the CLI, another listener, or another
+    /// sysop apply at once, and a disabled or removed account is logged out
+    /// (F84).
+    async fn session(&self, headers: &HeaderMap) -> Option<Login> {
         let token = cookie(headers, SESSION_COOKIE)?;
+        let cached = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            sessions.retain(|_, s| s.expires > now);
+            sessions.get(&token).cloned()?
+        };
+        let login = cached.login.clone();
+        let user = match self.mailbox.store.call(move |s| s.user_by_login(&login)).await {
+            Ok(Ok(u)) => u,
+            // The store didn't answer: no session, rather than stale rights.
+            _ => return None,
+        };
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        sessions.retain(|_, s| s.expires > now);
-        sessions.get(&token).cloned()
+        match user.filter(|u| u.id == cached.user_id && !u.has_role("disabled")) {
+            None => {
+                sessions.remove(&token);
+                None
+            }
+            Some(u) => {
+                let entry = sessions.get_mut(&token)?;
+                entry.sysop = u.is_sysop();
+                entry.can_send = !u.has_role("no-send");
+                entry.no_read = u.has_role("no-read");
+                Some(entry.clone())
+            }
+        }
     }
 
     /// After a sysop changes an account's roles, its open sessions follow.
@@ -327,7 +353,7 @@ fn login_page(web: &Web, message: &str) -> Response {
 }
 
 async fn home(State(web): State<Web>, headers: HeaderMap) -> Response {
-    let Some(me) = web.session(&headers) else { return login_page(&web, "") };
+    let Some(me) = web.session(&headers).await else { return login_page(&web, "") };
     let uid = me.user_id;
     let areas = match web.store(move |s| s.areas(uid)).await {
         Ok(a) => a,
@@ -429,7 +455,7 @@ async fn logout(State(web): State<Web>, headers: HeaderMap) -> Response {
 /// The login from the session cookie, or else from HTTP Basic credentials
 /// (for feed readers). Basic logins don't make a session.
 async fn feed_login(web: &Web, headers: &HeaderMap) -> Option<Login> {
-    if let Some(l) = web.session(headers) {
+    if let Some(l) = web.session(headers).await {
         return Some(l);
     }
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
@@ -616,7 +642,7 @@ async fn area(
     Path(name): Path<String>,
     Query(q): Query<ListQuery>,
 ) -> Response {
-    let Some(me) = web.session(&headers) else { return Redirect::to("/").into_response() };
+    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
     let name = name.to_ascii_lowercase();
     let id = match readable(&web, &me, &name).await {
         Ok(Some(id)) => id,
@@ -697,7 +723,7 @@ async fn read_all(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    let Some(me) = web.session(&headers) else { return Redirect::to("/").into_response() };
+    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
     let id = match readable(&web, &me, &name).await {
         Ok(Some(id)) => id,
         Ok(None) => return (StatusCode::NOT_FOUND, "no such area").into_response(),
@@ -728,7 +754,7 @@ async fn search(
     headers: HeaderMap,
     Query(q): Query<SearchQuery>,
 ) -> Response {
-    let Some(me) = web.session(&headers) else { return Redirect::to("/").into_response() };
+    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
     let text = q.q.trim().to_string();
     let mut body = format!(
         "<form method=\"get\" action=\"/search\"><input name=\"q\" value=\"{}\" size=\"40\" autofocus \
@@ -806,7 +832,7 @@ async fn read(
     headers: HeaderMap,
     Path((name, n)): Path<(String, i64)>,
 ) -> Response {
-    let Some(me) = web.session(&headers) else { return Redirect::to("/").into_response() };
+    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
     let name = name.to_ascii_lowercase();
     let id = match readable(&web, &me, &name).await {
         Ok(Some(id)) => id,
@@ -895,7 +921,7 @@ async fn kill(
     headers: HeaderMap,
     Path((name, n)): Path<(String, i64)>,
 ) -> Response {
-    let Some(me) = web.session(&headers) else { return Redirect::to("/").into_response() };
+    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
     let name = name.to_ascii_lowercase();
     let id = match readable(&web, &me, &name).await {
         Ok(Some(id)) => id,
@@ -937,7 +963,7 @@ async fn post_form(
     headers: HeaderMap,
     Query(f): Query<Prefill>,
 ) -> Response {
-    let Some(me) = web.session(&headers) else { return Redirect::to("/").into_response() };
+    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
     if !me.can_send {
         return page(&web, "Send", Some(&me), "<p>This account can't send messages.</p>")
             .into_response();
@@ -975,7 +1001,7 @@ async fn post_submit(
     headers: HeaderMap,
     Form(f): Form<PostForm>,
 ) -> Response {
-    let Some(me) = web.session(&headers) else { return Redirect::to("/").into_response() };
+    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
     if !me.can_send {
         return (StatusCode::FORBIDDEN, "this account can't send").into_response();
     }
@@ -1029,7 +1055,7 @@ async fn post_submit(
 }
 
 async fn held(State(web): State<Web>, headers: HeaderMap) -> Response {
-    let Some(me) = web.session(&headers).filter(|m| m.sysop) else {
+    let Some(me) = web.session(&headers).await.filter(|m| m.sysop) else {
         return Redirect::to("/").into_response();
     };
     let list = match web.store(|s| s.held_messages()).await {
@@ -1067,7 +1093,7 @@ async fn held(State(web): State<Web>, headers: HeaderMap) -> Response {
 }
 
 async fn held_action(State(web): State<Web>, headers: HeaderMap, body: String) -> Response {
-    let Some(_me) = web.session(&headers).filter(|m| m.sysop) else {
+    let Some(_me) = web.session(&headers).await.filter(|m| m.sysop) else {
         return Redirect::to("/").into_response();
     };
     // A repeated `pick` field doesn't fit a struct; parse the form by hand.

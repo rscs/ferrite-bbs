@@ -871,7 +871,9 @@ fn default_paclen() -> usize {
 #[serde(deny_unknown_fields)]
 pub struct Secrets {
     /// The APRS-IS passcode for the station's callsign.
-    pub aprs_passcode: Option<u16>,
+    /// -1 logs in receive-only: no beacons (APRS-IS's convention). Leave it
+    /// out to have it computed from the call.
+    pub aprs_passcode: Option<i32>,
     /// Logins for calling forwarding partners, by partner callsign:
     /// `[forward.Q2XYZ]` with `login` and `password`.
     #[serde(default)]
@@ -1039,7 +1041,14 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
             if let Some(w) = permissions_warning(sp) {
                 warnings.push(w);
             }
-            parse(sp, &text)?
+            let secrets: Secrets = parse(sp, &text)?;
+            if secrets.aprs_passcode.is_some_and(|p| !(-1..=32767).contains(&p)) {
+                return Err(ConfigError::Invalid {
+                    path: sp.clone(),
+                    message: "aprs_passcode is 0 to 32767, or -1 for receive-only".into(),
+                });
+            }
+            secrets
         }
     };
 

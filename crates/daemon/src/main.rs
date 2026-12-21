@@ -216,6 +216,10 @@ enum RouteCommand {
         /// With --corpus: how many differing messages to show in full.
         #[arg(long, default_value_t = 5)]
         show: usize,
+        /// With --corpus: succeed even if the database has no messages to
+        /// compare (normally that fails, as it proves nothing).
+        #[arg(long)]
+        allow_empty: bool,
     },
 }
 
@@ -478,27 +482,83 @@ fn convert_jnos_config(
         Ok(s) => s,
         Err(e) => e.into_bytes().iter().map(|&b| char::from(b)).collect(),
     };
-    let conv = ferrite_daemon::jnos_config::convert(&text);
-    let secrets_path = secrets.unwrap_or_else(|| output.with_file_name("secrets.toml"));
+    // Both destinations are checked before anything is written (F81).
+    let output = std::path::absolute(&output)?;
+    let secrets_path =
+        std::path::absolute(secrets.unwrap_or_else(|| output.with_file_name("secrets.toml")))?;
     if output.exists() {
         anyhow::bail!("{} already exists; choose a new file", output.display());
     }
+    for p in [&output, &secrets_path] {
+        match p.parent() {
+            Some(d) if d.is_dir() => {}
+            _ => anyhow::bail!("{}: no such directory", p.display()),
+        }
+    }
+    if secrets_path == output {
+        anyhow::bail!("the config and the secrets can't be the same file");
+    }
+    // What the config should say: the secrets file the operator chose,
+    // relative to the config where it can be (F80).
+    let shown = match secrets_path.strip_prefix(output.parent().expect("checked")) {
+        Ok(rel) => rel.display().to_string(),
+        Err(_) => secrets_path.display().to_string(),
+    };
+    let conv = ferrite_daemon::jnos_config::convert_with_secrets(&text, &shown);
     if conv.secrets.is_some() && secrets_path.exists() {
         anyhow::bail!("{} already exists; choose another with --secrets", secrets_path.display());
     }
-    std::fs::write(&output, &conv.config)?;
-    if let Some(sec) = &conv.secrets {
-        std::fs::write(&secrets_path, sec)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&secrets_path, std::fs::Permissions::from_mode(0o600))?;
+
+    // Stage both beside their destinations, prove the pair loads (the staged
+    // config names the staged secrets), then publish each without replacing
+    // anything. A failure removes only what this run made.
+    let staged = |p: &std::path::Path| {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        p.with_file_name(format!(".{name}.partial-{}", std::process::id()))
+    };
+    let (out_tmp, sec_tmp) = (staged(&output), staged(&secrets_path));
+    let mut made: Vec<PathBuf> = Vec::new();
+    let result = (|| -> anyhow::Result<()> {
+        if let Some(sec) = &conv.secrets {
+            made.push(sec_tmp.clone());
+            std::fs::write(&sec_tmp, sec)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&sec_tmp, std::fs::Permissions::from_mode(0o600))?;
+            }
         }
+        let check = ferrite_daemon::jnos_config::convert_with_secrets(
+            &text,
+            &sec_tmp.display().to_string(),
+        );
+        made.push(out_tmp.clone());
+        std::fs::write(&out_tmp, &check.config)?;
+        if let Err(e) = ferrite_config::load(&out_tmp) {
+            anyhow::bail!("the converted config doesn't load: {e}");
+        }
+        std::fs::write(&out_tmp, &conv.config)?;
+        if conv.secrets.is_some() {
+            std::fs::hard_link(&sec_tmp, &secrets_path)
+                .map_err(|e| anyhow::anyhow!("{}: {e}", secrets_path.display()))?;
+            made.push(secrets_path.clone());
+        }
+        std::fs::hard_link(&out_tmp, &output)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", output.display()))?;
+        Ok(())
+    })();
+    for p in [&out_tmp, &sec_tmp] {
+        let _ = std::fs::remove_file(p);
     }
-    // Prove it loads (syntax, schema, and the secrets file).
-    match ferrite_config::load(&output) {
-        Ok(_) => {}
-        Err(e) => anyhow::bail!("the converted config doesn't load: {e}"),
+    if let Err(e) = result {
+        for p in made.iter().filter(|p| **p == secrets_path) {
+            let _ = std::fs::remove_file(p);
+        }
+        return Err(e);
+    }
+    // And as published.
+    if let Err(e) = ferrite_config::load(&output) {
+        anyhow::bail!("{} was written but doesn't load: {e}", output.display());
     }
     println!("written to {}", output.display());
     if conv.secrets.is_some() {
@@ -519,6 +579,7 @@ fn route(config_path: &std::path::Path, command: RouteCommand) -> anyhow::Result
         routes,
         callsign,
         show,
+        allow_empty,
     } = command;
     let station = route_cmd::station(config_path, callsign.as_deref())?;
     let routes = match routes {
@@ -528,7 +589,7 @@ fn route(config_path: &std::path::Path, command: RouteCommand) -> anyhow::Result
     let db = db.or_else(|| corpus.clone());
     let router = route_cmd::router(&routes, db.as_deref(), station)?;
     if let Some(corpus) = corpus {
-        let all_same = route_cmd::simulate_corpus(&router, &corpus, show)?;
+        let all_same = route_cmd::simulate_corpus(&router, &corpus, show, allow_empty)?;
         return Ok(if all_same { ExitCode::SUCCESS } else { ExitCode::FAILURE });
     }
     let to = to.unwrap_or_default();

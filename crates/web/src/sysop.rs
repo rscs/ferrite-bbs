@@ -14,7 +14,7 @@ use crate::{Web, esc, page, seg};
 const ROLES: &[&str] = &["user", "sysop", "bbs", "no-send", "no-read", "disabled"];
 
 pub(crate) async fn users(State(web): State<Web>, headers: HeaderMap) -> Response {
-    let Some(me) = web.session(&headers).filter(|m| m.sysop) else {
+    let Some(me) = web.session(&headers).await.filter(|m| m.sysop) else {
         return Redirect::to("/").into_response();
     };
     let users = match web.store(|s| s.users()).await {
@@ -63,7 +63,7 @@ pub(crate) async fn set_roles(
     headers: HeaderMap,
     Form(f): Form<RolesForm>,
 ) -> Response {
-    let Some(me) = web.session(&headers).filter(|m| m.sysop) else {
+    let Some(me) = web.session(&headers).await.filter(|m| m.sysop) else {
         return Redirect::to("/").into_response();
     };
     let roles: Vec<String> = f
@@ -103,7 +103,7 @@ pub(crate) async fn set_roles(
 }
 
 pub(crate) async fn queue(State(web): State<Web>, headers: HeaderMap) -> Response {
-    let Some(me) = web.session(&headers).filter(|m| m.sysop) else {
+    let Some(me) = web.session(&headers).await.filter(|m| m.sysop) else {
         return Redirect::to("/").into_response();
     };
     let (counts, held) =

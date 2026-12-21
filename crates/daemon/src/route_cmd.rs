@@ -59,7 +59,7 @@ pub fn translate_jnos(dir: &Path, output: &Path, station: &Station) -> anyhow::R
 pub fn router(routes_path: &Path, db: Option<&Path>, station: Station) -> anyhow::Result<Router> {
     let routes = Routes::load(routes_path)?;
     let dir = match db {
-        Some(p) => directory(&Store::open(p)?)?,
+        Some(p) => directory(&Store::open_existing(p)?)?,
         None => Directory::default(),
     };
     Ok(Router::new(routes, station, dir))
@@ -125,11 +125,22 @@ fn outcome(o: &Outcome) -> String {
 }
 
 /// Replays every stored message through the rules and compares the filing with
-/// where the message actually is. Returns false if anything differs.
-pub fn simulate_corpus(router: &Router, db: &Path, show: usize) -> anyhow::Result<bool> {
-    let store = Store::open(db)?;
+/// where the message actually is, and for mail that was queued for
+/// forwarding, the queues too. The database is opened read-only and must
+/// exist (F78). Returns false if anything differs, or if there was nothing
+/// to compare (unless `allow_empty`): a rehearsal that compared nothing
+/// proves nothing.
+pub fn simulate_corpus(
+    router: &Router,
+    db: &Path,
+    show: usize,
+    allow_empty: bool,
+) -> anyhow::Result<bool> {
+    let store = Store::open_existing(db)?;
     let corpus = store.corpus()?;
+    let left_out = store.corpus_left_out()?;
     let mut same = 0;
+    let mut forwarding_compared = 0;
     let mut groups: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
     let mut examples = Vec::new();
     for m in &corpus {
@@ -141,12 +152,21 @@ pub fn simulate_corpus(router: &Router, db: &Path, show: usize) -> anyhow::Resul
             received_from: None,
         };
         let r = router.route(&input);
-        let expected: BTreeSet<String> = m.areas.iter().cloned().collect();
-        let got: BTreeSet<String> = match &r.outcome {
+        let mut expected: BTreeSet<String> = m.areas.iter().cloned().collect();
+        let mut got: BTreeSet<String> = match &r.outcome {
             Outcome::Delivered { filings, .. } => filings.iter().map(|f| f.area.clone()).collect(),
             Outcome::Refused { .. } => ["(refused)".to_string()].into(),
             Outcome::Failed { .. } => ["(failed)".to_string()].into(),
         };
+        // Where it was queued, too, when it was (imported JNOS mail never
+        // is): matching areas alone don't show the forwarding is right.
+        if !m.forwarded.is_empty() {
+            forwarding_compared += 1;
+            expected.extend(m.forwarded.iter().map(|q| format!("->{q}")));
+            if let Outcome::Delivered { forward, .. } = &r.outcome {
+                got.extend(forward.iter().map(|q| format!("->{q}")));
+            }
+        }
         if expected == got {
             same += 1;
             continue;
@@ -159,11 +179,21 @@ pub fn simulate_corpus(router: &Router, db: &Path, show: usize) -> anyhow::Resul
         }
     }
 
+    let forward_only = corpus.iter().filter(|m| m.areas.is_empty()).count();
     println!(
-        "replayed {} messages: {same} filed as JNOS filed them, {} differ",
+        "replayed {} messages ({forward_only} forwarded only): {same} placed as stored, {} differ",
         corpus.len(),
         corpus.len() - same
     );
+    println!(
+        "forwarding compared for {forwarding_compared}; left out: {} killed everywhere, {} never \
+         filed or queued (Sent uploads, White Pages updates)",
+        left_out.killed, left_out.unfiled
+    );
+    if corpus.is_empty() && !allow_empty {
+        println!("nothing was compared: check the database (or pass --allow-empty)");
+        return Ok(false);
+    }
     if !groups.is_empty() {
         println!("\ndifferences (JNOS area -> these rules), by count:");
         let mut list: Vec<_> = groups.into_iter().collect();

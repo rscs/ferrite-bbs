@@ -135,8 +135,19 @@ pub struct CorpusMessage {
     pub kind: Option<char>,
     pub to_addr: Option<String>,
     pub from_addr: Option<String>,
-    /// Areas it is filed in, lower case.
+    /// Areas it is filed in (live), lower case.
     pub areas: Vec<String>,
+    /// The queues it was put in for forwarding, upper case.
+    pub forwarded: Vec<String>,
+}
+
+/// Messages a routing replay leaves out, and why (F79).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CorpusLeftOut {
+    /// Filed once, killed everywhere since, and not queued.
+    pub killed: i64,
+    /// Never filed or queued: uploads to Sent, White Pages updates.
+    pub unfiled: i64,
 }
 
 /// Per-area counts, for reports and listings.
@@ -163,6 +174,29 @@ impl Store {
         too_new(&conn)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         Self::init(conn)
+    }
+
+    /// Opens an existing database read-only, for diagnostics such as a
+    /// routing rehearsal: nothing is created, migrated, or changed. It must
+    /// be at this program's schema version (F78).
+    pub fn open_existing(path: &Path) -> Result<Self> {
+        if !path.is_file() {
+            return Err(StoreError::Invalid(format!("{}: no such database", path.display())));
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let version = too_new(&conn)?;
+        let supported = schema::MIGRATIONS.len() as i64;
+        if version < supported {
+            return Err(StoreError::Invalid(format!(
+                "{}: schema version {version}, older than this program's {supported}; \
+                 open it with the daemon (or a fresh import) first",
+                path.display()
+            )));
+        }
+        Ok(Self { conn })
     }
 
     /// An in-memory database, for tests.
@@ -244,28 +278,55 @@ impl Store {
         })
     }
 
-    /// Every message with the addressing fields routing uses and the areas it is
-    /// filed in, for replaying routing over stored mail.
+    /// Every message routing placed somewhere, with the addressing fields it
+    /// uses, the areas it's filed in, and the queues it went to, for replaying
+    /// routing over stored mail. Mail that was only forwarded is included (with
+    /// no areas); see [`corpus_left_out`](Self::corpus_left_out) for the rest.
     pub fn corpus(&self) -> Result<Vec<CorpusMessage>> {
         let mut stmt = self.conn.prepare(
-            "SELECT m.id, m.bid, m.kind, m.to_addr, m.from_addr, group_concat(a.name, ' ')
+            "SELECT m.id, m.bid, m.kind, m.to_addr, m.from_addr,
+                    (SELECT group_concat(a.name, ' ') FROM message_areas ma
+                     JOIN areas a ON a.id = ma.area_id
+                     WHERE ma.message_id = m.id AND ma.killed_at IS NULL),
+                    (SELECT group_concat(DISTINCT q.partner) FROM forward_queue q
+                     WHERE q.message_id = m.id)
              FROM messages m
-             JOIN message_areas ma ON ma.message_id = m.id AND ma.killed_at IS NULL
-             JOIN areas a ON a.id = ma.area_id
-             GROUP BY m.id ORDER BY m.id",
+             WHERE EXISTS (SELECT 1 FROM message_areas ma
+                           WHERE ma.message_id = m.id AND ma.killed_at IS NULL)
+                OR EXISTS (SELECT 1 FROM forward_queue q WHERE q.message_id = m.id)
+             ORDER BY m.id",
         )?;
+        let list = |s: Option<String>, sep: char, f: fn(&str) -> String| -> Vec<String> {
+            s.map(|s| s.split(sep).filter(|x| !x.is_empty()).map(f).collect()).unwrap_or_default()
+        };
         let rows = stmt.query_map([], |r| {
-            let areas: String = r.get(5)?;
             Ok(CorpusMessage {
                 id: r.get(0)?,
                 bid: r.get(1)?,
                 kind: r.get::<_, Option<String>>(2)?.and_then(|k| k.chars().next()),
                 to_addr: r.get(3)?,
                 from_addr: r.get(4)?,
-                areas: areas.split(' ').map(|a| a.to_lowercase()).collect(),
+                areas: list(r.get(5)?, ' ', |a| a.to_lowercase()),
+                forwarded: list(r.get(6)?, ',', |q| q.to_uppercase()),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// What [`corpus`](Self::corpus) leaves out, by reason.
+    pub fn corpus_left_out(&self) -> Result<CorpusLeftOut> {
+        let (killed, unfiled) = self.conn.query_row(
+            "SELECT
+                 SUM(EXISTS (SELECT 1 FROM message_areas ma WHERE ma.message_id = m.id)),
+                 SUM(NOT EXISTS (SELECT 1 FROM message_areas ma WHERE ma.message_id = m.id))
+             FROM messages m
+             WHERE NOT EXISTS (SELECT 1 FROM message_areas ma
+                               WHERE ma.message_id = m.id AND ma.killed_at IS NULL)
+               AND NOT EXISTS (SELECT 1 FROM forward_queue q WHERE q.message_id = m.id)",
+            [],
+            |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?)),
+        )?;
+        Ok(CorpusLeftOut { killed: killed.unwrap_or(0), unfiled: unfiled.unwrap_or(0) })
     }
 
     /// True if this BID is in the history or on a stored message.

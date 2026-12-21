@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
+ring = "0.17"
 thiserror = "2.0.21"
 tokio = { version = "1.55.0", features = ["io-util", "time", "sync", "macros", "rt"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }

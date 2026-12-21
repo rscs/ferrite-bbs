@@ -37,7 +37,7 @@ pub(crate) async fn settings(
     headers: HeaderMap,
     Query(q): Query<Notice>,
 ) -> Response {
-    let Some(me) = web.session(&headers) else { return Redirect::to("/").into_response() };
+    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
     let login = me.login.clone();
     let (user, keys) = match web
         .store(move |s| {
@@ -115,7 +115,7 @@ pub(crate) async fn profile(
     headers: HeaderMap,
     Form(f): Form<ProfileForm>,
 ) -> Response {
-    let Some(me) = web.session(&headers) else { return Redirect::to("/").into_response() };
+    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
     let (name, home) = (f.name.trim().to_string(), f.home_bbs.trim().to_ascii_uppercase());
     let expert = f.expert.is_some();
     let id = me.user_id;
@@ -142,7 +142,7 @@ pub(crate) async fn password(
     headers: HeaderMap,
     Form(f): Form<PasswordForm>,
 ) -> Response {
-    let Some(me) = web.session(&headers) else { return Redirect::to("/").into_response() };
+    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
     if f.new != f.again {
         return Redirect::to("/settings?done=mismatch").into_response();
     }
@@ -178,7 +178,7 @@ pub(crate) async fn key_add(
     headers: HeaderMap,
     Form(f): Form<KeyForm>,
 ) -> Response {
-    let Some(me) = web.session(&headers) else { return Redirect::to("/").into_response() };
+    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
     let Ok((stored, fp)) = ferrite_mailbox::auth::parse_ssh_key(&f.key) else {
         return Redirect::to("/settings?done=key-bad").into_response();
     };
@@ -197,7 +197,7 @@ pub(crate) async fn key_remove(
     headers: HeaderMap,
     Form(f): Form<KeyForm>,
 ) -> Response {
-    let Some(me) = web.session(&headers) else { return Redirect::to("/").into_response() };
+    let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
     let (id, key) = (me.user_id, f.key.trim().to_string());
     match web.store(move |s| s.transaction(|tx| tx.remove_ssh_key(id, &key))).await {
         Ok(_) => Redirect::to("/settings?done=key-removed").into_response(),
