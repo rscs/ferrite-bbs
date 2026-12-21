@@ -1055,7 +1055,7 @@ impl Session {
     /// Removes messages (by index) from the selected folder for good: killed
     /// in an area, hidden from Sent, deleted from Drafts. Returns the EXPUNGE
     /// responses.
-    async fn remove(&mut self, mut idx: Vec<usize>, user: &User) -> io::Result<Vec<u8>> {
+    async fn remove(&mut self, idx: Vec<usize>, user: &User) -> io::Result<Vec<u8>> {
         let Some(sel) = self.selected.as_ref() else { return Ok(Vec::new()) };
         if idx.is_empty() {
             return Ok(Vec::new());
@@ -1081,15 +1081,22 @@ impl Session {
             })
         })
         .await?;
+        tracing::debug!(removed = %compact(uids.iter().map(|&u| u as u32).collect()), "imap: expunged");
+        Ok(self.forget(idx))
+    }
+
+    /// Takes messages already gone from the store out of the selection, and
+    /// says so (EXPUNGE).
+    fn forget(&mut self, mut idx: Vec<usize>) -> Vec<u8> {
         idx.sort_unstable();
-        let sel = self.selected.as_mut().expect("selected");
+        idx.dedup();
+        let Some(sel) = self.selected.as_mut() else { return Vec::new() };
         let mut out = Vec::new();
         for &i in idx.iter().rev() {
             sel.msgs.remove(i);
             out.extend(format!("* {} EXPUNGE\r\n", i + 1).into_bytes());
         }
-        tracing::debug!(removed = %compact(uids.iter().map(|&u| u as u32).collect()), "imap: expunged");
-        Ok(out)
+        out
     }
 
     /// A message's bytes, wherever the folder keeps them.
@@ -1162,23 +1169,10 @@ impl Session {
             Kind::Sent => Ok(Err("[CANNOT] Sent shows what you sent".into())),
             Kind::Trash if src.kind == Kind::Trash => Ok(Ok(Vec::new())),
             Kind::Trash if moving => Ok(Ok(self.remove(idx, user).await?)),
-            Kind::Trash => {
-                // COPY to Trash: the client's next step is to delete here,
-                // so mark them now.
-                if !deletable {
-                    return Ok(Err("[CANNOT] you can't delete some of these messages".into()));
-                }
-                let sel = self.selected.as_mut().expect("selected");
-                let mut out = Vec::new();
-                for &i in &idx {
-                    sel.msgs[i].deleted = true;
-                    out.extend(
-                        format!("* {} FETCH (FLAGS {})\r\n", i + 1, flags(&sel.msgs[i], src.kind))
-                            .into_bytes(),
-                    );
-                }
-                Ok(Ok(out))
-            }
+            // Trash keeps nothing, so it can't take a copy; COPY must leave
+            // the source as it is. Clients delete with MOVE (offered), or
+            // by flagging and expunging.
+            Kind::Trash => Ok(Err("[CANNOT] use MOVE to Trash, or delete the message".into())),
             Kind::Drafts => {
                 let user_id = user.id;
                 for &i in &idx {
@@ -1205,23 +1199,38 @@ impl Session {
                 }
                 let sel = self.selected.as_ref().expect("selected");
                 let uids: Vec<i64> = idx.iter().map(|&i| sel.msgs[i].entry.uid).collect();
-                let (from, to) = (src.area_id, dest.area_id);
-                self.store(move |s| {
-                    s.transaction(|tx| {
-                        for u in &uids {
-                            tx.copy_or_move(from, *u, to, true)?;
-                        }
-                        Ok(())
+                let (from, to, keep) = (src.area_id, dest.area_id, !moving);
+                // One transaction: every source is checked first, and a move
+                // lets go of each only once it's live in the target.
+                let missing = self
+                    .store(move |s| {
+                        s.transaction(|tx| {
+                            for u in &uids {
+                                if !tx.is_live(from, *u)? {
+                                    return Ok(Some(*u));
+                                }
+                            }
+                            for u in &uids {
+                                tx.copy_or_move(from, *u, to, keep)?;
+                            }
+                            Ok(None)
+                        })
                     })
-                })
-                .await?;
+                    .await?;
+                if let Some(u) = missing {
+                    return Ok(Err(format!(
+                        "[EXPUNGEISSUED] message UID {u} is gone; nothing done"
+                    )));
+                }
                 tracing::info!(by = %user.login, from = %src.area, to = %dest.area, n = idx.len(), moving, "imap: refiled");
-                Ok(Ok(if moving { self.remove(idx, user).await? } else { Vec::new() }))
+                Ok(Ok(if moving { self.forget(idx) } else { Vec::new() }))
             }
         }
     }
 
-    /// APPEND: kept in Drafts; accepted and dropped for Sent and Trash.
+    /// APPEND: kept in Drafts. In Sent, a copy of a message sent through
+    /// this station (same Message-ID) is already there; anything else is
+    /// stored, filed nowhere. Trash can't take uploads.
     async fn append(&mut self, tag: &str, toks: &[Tok], user: &User) -> io::Result<String> {
         let (Some(mbox), Some(Tok::Str(raw))) = (toks.first().and_then(Tok::text), toks.last())
         else {
@@ -1245,10 +1254,33 @@ impl Session {
                 self.store(move |s| s.transaction(|tx| tx.add_draft(user_id, &raw, seen))).await?;
                 Ok(format!("{tag} OK APPEND completed\r\n"))
             }
-            Kind::Sent | Kind::Trash => {
-                tracing::debug!(user = %user.login, folder = %folder.name, "imap: APPEND accepted and dropped");
+            Kind::Sent => {
+                let login = user.login.clone();
+                if let Some(mid) = header_field(raw, "message-id") {
+                    let l = login.clone();
+                    if self.store(move |s| s.sent_has_message_id(&l, &mid)).await? {
+                        tracing::debug!(user = %login, "imap: APPEND to Sent is a copy of a sent message");
+                        return Ok(format!("{tag} OK APPEND completed\r\n"));
+                    }
+                }
+                let m = ferrite_store::NewMessage {
+                    bid: None,
+                    kind: Some('P'),
+                    to_addr: header_field(raw, "to"),
+                    from_addr: header_field(raw, "from"),
+                    subject: header_field(raw, "subject"),
+                    date_sent: None,
+                    date_sent_raw: header_field(raw, "date"),
+                    received_at: Some(jiff::Timestamp::now().as_second()),
+                    envelope: None,
+                    raw: raw.clone(),
+                    origin: format!("imap:{login}"),
+                };
+                self.store(move |s| s.transaction(|tx| tx.insert_message(&m))).await?;
+                tracing::info!(user = %login, "imap: APPEND to Sent stored");
                 Ok(format!("{tag} OK APPEND completed\r\n"))
             }
+            Kind::Trash => Ok(format!("{tag} NO [CANNOT] Trash can't take uploads\r\n")),
             Kind::Area => Ok(format!("{tag} NO [CANNOT] send mail by SMTP\r\n")),
         }
     }
@@ -1337,6 +1369,35 @@ fn wildcard(pattern: &str, name: &str) -> bool {
         }
     }
     go(pattern.as_bytes(), name.as_bytes())
+}
+
+/// A header field's value (unfolded), from a raw message's header block.
+fn header_field(raw: &[u8], name: &str) -> Option<String> {
+    // The loop stops at the blank line that ends the header block.
+    let text = String::from_utf8_lossy(raw);
+    let mut value: Option<String> = None;
+    for line in text.split('\n') {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with([' ', '\t']) {
+            if let Some(v) = value.as_mut() {
+                v.push(' ');
+                v.push_str(line.trim());
+            }
+            continue;
+        }
+        if value.is_some() {
+            break;
+        }
+        if let Some((n, v)) = line.split_once(':')
+            && n.trim().eq_ignore_ascii_case(name)
+        {
+            value = Some(v.trim().to_string());
+        }
+    }
+    value.filter(|v| !v.is_empty())
 }
 
 #[cfg(test)]

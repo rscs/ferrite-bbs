@@ -127,6 +127,17 @@ fn user_row(r: &Row<'_>) -> rusqlite::Result<User> {
 
 const USER_COLUMNS: &str = "id, login, callsign, name, home_bbs, email, password_hash, roles, expert, last_login_at, page_lines";
 
+/// What [`Tx::copy_or_move`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refiled {
+    /// Filed in the target under this number.
+    Copied(i64),
+    /// The target already had it, live, under this number.
+    AlreadyThere(i64),
+    /// No such message in the source.
+    NoSource,
+}
+
 /// A message waiting in the forward queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedMessage {
@@ -391,6 +402,16 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Whether `uid` is a live message in the area.
+    pub fn is_live(&self, area_id: i64, uid: i64) -> Result<bool> {
+        Ok(self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM message_areas
+                            WHERE area_id = ?1 AND uid = ?2 AND killed_at IS NULL)",
+            params![area_id, uid],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Kills a message in one area. Returns false if there was no such message.
     pub fn kill(&self, area_id: i64, uid: i64) -> Result<bool> {
         Ok(self.tx.execute(
@@ -427,16 +448,18 @@ impl Tx<'_> {
         )?)
     }
 
-    /// Copies a message into another area (`keep` true) or moves it there.
-    /// Returns its new number, or `None` if the source doesn't exist or the
-    /// target already has it.
+    /// Copies a message into another area (`keep` true) or moves it there,
+    /// all in this transaction. A move removes the source only once the
+    /// message is live in the target. A killed copy in the target doesn't
+    /// count: it's replaced by a live one under a new number (an IMAP client
+    /// was told the old number is gone, and it must not come back).
     pub fn copy_or_move(
         &self,
         from_area: i64,
         uid: i64,
         to_area: i64,
         keep: bool,
-    ) -> Result<Option<i64>> {
+    ) -> Result<Refiled> {
         let row: Option<(i64, Option<String>, Option<String>)> = self
             .tx
             .query_row(
@@ -446,31 +469,44 @@ impl Tx<'_> {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some((message_id, reason, detail)) = row else { return Ok(None) };
-        let already: bool = self.tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM message_areas WHERE message_id = ?1 AND area_id = ?2)",
-            params![message_id, to_area],
-            |r| r.get(0),
-        )?;
-        if already {
-            return Ok(None);
-        }
-        let hold = match reason.as_deref() {
-            None => None,
-            Some("age") => Some(Hold::Age),
-            Some("loop") => Some(Hold::Loop),
-            Some("rule") => Some(Hold::Rule(detail.unwrap_or_default())),
-            Some("manual") => Some(Hold::Manual),
-            Some(_) => Some(Hold::Other(detail.unwrap_or_default())),
+        let Some((message_id, reason, detail)) = row else { return Ok(Refiled::NoSource) };
+        let live: Option<i64> = self
+            .tx
+            .query_row(
+                "SELECT uid FROM message_areas
+                 WHERE message_id = ?1 AND area_id = ?2 AND killed_at IS NULL",
+                params![message_id, to_area],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let result = match live {
+            Some(existing) => Refiled::AlreadyThere(existing),
+            None => {
+                self.tx.execute(
+                    "DELETE FROM message_areas
+                     WHERE message_id = ?1 AND area_id = ?2 AND killed_at IS NOT NULL",
+                    params![message_id, to_area],
+                )?;
+                let hold = match reason.as_deref() {
+                    None => None,
+                    Some("age") => Some(Hold::Age),
+                    Some("loop") => Some(Hold::Loop),
+                    Some("rule") => Some(Hold::Rule(detail.unwrap_or_default())),
+                    Some("manual") => Some(Hold::Manual),
+                    Some(_) => Some(Hold::Other(detail.unwrap_or_default())),
+                };
+                Refiled::Copied(self.add_to_area(message_id, to_area, hold.as_ref())?)
+            }
         };
-        let new_uid = self.add_to_area(message_id, to_area, hold.as_ref())?;
-        if !keep {
+        // The message is live in the target now, either way: a move can let
+        // go of the source.
+        if !keep && from_area != to_area {
             self.tx.execute(
                 "DELETE FROM message_areas WHERE area_id = ?1 AND uid = ?2",
                 params![from_area, uid],
             )?;
         }
-        Ok(Some(new_uid))
+        Ok(result)
     }
 
     /// The next value of a named counter, starting at 1.
@@ -652,9 +688,15 @@ mod tests {
             assert!(tx.set_hold(a, 2, Some(&Hold::Manual))?);
             assert_eq!(tx.release_all(a, Some("age"))?, 1);
             let b = tx.ensure_area("hold", None, AreaKind::Hold, true)?;
-            assert_eq!(tx.copy_or_move(a, 3, b, true)?, Some(1));
-            assert_eq!(tx.copy_or_move(a, 3, b, true)?, None, "already there");
-            assert_eq!(tx.copy_or_move(a, 4, b, false)?, Some(2));
+            assert_eq!(tx.copy_or_move(a, 3, b, true)?, Refiled::Copied(1));
+            assert_eq!(tx.copy_or_move(a, 3, b, true)?, Refiled::AlreadyThere(1));
+            assert_eq!(tx.copy_or_move(a, 4, b, false)?, Refiled::Copied(2));
+            assert_eq!(tx.copy_or_move(a, 4, b, false)?, Refiled::NoSource, "moved away");
+            // Killed in the target, then copied there again: live under a
+            // new number (the old one is never reused).
+            assert!(tx.kill(b, 1)?);
+            assert_eq!(tx.copy_or_move(a, 3, b, true)?, Refiled::Copied(3));
+            assert!(tx.is_live(b, 3)? && tx.is_live(a, 3)? && !tx.is_live(b, 1)?);
             Ok(())
         })
         .unwrap();

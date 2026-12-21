@@ -1,11 +1,13 @@
 //! Posting a message: the one path every way in (BBS, SMTP, forwarding) uses.
 //!
-//! In one transaction: check or assign the BID, route, build the stored message,
-//! file it in each area, queue it for each partner, and record the BID.
+//! Check the BID and route; then, in one transaction, assign the BID if none
+//! was given, build the stored message, file it in each area, queue it for
+//! each partner, and record the BID. [`post_all`] does several in one
+//! transaction, all or nothing.
 
 use ferrite_core::{Bid, Callsign, MessageType};
 use ferrite_routing::{Directory, Filing, Input, Outcome, Router, Routes, Station};
-use ferrite_store::{AreaKind, Hold, NewMessage, Store, StoreError};
+use ferrite_store::{AreaKind, Hold, NewMessage, Store, StoreError, Tx};
 
 /// A message to post.
 #[derive(Debug, Clone)]
@@ -77,6 +79,65 @@ pub fn post(
     station: &Station,
     p: &Post<'_>,
 ) -> Result<Posted, PostError> {
+    let prepared = prepare(store, routes, station, p)?;
+    let now = jiff::Timestamp::now();
+    Ok(store.transaction(|tx| commit(tx, station, p, &prepared, now))?)
+}
+
+/// What became of one message in [`post_all`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Filed {
+    Posted(Posted),
+    /// Its BID was already seen: accepted and dropped, as a BBS does.
+    Duplicate(String),
+}
+
+/// Routes and stores several messages (an SMTP message's recipients) all or
+/// nothing: either every one is stored, or, on any error, none is. A
+/// duplicate BID isn't an error; that message is just dropped.
+pub fn post_all(
+    store: &mut Store,
+    routes: &Routes,
+    station: &Station,
+    posts: &[Post<'_>],
+) -> Result<Vec<Filed>, PostError> {
+    let mut prepared = Vec::with_capacity(posts.len());
+    for p in posts {
+        prepared.push(match prepare(store, routes, station, p) {
+            Ok(x) => Ok(x),
+            Err(PostError::DuplicateBid(b)) => Err(b),
+            Err(e) => return Err(e),
+        });
+    }
+    let now = jiff::Timestamp::now();
+    Ok(store.transaction(|tx| {
+        let mut out = Vec::with_capacity(posts.len());
+        for (p, prep) in posts.iter().zip(&prepared) {
+            out.push(match prep {
+                Ok(prep) => Filed::Posted(commit(tx, station, p, prep, now)?),
+                Err(bid) => Filed::Duplicate(bid.clone()),
+            });
+        }
+        Ok(out)
+    })?)
+}
+
+/// A message checked and routed, ready to store.
+#[derive(Debug)]
+struct Prepared {
+    given_bid: Option<String>,
+    filings: Vec<Filing>,
+    forward: Vec<String>,
+    wp_updates: Vec<crate::wp::Entry>,
+}
+
+/// Checks the BID and routes `p`. Reads only.
+fn prepare(
+    store: &Store,
+    routes: &Routes,
+    station: &Station,
+    p: &Post<'_>,
+) -> Result<Prepared, PostError> {
     let given_bid = match p.bid {
         Some(b) => {
             Some(b.parse::<Bid>().map_err(|e| PostError::BadBid(e.to_string()))?.to_string())
@@ -128,80 +189,88 @@ pub fn post(
         forward.clear();
     }
 
-    let now = jiff::Timestamp::now();
-    let own = station.callsign.base().to_string();
-    let posted = store.transaction(|tx| {
-        let bid = match &given_bid {
-            Some(b) => b.clone(),
-            None => {
-                let n = tx.next_counter("bid")?;
-                format!("{}_{own}", base36(n))
-            }
-        };
-        let raw = match p.raw {
-            Some(r) => wrap_raw(p, r, &bid, &own),
-            None => build_raw(p, &bid, &own, now),
-        };
-        let envelope =
-            format!("From {} {}\r\n", p.from, now.strftime("%a %b %e %H:%M:%S %Y")).into_bytes();
-        let id = tx.insert_message(&NewMessage {
-            bid: Some(bid.clone()),
-            kind: Some(p.kind.letter()),
-            to_addr: Some(p.to.to_string()),
-            from_addr: Some(p.from.to_string()),
-            subject: Some(p.subject.to_string()),
-            date_sent: Some(p.date_sent.unwrap_or(now.as_second())),
-            date_sent_raw: None,
-            received_at: Some(now.as_second()),
-            envelope: Some(envelope),
-            raw,
-            origin: p.origin.to_string(),
-        })?;
-        for f in &filings {
-            let kind = if f.area == "hold" {
-                AreaKind::Hold
-            } else if Callsign::looks_like(&f.area) {
-                AreaKind::Private
-            } else {
-                AreaKind::Public
-            };
-            let area = tx.ensure_area(&f.area, None, kind, kind == AreaKind::Public)?;
-            let hold = f.hold.as_ref().map(|reason| match (reason.as_str(), &p.force_hold) {
-                (_, Some(h)) => h.clone(),
-                (r, None) if r.starts_with("route leads back") => Hold::Loop,
-                (r, None) => Hold::Rule(r.to_string()),
-            });
-            tx.add_to_area(id, area, hold.as_ref())?;
-        }
-        for partner in &forward {
-            tx.queue_forward(id, partner)?;
-        }
-        tx.record_bid(&bid, now.as_second(), p.origin)?;
+    Ok(Prepared { given_bid, filings, forward, wp_updates })
+}
 
-        let at = now.as_second();
-        for e in &wp_updates {
-            let bbs = crate::wp::bbs_of(&e.home);
-            tx.upsert_wp_user(&e.call, bbs, at, "wp-update")?;
-            if e.home.contains('.') {
-                tx.upsert_wp_bbs(bbs, &e.home, at, "wp-update")?;
-            }
+/// Stores a prepared message: inside the caller's transaction.
+fn commit(
+    tx: &Tx<'_>,
+    station: &Station,
+    p: &Post<'_>,
+    prepared: &Prepared,
+    now: jiff::Timestamp,
+) -> Result<Posted, StoreError> {
+    let Prepared { given_bid, filings, forward, wp_updates } = prepared;
+    let own = station.callsign.base().to_string();
+    let bid = match given_bid {
+        Some(b) => b.clone(),
+        None => {
+            let n = tx.next_counter("bid")?;
+            format!("{}_{own}", base36(n))
         }
-        // Forwarded mail says where its sender lives: user@BBS.HIERARCHY.
-        if p.received_from.is_some()
-            && let Some((user, host)) = p.from.split_once('@')
-            && Callsign::looks_like(user)
-            && host.contains('.')
-        {
-            let host = host.to_ascii_uppercase();
-            let bbs = crate::wp::bbs_of(&host);
-            if Callsign::looks_like(bbs) {
-                tx.upsert_wp_user(&user.to_ascii_uppercase(), bbs, at, "message")?;
-                tx.upsert_wp_bbs(bbs, &host, at, "message")?;
-            }
-        }
-        Ok(Posted { message_id: id, bid, filings: filings.clone(), forward: forward.clone() })
+    };
+    let raw = match p.raw {
+        Some(r) => wrap_raw(p, r, &bid, &own),
+        None => build_raw(p, &bid, &own, now),
+    };
+    let envelope =
+        format!("From {} {}\r\n", p.from, now.strftime("%a %b %e %H:%M:%S %Y")).into_bytes();
+    let id = tx.insert_message(&NewMessage {
+        bid: Some(bid.clone()),
+        kind: Some(p.kind.letter()),
+        to_addr: Some(p.to.to_string()),
+        from_addr: Some(p.from.to_string()),
+        subject: Some(p.subject.to_string()),
+        date_sent: Some(p.date_sent.unwrap_or(now.as_second())),
+        date_sent_raw: None,
+        received_at: Some(now.as_second()),
+        envelope: Some(envelope),
+        raw,
+        origin: p.origin.to_string(),
     })?;
-    Ok(posted)
+    for f in filings {
+        let kind = if f.area == "hold" {
+            AreaKind::Hold
+        } else if Callsign::looks_like(&f.area) {
+            AreaKind::Private
+        } else {
+            AreaKind::Public
+        };
+        let area = tx.ensure_area(&f.area, None, kind, kind == AreaKind::Public)?;
+        let hold = f.hold.as_ref().map(|reason| match (reason.as_str(), &p.force_hold) {
+            (_, Some(h)) => h.clone(),
+            (r, None) if r.starts_with("route leads back") => Hold::Loop,
+            (r, None) => Hold::Rule(r.to_string()),
+        });
+        tx.add_to_area(id, area, hold.as_ref())?;
+    }
+    for partner in forward {
+        tx.queue_forward(id, partner)?;
+    }
+    tx.record_bid(&bid, now.as_second(), p.origin)?;
+
+    let at = now.as_second();
+    for e in wp_updates {
+        let bbs = crate::wp::bbs_of(&e.home);
+        tx.upsert_wp_user(&e.call, bbs, at, "wp-update")?;
+        if e.home.contains('.') {
+            tx.upsert_wp_bbs(bbs, &e.home, at, "wp-update")?;
+        }
+    }
+    // Forwarded mail says where its sender lives: user@BBS.HIERARCHY.
+    if p.received_from.is_some()
+        && let Some((user, host)) = p.from.split_once('@')
+        && Callsign::looks_like(user)
+        && host.contains('.')
+    {
+        let host = host.to_ascii_uppercase();
+        let bbs = crate::wp::bbs_of(&host);
+        if Callsign::looks_like(bbs) {
+            tx.upsert_wp_user(&user.to_ascii_uppercase(), bbs, at, "message")?;
+            tx.upsert_wp_bbs(bbs, &host, at, "message")?;
+        }
+    }
+    Ok(Posted { message_id: id, bid, filings: filings.clone(), forward: forward.clone() })
 }
 
 /// The stored form: RFC 822-style headers as JNOS writes them, then the body.

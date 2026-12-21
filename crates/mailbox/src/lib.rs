@@ -13,6 +13,6 @@ pub mod session;
 pub mod terminal;
 pub mod wp;
 
-pub use deliver::{Post, PostError, Posted, post};
+pub use deliver::{Filed, Post, PostError, Posted, post, post_all};
 pub use session::{Context, Ended, Identity, NodeInfo, SID, SID_B1, run};
 pub use terminal::Terminal;

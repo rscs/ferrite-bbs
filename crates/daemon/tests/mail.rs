@@ -207,3 +207,44 @@ async fn smtp_in_out_and_pop3() {
     assert!(left.is_empty(), "killed in the BBS too");
     assert_eq!(store.call(|s| s.count(Table::ForwardQueue)).await.unwrap().unwrap(), 1);
 }
+
+/// F01: a message's recipients are stored all or nothing. A 250 covers every
+/// one; a failure stores none, so the sender's retry can't duplicate any.
+#[tokio::test(flavor = "multi_thread")]
+async fn recipients_are_stored_all_or_nothing() {
+    let (cx, store) = mailbox("Q1ABC", "q1abc.example.org", ROUTES);
+    let addr = smtp_server(cx.clone(), "q1abc.example.org", &["127.0.0.0/8"]).await;
+    let messages = || async { store.call(|s| s.count(Table::Messages)).await.unwrap().unwrap() };
+    let rcpts = ["q3def@q1abc.example.org", "tech%ww@q1abc.example.org"];
+    let session = |reload: bool| {
+        let cx = cx.clone();
+        async move {
+            let mut c = Line::connect(addr).await;
+            c.reply().await;
+            c.cmd("EHLO client.example.org").await;
+            c.cmd("MAIL FROM:<q5jkl@example.org>").await;
+            for r in rcpts {
+                assert!(c.cmd(&format!("RCPT TO:<{r}>")).await.starts_with("250"), "{r}");
+            }
+            if reload {
+                // The rules change between RCPT and DATA: bulletins to @ww
+                // are refused now, so the second recipient can't be filed.
+                let routes = format!("{ROUTES}\n[[flood]]\nto = \"*@ww\"\nrefuse = true\n");
+                cx.routes.set(Routes::parse("t", &routes).unwrap());
+            }
+            c.cmd("DATA").await;
+            c.send("Subject: both\r\n\r\nFor two.\r\n.").await;
+            let reply = c.reply().await;
+            c.cmd("QUIT").await;
+            reply
+        }
+    };
+    let reply = session(true).await;
+    assert!(reply.starts_with("451"), "{reply}");
+    assert_eq!(messages().await, 0, "nothing stored after a failure");
+
+    cx.routes.set(Routes::parse("t", ROUTES).unwrap());
+    let reply = session(false).await;
+    assert!(reply.starts_with("250"), "{reply}");
+    assert_eq!(messages().await, 2, "both recipients stored");
+}

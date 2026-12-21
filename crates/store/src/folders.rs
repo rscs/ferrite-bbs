@@ -10,9 +10,11 @@ use rusqlite::{OptionalExtension, params};
 use crate::{ListEntry, Result, Store, Tx};
 
 /// The services that record who posted, as `service:LOGIN` in `origin`.
-const SERVICES: [&str; 4] = ["mailbox", "web", "nntp", "smtp"];
+/// `imap` is a message a mail client uploaded to Sent (and isn't a copy of
+/// one sent here): stored, filed nowhere, never routed.
+const SERVICES: [&str; 5] = ["mailbox", "web", "nntp", "smtp", "imap"];
 
-fn origins(login: &str) -> [String; 4] {
+fn origins(login: &str) -> [String; 5] {
     SERVICES.map(|s| format!("{s}:{login}"))
 }
 
@@ -21,18 +23,18 @@ impl Store {
     /// (a send to several recipients is stored once per recipient, with the
     /// same bytes), minus what they removed. All read.
     pub fn sent_by(&self, user_id: i64, login: &str) -> Result<Vec<ListEntry>> {
-        let [a, b, c, d] = origins(login);
+        let [a, b, c, d, e] = origins(login);
         let mut stmt = self.conn.prepare(
             "SELECT MIN(m.id), m.bid, m.kind, length(m.raw), m.to_addr, m.from_addr, m.subject,
                     m.date_sent, m.received_at
              FROM messages m
-             WHERE m.origin IN (?2, ?3, ?4, ?5)
+             WHERE m.origin IN (?2, ?3, ?4, ?5, ?6)
                AND NOT EXISTS (SELECT 1 FROM sent_hidden h
                                WHERE h.user_id = ?1 AND h.message_id = m.id)
              GROUP BY m.raw
              ORDER BY 1",
         )?;
-        let rows = stmt.query_map(params![user_id, a, b, c, d], |r| {
+        let rows = stmt.query_map(params![user_id, a, b, c, d, e], |r| {
             let id: i64 = r.get(0)?;
             Ok(ListEntry {
                 uid: id,
@@ -53,6 +55,19 @@ impl Store {
     }
 
     /// The UID the next sent message will have: above every message id.
+    /// Whether something `login` sent here carries `message_id` (as it
+    /// appears in the header, e.g. `<abc@example.org>`): a mail client's copy
+    /// of a message it sent through this station.
+    pub fn sent_has_message_id(&self, login: &str, message_id: &str) -> Result<bool> {
+        let [a, b, c, d, e] = origins(login);
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages
+                            WHERE origin IN (?1, ?2, ?3, ?4, ?5) AND instr(raw, ?6) > 0)",
+            params![a, b, c, d, e, message_id.as_bytes()],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn sent_next_uid(&self) -> Result<i64> {
         Ok(self
             .conn

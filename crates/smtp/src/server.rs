@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use ferrite_config::Cidr;
 use ferrite_core::{Address, Classifier, MessageType};
-use ferrite_mailbox::{Post, PostError};
+use ferrite_mailbox::Post;
 use ferrite_routing::{Input, Outcome, Router};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
@@ -439,64 +439,63 @@ impl Server {
                     .map(|(b, _)| b.to_string())
             },
         );
-        let mut ok = 0;
-        let mut first_error = None;
-        for rc in rcpts {
-            let (routes, station) = (self.mailbox.routes.get(), self.mailbox.station.clone());
-            let (body, received, sender, subject, this_bid) =
-                (body.to_vec(), received.to_string(), sender.clone(), subject.clone(), bid.take());
-            // A logged-in sender is recorded by login, for their Sent folder.
-            let origin = match authed {
-                Some(login) => format!("smtp:{login}"),
-                None => format!("smtp:{}", peer.ip()),
-            };
-            let result = self
-                .mailbox
-                .store
-                .call(move |s| {
-                    ferrite_mailbox::post(
-                        s,
-                        &routes,
-                        &station,
-                        &Post {
-                            kind: rc.kind,
-                            to: &rc.dest,
-                            from: &sender,
-                            subject: &subject,
-                            body: &[],
-                            bid: this_bid.as_deref(),
-                            origin: &origin,
-                            received_from: None,
-                            raw: Some(&body),
-                            received: Some(&received),
-                            force_hold: None,
-                            date_sent: None,
-                        },
-                    )
-                })
-                .await;
-            match result {
-                Ok(Ok(p)) => {
-                    tracing::info!(to = %rc_dest_for_log(&p), bid = %p.bid, "smtp message accepted");
-                    ok += 1;
+        // A logged-in sender is recorded by login, for their Sent folder.
+        let origin = match authed {
+            Some(login) => format!("smtp:{login}"),
+            None => format!("smtp:{}", peer.ip()),
+        };
+        // Every recipient is stored, or none is: a 250 must cover them all,
+        // and after a 451 the sender's retry mustn't duplicate any.
+        let (routes, station) = (self.mailbox.routes.get(), self.mailbox.station.clone());
+        let (body, received) = (body.to_vec(), received.to_string());
+        let rcpts: Vec<(MessageType, String, Option<String>)> = rcpts
+            .into_iter()
+            .enumerate()
+            .map(|(i, rc)| (rc.kind, rc.dest, if i == 0 { bid.take() } else { None }))
+            .collect();
+        let result = self
+            .mailbox
+            .store
+            .call(move |s| {
+                let posts: Vec<Post<'_>> = rcpts
+                    .iter()
+                    .map(|(kind, dest, bid)| Post {
+                        kind: *kind,
+                        to: dest,
+                        from: &sender,
+                        subject: &subject,
+                        body: &[],
+                        bid: bid.as_deref(),
+                        origin: &origin,
+                        received_from: None,
+                        raw: Some(&body),
+                        received: Some(&received),
+                        force_hold: None,
+                        date_sent: None,
+                    })
+                    .collect();
+                ferrite_mailbox::post_all(s, &routes, &station, &posts)
+            })
+            .await;
+        match result {
+            Ok(Ok(filed)) => {
+                for f in &filed {
+                    match f {
+                        ferrite_mailbox::Filed::Posted(p) => {
+                            tracing::info!(to = %rc_dest_for_log(p), bid = %p.bid, "smtp message accepted")
+                        }
+                        ferrite_mailbox::Filed::Duplicate(b) => {
+                            tracing::info!(bid = %b, "smtp message is a duplicate; dropped")
+                        }
+                    }
                 }
-                // Already seen: accept and drop, as a BBS does with a duplicate.
-                Ok(Err(PostError::DuplicateBid(b))) => {
-                    tracing::info!(bid = %b, "smtp message is a duplicate; dropped");
-                    ok += 1;
-                }
-                Ok(Err(e)) => {
-                    tracing::warn!(error = %e, "smtp delivery failed");
-                    first_error.get_or_insert(e.to_string());
-                }
-                Err(_) => {
-                    first_error.get_or_insert("store unavailable".into());
-                }
+                "250 2.0.0 OK queued".into()
             }
-        }
-        match (ok, first_error) {
-            (0, Some(e)) => format!("451 4.3.0 not delivered: {e}"),
-            _ => "250 2.0.0 OK queued".into(),
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "smtp delivery failed; nothing stored");
+                format!("451 4.3.0 not delivered: {e}")
+            }
+            Err(_) => "451 4.3.0 not delivered: store unavailable".into(),
         }
     }
 }

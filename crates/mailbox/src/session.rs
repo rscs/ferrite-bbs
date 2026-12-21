@@ -1021,13 +1021,18 @@ impl<'a> Session<'a> {
             .await?;
         let mut out = String::new();
         for (n, r) in results {
+            let verb = if copy { "copied to" } else { "moved to" };
             let _ = match r {
-                Some(new) => writeln!(
-                    out,
-                    "Message {n} {} {target} as #{new}.",
-                    if copy { "copied to" } else { "moved to" }
-                ),
-                None => writeln!(out, "Message {n}: not found, or already in {target}."),
+                ferrite_store::Refiled::Copied(new) => {
+                    writeln!(out, "Message {n} {verb} {target} as #{new}.")
+                }
+                ferrite_store::Refiled::AlreadyThere(there) if copy => {
+                    writeln!(out, "Message {n} is already in {target} as #{there}.")
+                }
+                ferrite_store::Refiled::AlreadyThere(there) => {
+                    writeln!(out, "Message {n} {verb} {target}, where it was already #{there}.")
+                }
+                ferrite_store::Refiled::NoSource => writeln!(out, "Message {n}: not found."),
             };
         }
         t.write_text(&out).await

@@ -320,6 +320,8 @@ async fn own_folders_and_refiling() {
                 let theirs = tx.ensure_area("q4ghi", None, AreaKind::Private, false)?;
                 let mut m = message("Q3DEF@Q1ABC", "Q4GHI@Q2XYZ", "Antenna party", 'P');
                 m.origin = "mailbox:Q3DEF".into();
+                m.raw =
+                    [b"Message-ID: <party.1@q1abc.example.org>\r\n".as_slice(), &m.raw].concat();
                 let id = tx.insert_message(&m)?;
                 tx.add_to_area(id, theirs, None)?;
                 let op =
@@ -339,16 +341,27 @@ async fn own_folders_and_refiling() {
     let (_, done) = c.cmd("CREATE Sent").await;
     assert!(done.starts_with("NO [ALREADYEXISTS]"), "{done}");
 
-    // Sent: what was sent here, read; the client's APPEND of its copy is
-    // dropped.
+    // Sent: what was sent here, read. The client's APPEND of its copy (same
+    // Message-ID) is recognized; anything else uploaded is kept.
     let sel = c.ok("SELECT Sent").await;
     assert!(sel.contains(&"* 1 EXISTS".to_string()), "{sel:?}");
     let f = c.ok("FETCH 1 (FLAGS BODY.PEEK[HEADER.FIELDS (SUBJECT)])").await;
     assert!(f[0].contains("FLAGS (\\Seen)") && f[0].contains("Subject: Antenna party"), "{f:?}");
-    let copy = "Subject: Antenna party\r\n\r\nclient copy\r\n";
+    let copy =
+        "Message-ID: <party.1@q1abc.example.org>\r\nSubject: Antenna party\r\n\r\nclient copy\r\n";
     c.ok(&format!("APPEND Sent (\\Seen) {{{}+}}\r\n{copy}", copy.len())).await;
     let st = c.ok("STATUS Sent (MESSAGES)").await;
-    assert_eq!(st, ["* STATUS Sent (MESSAGES 1)"]);
+    assert_eq!(st, ["* STATUS Sent (MESSAGES 1)"], "the copy isn't shown twice");
+    let old = "Message-ID: <old.7@example.org>\r\nSubject: From my old mailbox\r\n\r\nmigrated\r\n";
+    c.ok(&format!("APPEND Sent (\\Seen) {{{}+}}\r\n{old}", old.len())).await;
+    let mut again = connect(addr).await;
+    again.ok("LOGIN q3def imap-pass").await;
+    assert_eq!(again.ok("STATUS Sent (MESSAGES)").await, ["* STATUS Sent (MESSAGES 2)"], "kept");
+    again.ok("SELECT Sent").await;
+    let f = again.ok("FETCH 2 BODY.PEEK[TEXT]").await;
+    assert!(f[0].contains("migrated"), "{f:?}");
+    let (_, done) = c.cmd(&format!("APPEND Trash {{{}+}}\r\n{old}", old.len())).await;
+    assert!(done.starts_with("NO [CANNOT]"), "Trash takes no uploads: {done}");
 
     // Drafts: kept, flagged \Draft, deleted for good.
     let draft = "Subject: Not yet\r\n\r\nhalf written\r\n";
@@ -366,8 +379,8 @@ async fn own_folders_and_refiling() {
 
     // Deleting from Sent hides it there; Q4GHI still has it.
     c.ok("SELECT Sent").await;
-    c.ok("STORE 1 +FLAGS.SILENT (\\Deleted)").await;
-    assert_eq!(c.ok("EXPUNGE").await, ["* 1 EXPUNGE"]);
+    c.ok("STORE 1:2 +FLAGS.SILENT (\\Deleted)").await;
+    assert_eq!(c.ok("EXPUNGE").await, ["* 2 EXPUNGE", "* 1 EXPUNGE"]);
     assert_eq!(c.ok("STATUS Sent (MESSAGES)").await, ["* STATUS Sent (MESSAGES 0)"]);
     let q4ghi = store
         .call(|s| {
@@ -393,13 +406,17 @@ async fn own_folders_and_refiling() {
     assert!(inbox.is_empty(), "killed");
     assert!(c.ok("SELECT Trash").await.contains(&"* 0 EXISTS".into()));
 
-    // In an area: only what the user may kill goes to Trash; copying to
-    // Trash marks it deleted. No refiling for users.
+    // In an area: only what the user may kill goes to Trash. COPY to Trash
+    // is refused and leaves the source alone. No refiling for users.
     c.ok("SELECT tech").await;
     let (_, done) = c.cmd("MOVE 1 Trash").await;
     assert!(done.starts_with("NO [CANNOT]"), "someone else's: {done}");
-    let r = c.ok("COPY 2 Trash").await;
-    assert!(r[0].contains("\\Deleted"), "{r:?}");
+    let (_, done) = c.cmd("COPY 2 Trash").await;
+    assert!(done.starts_with("NO [CANNOT] use MOVE"), "{done}");
+    c.ok("CLOSE").await;
+    c.ok("SELECT tech").await;
+    let f = c.ok("FETCH 2 FLAGS").await;
+    assert!(!f[0].contains("\\Deleted"), "the original is untouched: {f:?}");
     let (_, done) = c.cmd("COPY 1 INBOX").await;
     assert!(done.starts_with("NO [CANNOT] only sysops"), "{done}");
     let (_, done) = c.cmd("COPY 1 Sent").await;
@@ -432,4 +449,38 @@ async fn own_folders_and_refiling() {
         ["Antenna tuning"]
     );
     assert_eq!(op.ok("STATUS tech (MESSAGES)").await, ["* STATUS tech (MESSAGES 2)"]);
+
+    // A move into an area where the message was once killed: it must end up
+    // live there, not hidden in both.
+    let (uid, subject) = store
+        .call(|s| {
+            let tech = s.area_id("tech")?.unwrap();
+            let first = s.list_area(tech, 0)?.remove(0);
+            s.transaction(|tx| {
+                let archive = tx.ensure_area("archive", None, AreaKind::Public, false)?;
+                if let ferrite_store::Refiled::Copied(u) =
+                    tx.copy_or_move(tech, first.uid, archive, true)?
+                {
+                    tx.kill(archive, u)?;
+                }
+                Ok((first.uid, first.subject.clone().unwrap()))
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    op.ok("SELECT tech").await;
+    let moved = op.ok(&format!("UID MOVE {uid} archive")).await;
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    let (archive, tech) = store
+        .call(|s| {
+            let a = s.list_area(s.area_id("archive")?.unwrap(), 0)?;
+            let t = s.list_area(s.area_id("tech")?.unwrap(), 0)?;
+            Ok::<_, ferrite_store::StoreError>((a, t))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(archive.iter().filter_map(|e| e.subject.clone()).collect::<Vec<_>>(), [subject]);
+    assert!(tech.iter().all(|e| e.uid != uid), "gone from tech");
 }
