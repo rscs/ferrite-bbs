@@ -30,8 +30,9 @@ pub struct Client {
     pub unrecorded: std::sync::Arc<std::sync::Mutex<Unrecorded>>,
 }
 
-/// An outcome waiting to be recorded: state and next attempt.
-pub type Outcome = (&'static str, Option<i64>);
+/// An outcome waiting to be recorded: state, next attempt, and what an
+/// unconfirmed attempt noted (F120).
+pub type Outcome = (&'static str, Option<i64>, Option<String>);
 
 /// Outcomes waiting to be recorded, by delivery.
 pub type Unrecorded = std::collections::BTreeMap<ferrite_store::QueueKey, Outcome>;
@@ -51,11 +52,18 @@ pub fn backoff(attempts: i64) -> i64 {
 /// The outcome of one delivery attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Attempt {
+    /// The peer accepted it: a 250 after the end of data.
     Sent,
-    /// Try again later.
+    /// Try again later. Nothing reached the point where the peer could have
+    /// accepted it, or the peer refused it for now.
     Temporary(String),
     /// Don't try again.
     Permanent(String),
+    /// The whole message and its end-of-data line went out, but no final
+    /// reply came back (closed, an error, or a timeout): the peer may have
+    /// it. Retried like a temporary failure, but noted on the delivery, and
+    /// no other host is tried in the same pass (F120).
+    Unconfirmed(String),
 }
 
 impl Client {
@@ -73,10 +81,10 @@ impl Client {
         // First, try again to record outcomes that didn't stick, with the
         // retry time each had (F08b).
         let pending: Vec<(ferrite_store::QueueKey, Outcome)> =
-            self.lock_unrecorded().iter().map(|(k, v)| (k.clone(), *v)).collect();
-        for (key, (state, next)) in pending {
+            self.lock_unrecorded().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        for (key, (state, next, note)) in pending {
             let id = key.message_id;
-            if self.record(&key, state, next).await {
+            if self.record(&key, state, next, note.as_deref()).await {
                 self.lock_unrecorded().remove(&key);
                 tracing::info!(message = id, state, "smtp: outcome recorded at last");
             }
@@ -116,9 +124,10 @@ impl Client {
             let state = match &result {
                 Attempt::Sent => "sent",
                 Attempt::Permanent(_) => "rejected",
-                Attempt::Temporary(_) if expired => "rejected",
-                Attempt::Temporary(_) => "deferred",
+                Attempt::Temporary(_) | Attempt::Unconfirmed(_) if expired => "rejected",
+                Attempt::Temporary(_) | Attempt::Unconfirmed(_) => "deferred",
             };
+            let mut note = None;
             match &result {
                 Attempt::Sent => {
                     tracing::info!(message = m.message_id, to = ?recipient(&m), "smtp: sent")
@@ -129,16 +138,27 @@ impl Client {
                 Attempt::Permanent(e) => {
                     tracing::warn!(message = m.message_id, error = %e, "smtp: rejected")
                 }
+                Attempt::Unconfirmed(e) => {
+                    tracing::warn!(
+                        message = m.message_id,
+                        to = ?recipient(&m),
+                        error = %e,
+                        state,
+                        "smtp: no final reply after the whole message was sent; the peer may \
+                         have it, so a retry may duplicate it"
+                    );
+                    note = Some(e.clone());
+                }
             }
             let next = (state == "deferred").then(|| now + backoff(m.attempts));
-            if !self.record(&key, state, next).await {
+            if !self.record(&key, state, next, note.as_deref()).await {
                 if matches!(result, Attempt::Sent) {
                     tracing::error!(
                         message = m.message_id,
                         "smtp: delivered, but not recorded; it stays offered and won't be sent again"
                     );
                 }
-                self.lock_unrecorded().insert(key, (state, next));
+                self.lock_unrecorded().insert(key, (state, next, note));
             }
         }
         Ok(attempted)
@@ -161,6 +181,20 @@ impl Client {
         }
     }
 
+    /// Every delivery whose outcome nobody confirmed: the [`uncertain`]
+    /// ones, and those whose last attempt got no final reply after the end
+    /// of data and are being retried (F120). `ferrite-bbs forward unresolved`
+    /// and the web's forward queue list the same.
+    ///
+    /// [`uncertain`]: Self::uncertain
+    pub async fn unresolved(&self) -> Result<Vec<ferrite_store::Unresolved>, String> {
+        match self.store.call(|s| s.forward_unresolved(SMTP_QUEUE)).await {
+            Ok(Ok(found)) => Ok(found),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("the store isn't running".into()),
+        }
+    }
+
     /// Records an attempt's outcome, only over the claim it came from. If the
     /// delivery was changed meanwhile (a sysop requeued it, say), that change
     /// stands and the outcome is dropped with a warning (F98).
@@ -169,11 +203,20 @@ impl Client {
         key: &ferrite_store::QueueKey,
         state: &'static str,
         next: Option<i64>,
+        note: Option<&str>,
     ) -> bool {
-        let (id, k) = (key.message_id, key.clone());
+        let (id, k, note) = (key.message_id, key.clone(), note.map(str::to_string));
         match self
             .store
-            .call(move |s| s.transaction(|tx| tx.finish_delivery(&k, state, next)))
+            .call(move |s| {
+                s.transaction(|tx| {
+                    let changed = tx.finish_delivery(&k, state, next)?;
+                    if let (true, Some(note)) = (changed, &note) {
+                        tx.note_unconfirmed(&k, note)?;
+                    }
+                    Ok(changed)
+                })
+            })
             .await
         {
             Ok(Ok(true)) => true,
@@ -210,6 +253,19 @@ impl Client {
                 error = %e,
                 "smtp: couldn't check for deliveries whose outcome is unknown"
             ),
+        }
+        if let Ok(found) = self.unresolved().await {
+            for u in found.iter().filter(|u| u.state != "offered") {
+                tracing::warn!(
+                    message = u.message_id,
+                    msgid = %u.msgid,
+                    to = %u.address,
+                    state = %u.state,
+                    what = u.unconfirmed.as_deref().unwrap_or(""),
+                    "smtp: an earlier attempt got no final reply after the whole message was \
+                     sent; the peer may have it. Listed by: ferrite-bbs forward unresolved"
+                );
+            }
         }
         let mut trouble = ferrite_core::trouble::Trouble::new(Duration::from_secs(600));
         loop {
@@ -343,6 +399,11 @@ fn classify(domain: &str, e: &hickory_resolver::net::NetError) -> Result<MailHos
 }
 
 pub async fn send_to(host: &str, helo: &str, from: &str, to: &str, raw: &[u8]) -> Attempt {
+    // Set once the end-of-data line is written: from then on, a missing reply
+    // means the peer may have the message (F120).
+    let ended = std::sync::atomic::AtomicBool::new(false);
+    let unconfirmed =
+        |how: &str| Attempt::Unconfirmed(format!("{host}: no reply after the end of data ({how})"));
     let work = async {
         let stream = TcpStream::connect(host)
             .await
@@ -380,13 +441,20 @@ pub async fn send_to(host: &str, helo: &str, from: &str, to: &str, raw: &[u8]) -
         }
         data.extend_from_slice(b".\r\n");
         w.write_all(&data).await.map_err(|e| Attempt::Temporary(e.to_string()))?;
-        expect(&mut r, &[250]).await?;
+        ended.store(true, std::sync::atomic::Ordering::SeqCst);
+        match reply(&mut r, &[250]).await {
+            Ok(()) => {}
+            // An answer, even a refusal, settles it.
+            Err(e @ Reply::Code(..)) => return Err(Attempt::from(e)),
+            Err(Reply::Failed(how)) => return Err(unconfirmed(&how)),
+        }
         let _ = w.write_all(b"QUIT\r\n").await;
         Ok::<_, Attempt>(())
     };
     match tokio::time::timeout(Duration::from_secs(5 * 60), work).await {
         Ok(Ok(())) => Attempt::Sent,
         Ok(Err(a)) => a,
+        Err(_) if ended.load(std::sync::atomic::Ordering::SeqCst) => unconfirmed("timed out"),
         Err(_) => Attempt::Temporary(format!("{host}: timed out")),
     }
 }

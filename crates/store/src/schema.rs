@@ -223,4 +223,11 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE messages ADD COLUMN msgid TEXT;
     CREATE INDEX messages_msgid ON messages (msgid) WHERE msgid <> '';
     "#,
+    // 11: a delivery whose message went all the way to the end of data with
+    // no final reply: the peer may have it. What happened (peer and phase)
+    // and when; kept once set, whatever happens next.
+    r#"
+    ALTER TABLE forward_queue ADD COLUMN unconfirmed TEXT;
+    ALTER TABLE forward_queue ADD COLUMN unconfirmed_at INTEGER;
+    "#,
 ];

@@ -355,12 +355,16 @@ took in since the cutover. Plan for it rather than discover it:
    telnet or web listener on `127.0.0.1` only, and its `data_dir` pointing
    at a *copy* of the preserved database. In its forward queue (the web's
    sysop pages, or `status`), every delivery since the cutover is in one of
-   three states:
+   three states. Start with `ferrite-bbs forward unresolved --db <copy>`
+   (and `--queue Q2XYZ` for a partner), which lists the third kind and
+   needs no running daemon:
    - **sent:** the partner acknowledged it. Don't send it again from JNOS.
-   - **pending or deferred:** never sent. Post it on JNOS if it's still
-     wanted.
-   - **offered or uncertain:** ferrite can't know whether it arrived. Ask
-     the partner's sysop whether the BID arrived before posting it again.
+   - **pending or deferred, not listed as unresolved:** never delivered.
+     Post it on JNOS if it's still wanted.
+   - **unresolved:** ferrite can't know whether it arrived. It was either
+     left in flight by the stop, or sent to the end with no final reply.
+     Ask the far end whether the message (its BID, or its Message-ID for
+     internet mail) arrived before posting it again.
 
    Personal mail filed in ferrite since the cutover isn't in JNOS. Tell those
    users where it is, and give it to them from the recovery copy: forward it

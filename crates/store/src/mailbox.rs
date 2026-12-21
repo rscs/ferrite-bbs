@@ -191,6 +191,24 @@ pub enum Requeue<'a> {
     All,
 }
 
+/// A delivery whose outcome nobody confirmed: left `offered` by a stop or a
+/// database failure mid-delivery (not retried on its own), or one whose last
+/// attempt got no final reply after the end of data (retried, but the peer
+/// may already have it). Listed until it's confirmed sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unresolved {
+    pub message_id: i64,
+    /// Where it goes: the recipient, or the message's own To.
+    pub address: String,
+    /// The message's own Message-ID ('' without one).
+    pub msgid: String,
+    pub state: String,
+    /// What happened when a peer didn't confirm, e.g. "host:25: no reply
+    /// after the end of data (connection closed)"; with its time.
+    pub unconfirmed: Option<String>,
+    pub unconfirmed_at: Option<i64>,
+}
+
 /// One of a message's deliveries in a requeue: where it goes, the state it
 /// was in, and whether it was put back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -516,6 +534,30 @@ impl Store {
              ORDER BY q.message_id, q.recipient",
         )?;
         let rows = stmt.query_map([partner], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Deliveries to `partner` whose outcome nobody confirmed (see
+    /// [`Unresolved`]), oldest message first.
+    pub fn forward_unresolved(&self, partner: &str) -> Result<Vec<Unresolved>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT q.message_id, COALESCE(NULLIF(q.recipient, ''), m.to_addr, ''),
+                    COALESCE(m.msgid, ''), q.state, q.unconfirmed, q.unconfirmed_at
+             FROM forward_queue q JOIN messages m ON m.id = q.message_id
+             WHERE q.partner = ?1
+               AND (q.state = 'offered' OR (q.unconfirmed IS NOT NULL AND q.state <> 'sent'))
+             ORDER BY q.message_id, q.recipient",
+        )?;
+        let rows = stmt.query_map([partner], |r| {
+            Ok(Unresolved {
+                message_id: r.get(0)?,
+                address: r.get(1)?,
+                msgid: r.get(2)?,
+                state: r.get(3)?,
+                unconfirmed: r.get(4)?,
+                unconfirmed_at: r.get(5)?,
+            })
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -1132,6 +1174,18 @@ impl Tx<'_> {
              WHERE message_id = ?1 AND partner = ?2 AND recipient = ?3 AND state = 'offered'",
             params![key.message_id, key.partner, key.column(), state, next_attempt],
         )? == 1)
+    }
+
+    /// Notes that an attempt at this delivery went to the end of data and
+    /// got no final reply: `what` says from where and how it ended.
+    pub fn note_unconfirmed(&self, key: &QueueKey, what: &str) -> Result<()> {
+        self.tx.execute(
+            "UPDATE forward_queue SET unconfirmed = ?4,
+                    unconfirmed_at = CAST(strftime('%s', 'now') AS INTEGER)
+             WHERE message_id = ?1 AND partner = ?2 AND recipient = ?3",
+            params![key.message_id, key.partner, key.column(), what],
+        )?;
+        Ok(())
     }
 
     fn set_state(&self, key: &QueueKey, state: &str, next_attempt: Option<i64>) -> Result<usize> {

@@ -217,6 +217,35 @@ async fn user_and_sysop_pages() {
     assert_eq!(roles, "user,no-send");
     let (_, r) = op.get("/sysop/queue").await;
     assert!(r.contains("Nothing is waiting"), "{r}");
+    assert!(!r.contains("unconfirmed outcome"), "{r}");
+
+    // F120: internet mail whose final reply never came is shown apart.
+    store
+        .call(|s| {
+            let id = s.transaction(|tx| {
+                let id = tx.insert_message(&ferrite_store::NewMessage {
+                    origin: "test".into(),
+                    raw: b"Message-ID: <lost@example.net>\r\n\r\nx\r\n".to_vec(),
+                    to_addr: Some("pat@example.org".into()),
+                    ..Default::default()
+                })?;
+                tx.queue_forward(id, "SMTP")?;
+                Ok(id)
+            })?;
+            let key = ferrite_store::QueueKey::new(id, "SMTP", None);
+            s.claim_delivery(&key, i64::MAX)?;
+            s.transaction(|tx| {
+                tx.finish_delivery(&key, "deferred", None)?;
+                tx.note_unconfirmed(&key, "192.0.2.25:25: no reply after the end of data (closed)")
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, r) = op.get("/sysop/queue").await;
+    assert!(r.contains("Internet mail with an unconfirmed outcome"), "{r}");
+    assert!(r.contains("&lt;lost@example.net&gt;") && r.contains("pat@example.org"), "{r}");
+    assert!(r.contains("no reply after the end of data"), "{r}");
 }
 
 /// Holds (or releases, with `None`) tech's message `uid`.

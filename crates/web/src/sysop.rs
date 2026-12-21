@@ -104,11 +104,19 @@ pub(crate) async fn queue(State(web): State<Web>, headers: HeaderMap) -> Respons
     let Some(me) = web.session(&headers).await.filter(|m| m.sysop) else {
         return Redirect::to("/").into_response();
     };
-    let (counts, held) =
-        match web.store(|s| Ok((s.forward_counts()?, s.held_messages()?.len()))).await {
-            Ok(x) => x,
-            Err(r) => return r,
-        };
+    let (counts, held, unresolved) = match web
+        .store(|s| {
+            Ok((
+                s.forward_counts()?,
+                s.held_messages()?.len(),
+                s.forward_unresolved(ferrite_routing::SMTP_QUEUE)?,
+            ))
+        })
+        .await
+    {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
     let mut body = String::new();
     if counts.is_empty() {
         body.push_str("<p>Nothing is waiting to be forwarded.</p>");
@@ -120,5 +128,32 @@ pub(crate) async fn queue(State(web): State<Web>, headers: HeaderMap) -> Respons
         body.push_str("</table><p>To forward now: <code>ferrite-bbs forward kick</code>.</p>");
     }
     let _ = write!(body, "<p><a href=\"/sysop/held\">{held} held</a> for review.</p>");
+    // Internet mail whose outcome nobody confirmed (F120): kept apart from
+    // what a peer refused, since the far end may have these.
+    if !unresolved.is_empty() {
+        body.push_str(
+            "<h2>Internet mail with an unconfirmed outcome</h2>\
+             <table><tr><th>Message</th><th>To</th><th>State</th><th>What happened</th></tr>",
+        );
+        for u in &unresolved {
+            let what = match (&u.unconfirmed, u.state.as_str()) {
+                (Some(w), _) => w.clone(),
+                (None, _) => "stopped mid-delivery; not retried until requeued".into(),
+            };
+            let _ = write!(
+                body,
+                "<tr><td>{} {}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                u.message_id,
+                esc(&u.msgid),
+                esc(&u.address),
+                esc(&u.state),
+                esc(&what)
+            );
+        }
+        body.push_str(
+            "</table><p>The far end may already have these. \
+             <code>ferrite-bbs forward unresolved</code> lists them with what to do.</p>",
+        );
+    }
     page(&web, "Forward queue", Some(&me), &body).into_response()
 }

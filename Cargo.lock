@@ -977,6 +977,7 @@ dependencies = [
  "ferrite-config",
  "ferrite-core",
  "ferrite-mailbox",
+ "ferrite-routing",
  "ferrite-store",
  "ferrite-tls",
  "getrandom 0.4.4",

@@ -347,7 +347,7 @@ async fn the_outbound_queue_finds_whats_due_and_never_resends() {
         .unrecorded
         .lock()
         .unwrap()
-        .insert(ferrite_store::QueueKey::new(delivered, "SMTP", None), ("sent", None));
+        .insert(ferrite_store::QueueKey::new(delivered, "SMTP", None), ("sent", None, None));
     assert_eq!(client.run_once().await, 0, "not sent again");
     assert_eq!(smtp_state(&store, delivered).await, "sent", "recorded at last");
     assert!(client.unrecorded.lock().unwrap().is_empty());
@@ -441,8 +441,8 @@ async fn a_late_deferral_keeps_its_retry_time() {
          WHEN NEW.state = 'deferred' BEGIN SELECT RAISE(FAIL, 'injected'); END;",
     );
     assert_eq!(client.run_once().await, 1);
-    let (state, next) =
-        client.unrecorded.lock().unwrap()[&ferrite_store::QueueKey::new(id, "SMTP", None)];
+    let (state, next, _) =
+        client.unrecorded.lock().unwrap()[&ferrite_store::QueueKey::new(id, "SMTP", None)].clone();
     assert_eq!(state, "deferred");
     assert!(next.is_some(), "the retry time is kept");
     inject(&path, "DROP TRIGGER no_defer;");

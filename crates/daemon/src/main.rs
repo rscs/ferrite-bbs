@@ -184,6 +184,18 @@ enum ForwardCommand {
         #[arg(long)]
         db: Option<PathBuf>,
     },
+    /// List deliveries whose outcome nobody confirmed: left in flight by a
+    /// stop (not retried until requeued), or sent to the end with no final
+    /// reply (retried; the far end may have them). Reads the database, so it
+    /// works with the daemon stopped.
+    Unresolved {
+        /// The queue: a partner's call, or SMTP for internet mail.
+        #[arg(long, default_value = "SMTP")]
+        queue: String,
+        /// The database. Defaults to the one in the config's data directory.
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -260,6 +272,9 @@ fn main() -> ExitCode {
                 (None, false) => ferrite_store::Requeue::Uncertain,
             };
             requeue(&config_path, db, message_id, &queue, which)
+        }
+        Command::Forward { command: ForwardCommand::Unresolved { queue, db }, .. } => {
+            unresolved(&config_path, db, &queue)
         }
         Command::Reload { socket } => control(config_path, socket, Request::Reload),
         Command::Nodes { command: NodesCommand::Broadcast, socket } => {
@@ -479,6 +494,48 @@ fn status(config_path: PathBuf, socket: Option<PathBuf>, json: bool) -> anyhow::
 
 /// `forward requeue`: puts the chosen deliveries back, and says what became
 /// of each (F102), with the reason when nothing could be (F103).
+/// `forward unresolved`: each delivery whose outcome nobody confirmed, with
+/// what to do about it (F120).
+fn unresolved(
+    config_path: &std::path::Path,
+    db: Option<PathBuf>,
+    queue: &str,
+) -> anyhow::Result<ExitCode> {
+    let db = match db {
+        Some(d) => d,
+        None => ferrite_config::load(config_path)?.config.paths.database(),
+    };
+    let store = ferrite_store::Store::open_existing(&db)?;
+    let queue = queue.to_ascii_uppercase();
+    let found = store.forward_unresolved(&queue)?;
+    if found.is_empty() {
+        println!("{queue}: every delivery's outcome is known");
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!("{queue}: {} deliveries with an unconfirmed outcome", found.len());
+    for u in &found {
+        let id = if u.msgid.is_empty() { String::new() } else { format!(" {}", u.msgid) };
+        println!("  message {}{id} to {}: {}", u.message_id, u.address, u.state);
+        if let (Some(what), Some(at)) = (&u.unconfirmed, u.unconfirmed_at) {
+            let at = jiff::Timestamp::from_second(at).map(|t| t.to_string()).unwrap_or_default();
+            println!("    {at}: {what}");
+        }
+        let advice = match u.state.as_str() {
+            "offered" => format!(
+                "outcome unknown, not retried: check with the far end, then \
+                 `ferrite-bbs forward requeue {} --to {}` if it should go again",
+                u.message_id, u.address
+            ),
+            "rejected" => "given up after an unconfirmed attempt: the far end may have it".into(),
+            _ => {
+                "being retried; the far end may already have it, so a copy may arrive twice".into()
+            }
+        };
+        println!("    {advice}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn requeue(
     config_path: &std::path::Path,
     db: Option<PathBuf>,
