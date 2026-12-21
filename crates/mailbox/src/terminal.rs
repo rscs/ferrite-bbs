@@ -44,6 +44,26 @@ pub trait Terminal: Send {
         async { Err(io::Error::new(io::ErrorKind::Unsupported, "not on this connection")) }
     }
 
+    /// Whether bytes pass unchanged both ways, with no escaping or line-ending
+    /// translation. FBB compressed forwarding needs it. NET/ROM circuits are;
+    /// telnet isn't (IAC doubling, CR NUL).
+    fn binary(&self) -> bool {
+        false
+    }
+    /// Reads exactly `n` bytes, or `None` if the connection closes first.
+    /// Bytes already buffered by line reads come first. Only for
+    /// [`binary`](Self::binary) transports. Must be cancel-safe.
+    fn read_bytes(
+        &mut self,
+        _n: usize,
+    ) -> impl Future<Output = io::Result<Option<Vec<u8>>>> + Send {
+        async { Err(io::Error::new(io::ErrorKind::Unsupported, "not a binary connection")) }
+    }
+    /// Sends bytes exactly as given. Only for [`binary`](Self::binary)
+    /// transports.
+    fn write_bytes(&mut self, _bytes: &[u8]) -> impl Future<Output = io::Result<()>> + Send {
+        async { Err(io::Error::new(io::ErrorKind::Unsupported, "not a binary connection")) }
+    }
     /// Where the user is connected from, for logs, e.g. `telnet 44.68.41.2:51000`.
     fn peer(&self) -> String;
 }

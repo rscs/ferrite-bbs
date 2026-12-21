@@ -114,7 +114,7 @@ enum Turn {
 }
 
 impl Forwarder {
-    fn own(&self) -> String {
+    pub(crate) fn own(&self) -> String {
         self.station.callsign.base().to_string()
     }
 
@@ -125,10 +125,17 @@ impl Forwarder {
         partner: &str,
         their_sid: &Sid,
     ) -> io::Result<Summary> {
-        tracing::info!(%partner, sid = %their_sid, "forwarding: answering");
+        let b1 = t.binary() && their_sid.b1();
+        tracing::info!(%partner, sid = %their_sid, b1, "forwarding: answering");
         let mut summary = Summary::default();
-        t.write_text(">\n").await?;
-        self.exchange(t, partner, false, &mut summary).await?;
+        if b1 {
+            // The mailbox's prompt already went out with our SID; the caller
+            // proposes straight after its own SID.
+            self.fbb_exchange(t, partner, false, &mut summary).await?;
+        } else {
+            t.write_text(">\n").await?;
+            self.exchange(t, partner, false, &mut summary).await?;
+        }
         Ok(summary)
     }
 
@@ -147,12 +154,17 @@ impl Forwarder {
             }
         }
         let their_sid = their_sid.ok_or_else(closed)?;
-        tracing::info!(%partner, sid = %their_sid, "forwarding: calling");
-        t.write_text(&format!("{}\n", sid::ours())).await?;
-        // The answering side prompts again once it has our SID.
-        wait_prompt(t).await?;
+        let b1 = t.binary() && their_sid.b1();
+        tracing::info!(%partner, sid = %their_sid, b1, "forwarding: calling");
+        t.write_text(&format!("{}\n", sid::ours_for(t.binary()))).await?;
         let mut summary = Summary::default();
-        self.exchange(t, partner, true, &mut summary).await?;
+        if b1 {
+            self.fbb_exchange(t, partner, true, &mut summary).await?;
+        } else {
+            // The answering side prompts again once it has our SID.
+            wait_prompt(t).await?;
+            self.exchange(t, partner, true, &mut summary).await?;
+        }
         Ok(summary)
     }
 
@@ -238,6 +250,25 @@ impl Forwarder {
         Ok(sent)
     }
 
+    /// The text sent in B1: our R: line, the trail and body, with a blank line
+    /// after the R: lines (as JNOS sends it) and CR LF line endings.
+    pub(crate) fn outgoing_text(&self, m: &QueuedMessage) -> Vec<u8> {
+        let mut text =
+            rline::make(&self.hierarchy, m.bid.as_deref(), jiff::Timestamp::now()).into_bytes();
+        text.extend_from_slice(b"\r\n");
+        let body = body_of(&m.raw);
+        if !body.starts_with(b"R:") {
+            text.extend_from_slice(b"\r\n");
+        }
+        let body = body.strip_suffix(b"\n").unwrap_or(body);
+        let body = body.strip_suffix(b"\r").unwrap_or(body);
+        for line in body.split(|&b| b == b'\n') {
+            text.extend_from_slice(line.strip_suffix(b"\r").unwrap_or(line));
+            text.extend_from_slice(b"\r\n");
+        }
+        text
+    }
+
     async fn send_message<T: Terminal>(&self, t: &mut T, m: &QueuedMessage) -> io::Result<()> {
         let subject =
             m.subject.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("(no subject)");
@@ -314,7 +345,7 @@ impl Forwarder {
     }
 
     /// Why a proposal is declined, if it is.
-    async fn decline(&self, p: &Proposal, partner: &str) -> io::Result<Option<String>> {
+    pub(crate) async fn decline(&self, p: &Proposal, partner: &str) -> io::Result<Option<String>> {
         if p.kind == MessageType::Bulletin && p.bid.is_none() {
             return Ok(Some("bulletin without a BID".into()));
         }
@@ -354,7 +385,7 @@ impl Forwarder {
     }
 
     /// Stores a received message. Returns true if it was stored.
-    async fn store_received(
+    pub(crate) async fn store_received(
         &self,
         p: &Proposal,
         subject: &str,
@@ -434,7 +465,7 @@ impl Forwarder {
     }
 }
 
-async fn read<T: Terminal>(t: &mut T) -> io::Result<Option<String>> {
+pub(crate) async fn read<T: Terminal>(t: &mut T) -> io::Result<Option<String>> {
     tokio::time::timeout(READ_TIMEOUT, t.read_line())
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "forwarding partner went quiet"))?
@@ -460,7 +491,7 @@ async fn wait_prompt<T: Terminal>(t: &mut T) -> io::Result<()> {
     }
 }
 
-fn closed() -> io::Error {
+pub(crate) fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, "forwarding partner disconnected")
 }
 

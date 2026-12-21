@@ -796,8 +796,10 @@ dependencies = [
 name = "ferrite-fwd"
 version = "0.1.0"
 dependencies = [
+ "ferrite-ax25",
  "ferrite-core",
  "ferrite-mailbox",
+ "ferrite-netrom",
  "ferrite-routing",
  "ferrite-store",
  "ferrite-telnet",

@@ -44,6 +44,11 @@ impl Sid {
     pub fn fbb(&self) -> bool {
         self.has('F')
     }
+
+    /// FBB B1 compressed forwarding: `B1` and `F`.
+    pub fn b1(&self) -> bool {
+        self.flags.contains("B1") && self.fbb()
+    }
 }
 
 impl fmt::Display for Sid {
@@ -57,6 +62,16 @@ impl fmt::Display for Sid {
 /// ($). Without F or B, an FBB or JNOS peer falls back to ASCII forwarding.
 pub fn ours() -> Sid {
     Sid { software: "FERRITE".into(), version: "0.1".into(), flags: "HM$".into() }
+}
+
+/// The SID for a connection: on a binary-clean one (NET/ROM), also FBB B1
+/// compressed forwarding (B1F).
+pub fn ours_for(binary: bool) -> Sid {
+    let mut s = ours();
+    if binary {
+        s.flags = "B1FHM$".into();
+    }
+    s
 }
 
 #[cfg(test)]
@@ -79,5 +94,13 @@ mod tests {
         assert_eq!(Sid::parse("[]"), None);
         assert_eq!(ours().to_string(), "[FERRITE-0.1-HM$]");
         assert!(!ours().fbb());
+        let s = Sid::parse("[FBB-7.00i-ABFHMX$]").unwrap();
+        assert!(s.fbb() && !s.b1(), "F without B1");
+        assert!(Sid::parse("[JNOS-2.0r-rc-B1FHIM$]").unwrap().b1());
+        assert!(!Sid::parse("[X-1-B2HM$]").unwrap().b1());
+        // The mailbox prints these at login; they must agree.
+        assert_eq!(ours_for(false).to_string(), ferrite_mailbox::SID);
+        assert_eq!(ours_for(true).to_string(), ferrite_mailbox::SID_B1);
+        assert!(ours_for(true).b1());
     }
 }

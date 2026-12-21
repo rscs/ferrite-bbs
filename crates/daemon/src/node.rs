@@ -131,6 +131,24 @@ impl Terminal for CircuitTerminal {
         self.send(out).await
     }
 
+    fn binary(&self) -> bool {
+        true
+    }
+
+    async fn read_bytes(&mut self, n: usize) -> io::Result<Option<Vec<u8>>> {
+        while self.buf.len() < n {
+            match self.rx.recv().await {
+                Some(data) => self.buf.extend(data),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(self.buf.drain(..n).collect()))
+    }
+
+    async fn write_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.send(bytes.to_vec()).await
+    }
+
     fn peer(&self) -> String {
         self.peer.clone()
     }

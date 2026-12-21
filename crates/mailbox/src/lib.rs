@@ -13,5 +13,5 @@ pub mod terminal;
 pub mod wp;
 
 pub use deliver::{Post, PostError, Posted, post};
-pub use session::{Context, Ended, Identity, NodeInfo, SID, run};
+pub use session::{Context, Ended, Identity, NodeInfo, SID, SID_B1, run};
 pub use terminal::Terminal;

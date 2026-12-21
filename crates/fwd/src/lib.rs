@@ -1,9 +1,11 @@
-//! BBS forwarding: the SID exchange, MBL/RLI ASCII forwarding in both
-//! directions, R: lines, and the BID, loop, and age checks.
+//! BBS forwarding: the SID exchange, MBL/RLI ASCII forwarding and FBB B1
+//! compressed forwarding in both directions, R: lines, and the BID, loop, and
+//! age checks.
 //!
-//! Runs over any mailbox `Terminal`, so the same code serves a telnet
-//! connection now and a NET/ROM circuit later.
+//! Runs over any mailbox `Terminal`. B1 needs a binary-clean one (a NET/ROM
+//! circuit); elsewhere the SID offers ASCII only.
 
+pub mod fbb;
 pub mod lzhuf;
 pub mod proto;
 pub mod rline;

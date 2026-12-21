@@ -20,4 +20,6 @@ thiserror = "2.0.21"
 
 [dev-dependencies]
 ferrite-telnet.workspace = true
+ferrite-ax25.workspace = true
+ferrite-netrom.workspace = true
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros"] }

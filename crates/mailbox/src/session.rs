@@ -20,8 +20,11 @@ use crate::deliver::{self, Post, PostError};
 use crate::terminal::Terminal;
 
 /// The mailbox's SID. It advertises hierarchical addresses (H), message IDs (M),
-/// and BIDs ($); the forwarding milestone extends it.
+/// and BIDs ($). Must match `ferrite_fwd::sid::ours(false)`.
 pub const SID: &str = "[FERRITE-0.1-HM$]";
+/// The SID on binary-clean connections (NET/ROM), adding FBB B1 compressed
+/// forwarding (B1F). Must match `ferrite_fwd::sid::ours(true)`.
+pub const SID_B1: &str = "[FERRITE-0.1-B1FHM$]";
 
 /// Everything a session needs, shared by all sessions.
 #[derive(Debug)]
@@ -302,7 +305,7 @@ impl<'a> Session<'a> {
     }
 
     async fn run<T: Terminal>(mut self, t: &mut T) -> io::Result<Ended> {
-        t.write_text(&format!("{SID}\n")).await?;
+        t.write_text(&format!("{}\n", if t.binary() { SID_B1 } else { SID })).await?;
         self.select_area(&self.area.clone()).await?;
         let mine = self.unread_in_mailbox().await?;
         let mut hello = format!("Hello {}", self.user.name.as_deref().unwrap_or(&self.user.login));

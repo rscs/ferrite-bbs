@@ -29,7 +29,7 @@ Cargo workspace; crates live in `crates/`:
 | `ax25` | `ferrite-ax25` | AX.25 frames (address, control, PID, FCS) and the sans-IO connected-mode link (window, T1/N2, REJ, RNR). |
 | `axip` | `ferrite-axip` | AXIP (raw IP protocol 93) and AXUDP transports, plus the `axip-bridge` binary. |
 | `netrom` | `ferrite-netrom` | Sans-IO NET/ROM: NODES encode/decode, node table (quality, min quality, obsolescence, split horizon), L4 circuits. |
-| `fwd` | `ferrite-fwd` | BBS forwarding over any `Terminal`: SID, MBL/RLI ASCII both directions, R: lines, BID/loop/age checks. FBB B1/B2 not yet (unverifiable without captures). |
+| `fwd` | `ferrite-fwd` | BBS forwarding over any `Terminal`: SID, MBL/RLI ASCII and FBB B1 compressed (`fbb.rs`, on binary-clean NET/ROM circuits only) both directions, R: lines, BID/loop/age checks. |
 | `import` | `ferrite-import` | JNOS importer (areas, history, users.dat, WP) with a byte-for-byte check of every area file. |
 | `daemon` | `ferrite-daemon` | Binary `ferrite-bbs`: `run`, `check-config`, `status`, `import-jnos`, `translate-jnos`, `convert-jnos-config`, `route simulate`, `user` (and `user key`), `forward kick`, `nodes broadcast`; the telnet listener; logging; admin socket or pipe; listener registry. |
 
@@ -111,9 +111,15 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
 - **M6 (forwarding over TCP): done for MBL/RLI ASCII.** Partners call in over
   telnet (accounts with the `bbs` role). A scheduler calls partners with
   `connect = "telnet host:port"`, using logins from the secrets file. There's
-  also a daily bulletin expiry. Tested between two daemons. **Unverified
-  against stock JNOS**, which needs the live-link capture or the reference
-  peer; FBB B1/B2 waits for the same.
+  also a daily bulletin expiry. Tested between two daemons. ASCII is
+  **unverified against stock JNOS**.
+- **FBB B1: done, on NET/ROM.** The SID offers `B1F` only where the terminal
+  is binary-clean (`Terminal::binary`: NET/ROM circuits, not telnet). Written
+  from the F6FBB documentation and a capture of the live JNOS link:
+  `fwd/tests/private_b1.rs` replays the partner's sessions and ferrite answers
+  line for line as JNOS did; the LZHUF decoder handles every captured message.
+  Unverified: JNOS decoding ferrite's own compressed output, and ferrite as
+  caller. B2 isn't offered.
 - **M7: done.** APRS-IS, and convers: `CONV` at the BBS prompt, IRC, and the
   host link, all on one hub. The host protocol is written from a capture of
   JNOS's link to Hub_NA (see `crates/convers/SOURCES.md` for what's
@@ -131,14 +137,14 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
   - `convert-jnos-config` (autoexec.nos to ferrite.toml)
   - operator commands, with links and partners in `status`
   - White Pages exchange (`mailbox/src/wp.rs`)
-  - the LZHUF codec (`fwd/src/lzhuf.rs`; B1/B2 framing not built)
+  - the LZHUF codec (`fwd/src/lzhuf.rs`), verified against JNOS
   - the `NODES` command
-  - a private capture test, `netrom/tests/private_capture.rs`. NODES and
-    route quality are verified against the live JNOS link.
-- **What's left needs the user:** captures (AXIP with NODES, SMTP),
-  the JNOS reference peer, then the Stage A and Stage B cutovers. Also
-  FBB B1/B2 with LZHUF, and the license. The convers link needs a first
-  run against Hub_NA. See the hand-off in the
+  - a private capture test, `netrom/tests/private_capture.rs`. NODES,
+    NODES polls (0xFE, answered), route quality, and L4 packets are verified
+    against the live JNOS link.
+- **What's left needs the user:** an SMTP capture, the JNOS reference
+  peer, then the Stage A and Stage B cutovers, and the license. The convers
+  link needs a first run against Hub_NA. See the hand-off in the
   author's plan.
 
 ## To-do
@@ -146,4 +152,3 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
 - Slack notifications for new NTS traffic and personal mail. Each user chooses which
   mailboxes and areas notify them. Webhook URL in the secrets file.
 - NTS traffic desk: outstanding traffic by ZIP and age, and marking it handled.
-- FBB B1/B2 compressed forwarding (needs a capture to verify).
