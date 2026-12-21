@@ -49,6 +49,30 @@ pub fn forward_interval(config: &Config) -> Duration {
     Duration::from_secs(config.forward.interval_minutes.max(1) * 60)
 }
 
+/// What a forwarding round needs, published together: the partners (with
+/// their connect lines), the logins for them, and the interval. A round
+/// takes one snapshot and uses it throughout, so it can't pair a partner's
+/// new host with its old password (F112). `generation` counts reloads.
+#[derive(Debug, Clone)]
+pub struct ForwardSettings {
+    pub generation: u64,
+    pub partners: Vec<ferrite_routing::Partner>,
+    pub logins: BTreeMap<String, ForwardLogin>,
+    pub interval: Duration,
+}
+
+impl ForwardSettings {
+    /// The settings at startup (generation 0).
+    pub fn initial(config: &Config, secrets: &Secrets, routes: &Routes) -> Self {
+        Self {
+            generation: 0,
+            partners: routes.partner.clone(),
+            logins: secrets.forward.clone(),
+            interval: forward_interval(config),
+        }
+    }
+}
+
 /// Sections whose only live part is `permit`.
 const LISTENERS: &[&str] =
     &["telnet", "smtp", "pop3", "imap", "nntp", "web", "ssh", "irc", "finger"];
@@ -61,8 +85,8 @@ pub struct Reloader {
     pub routes: Live<Routes>,
     pub mailbox: Live<ferrite_config::Mailbox>,
     pub hold_older_than: Live<Option<Duration>>,
-    pub interval: Live<Duration>,
-    pub logins: Live<BTreeMap<String, ForwardLogin>>,
+    /// Partners, logins, and interval, together (F112).
+    pub forward: Live<ForwardSettings>,
     pub expire: Live<ferrite_config::Expire>,
     pub permits: Vec<(Live<Vec<Cidr>>, PermitOf)>,
     pub registry: Arc<crate::registry::Registry>,
@@ -74,6 +98,9 @@ pub struct Reloader {
     /// Whether the routing rules in use came from the file (and not the
     /// built-in defaults, for want of one).
     routes_from_file: Mutex<bool>,
+    /// Held from loading the files to publishing them, so two reloads can't
+    /// interleave and an older load can't replace a newer one (F112).
+    reloading: Mutex<()>,
 }
 
 impl std::fmt::Debug for Reloader {
@@ -91,8 +118,7 @@ impl Reloader {
         routes: Live<Routes>,
         mailbox: Live<ferrite_config::Mailbox>,
         hold_older_than: Live<Option<Duration>>,
-        interval: Live<Duration>,
-        logins: Live<BTreeMap<String, ForwardLogin>>,
+        forward: Live<ForwardSettings>,
         expire: Live<ferrite_config::Expire>,
         permits: Vec<(Live<Vec<Cidr>>, PermitOf)>,
         registry: Arc<crate::registry::Registry>,
@@ -102,12 +128,12 @@ impl Reloader {
             routes,
             mailbox,
             hold_older_than,
-            interval,
-            logins,
+            forward,
             expire,
             permits,
             registry,
             routes_from_file: Mutex::new(config.paths.routes_file.exists()),
+            reloading: Mutex::new(()),
             startup: (config.clone(), secrets.clone()),
             current: Mutex::new((config, secrets)),
         }
@@ -116,6 +142,7 @@ impl Reloader {
     /// Loads and checks the files, applies what can be applied live, and
     /// says what it did. On an error nothing changes.
     pub fn reload(&self) -> Result<String, String> {
+        let _one_at_a_time = self.reloading.lock().unwrap_or_else(|e| e.into_inner());
         let loaded = ferrite_config::load(&self.path).map_err(|e| format!("{e:#}"))?;
         let (startup, startup_secrets) = &self.startup;
         // Paths need a restart, so the rules come from the startup path.
@@ -152,8 +179,14 @@ impl Reloader {
         drop(from_file);
         self.mailbox.set(new.mailbox.clone());
         self.hold_older_than.set(hold_older_than(new));
-        self.interval.set(forward_interval(new));
-        self.logins.set(loaded.secrets.forward.clone());
+        // Forwarding's partners, logins, and interval as one snapshot.
+        let generation = self.forward.get().generation + 1;
+        self.forward.set(ForwardSettings {
+            generation,
+            partners: self.routes.get().partner.clone(),
+            logins: loaded.secrets.forward.clone(),
+            interval: forward_interval(new),
+        });
         self.expire.set(new.expire.clone());
         for (live, of) in &self.permits {
             live.set(permit(new, *of));
@@ -164,7 +197,12 @@ impl Reloader {
         let pending = restart;
         let proposed =
             (!pending.is_empty()).then(|| serde_json::Value::Object(to_map(&loaded.config)));
-        self.registry.reloaded(effective(startup, &loaded.config), proposed, pending.clone());
+        self.registry.reloaded(
+            effective(startup, &loaded.config),
+            proposed,
+            pending.clone(),
+            generation,
+        );
         self.registry.reconcile_partners(&self.routes.get().partner);
 
         let mut msg = format!("reloaded {}: routing rules {summary}", self.path.display());
@@ -263,6 +301,74 @@ mod tests {
 
     fn cfg(extra: &str) -> Config {
         toml::from_str(&format!("[station]\ncallsign = \"Q1ABC\"\n{extra}")).unwrap()
+    }
+
+    /// F112: a round's partners and logins come from one reload, whole. A
+    /// round that took its snapshot before a reload keeps the old pair; the
+    /// next has the new one. Reloads at once are serialized, and status
+    /// shows the generation the snapshot has.
+    #[test]
+    fn forwarding_settings_change_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bbs.toml");
+        std::fs::write(
+            &path,
+            "[station]\ncallsign = 'Q1ABC'\nisolated = true\n[paths]\ndata_dir = '.'\n\
+             secrets_file = 'secrets.toml'\n",
+        )
+        .unwrap();
+        let write = |host: &str, pass: &str| {
+            std::fs::write(
+                dir.path().join("routes.toml"),
+                format!("[[partner]]\ncall = 'Q2XYZ'\nconnect = 'telnet {host}:23'\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("secrets.toml"),
+                format!("[forward.Q2XYZ]\nlogin = 'q1abc'\npassword = '{pass}'\n"),
+            )
+            .unwrap();
+        };
+        write("old.example.org", "old-pass");
+        let loaded = ferrite_config::load(&path).unwrap();
+        let routes = Routes::load(&loaded.config.paths.routes_file).unwrap();
+        let forward = Live::new(ForwardSettings::initial(&loaded.config, &loaded.secrets, &routes));
+        let registry = Arc::new(crate::registry::Registry::new("t".into(), &loaded.config));
+        let reloader = Arc::new(Reloader::new(
+            path.clone(),
+            loaded.config.clone(),
+            loaded.secrets.clone(),
+            Live::new(routes),
+            Live::new(loaded.config.mailbox.clone()),
+            Live::new(None),
+            forward.clone(),
+            Live::new(loaded.config.expire.clone()),
+            Vec::new(),
+            registry.clone(),
+        ));
+        let pair = |f: &ForwardSettings| {
+            (f.partners[0].connect.clone().unwrap(), f.logins["Q2XYZ"].password.clone().unwrap())
+        };
+        let round = forward.get();
+        write("new.example.org", "new-pass");
+        reloader.reload().unwrap();
+        assert_eq!(pair(&round), ("telnet old.example.org:23".into(), "old-pass".into()), "whole");
+        let next = forward.get();
+        assert_eq!(next.generation, 1);
+        assert_eq!(pair(&next), ("telnet new.example.org:23".into(), "new-pass".into()));
+
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let r = reloader.clone();
+                std::thread::spawn(move || r.reload().unwrap())
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(forward.get().generation, 9, "each reload counted once, in order");
+        assert_eq!(registry.status().config_generation, 9, "status agrees");
+        assert_eq!(pair(&forward.get()), ("telnet new.example.org:23".into(), "new-pass".into()));
     }
 
     #[test]

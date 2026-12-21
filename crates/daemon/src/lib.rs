@@ -177,12 +177,15 @@ pub async fn run_until(
     let sched = forward::Scheduler {
         fwd: forwarder.clone(),
         node,
-        logins: Live::new(loaded.secrets.forward.clone()),
-        interval: Live::new(reload::forward_interval(config)),
+        settings: Live::new(reload::ForwardSettings::initial(
+            config,
+            &loaded.secrets,
+            &forwarder.routes.get(),
+        )),
         registry: registry.clone(),
         isolated,
     };
-    let (logins, interval) = (sched.logins.clone(), sched.interval.clone());
+    let forward_settings = sched.settings.clone();
     workers.spawn(forward::scheduler(sched, kick_rx, stop_rx.clone()));
     let expire = Live::new(config.expire.clone());
     workers.spawn(forward::expiry(mailbox.store.clone(), expire.clone(), stop_rx.clone()));
@@ -665,8 +668,7 @@ pub async fn run_until(
         mailbox.routes.clone(),
         mailbox.config.clone(),
         forwarder.hold_older_than.clone(),
-        interval,
-        logins,
+        forward_settings,
         expire,
         permits,
         registry.clone(),
@@ -828,8 +830,11 @@ callsign = 'Q1ABC'",
                 Live::new(Default::default()),
                 Live::new(config.mailbox.clone()),
                 Live::new(None),
-                Live::new(std::time::Duration::from_secs(60)),
-                Live::new(Default::default()),
+                Live::new(reload::ForwardSettings::initial(
+                    &config,
+                    &Default::default(),
+                    &Default::default(),
+                )),
                 Live::new(config.expire.clone()),
                 Vec::new(),
                 registry.clone(),

@@ -58,6 +58,12 @@ pub struct StatusReport {
     /// Changed sections that wait for a restart.
     #[serde(default)]
     pub pending_restart: Vec<String>,
+    /// How many reloads have been applied (0 at startup).
+    #[serde(default)]
+    pub config_generation: u64,
+    /// The generation the last forwarding round used.
+    #[serde(default)]
+    pub forward_generation: Option<u64>,
     pub listeners: Vec<ListenerInfo>,
     /// AX.25 links to NET/ROM neighbors.
     pub links: Vec<LinkInfo>,
@@ -136,6 +142,8 @@ pub struct Registry {
     config: RwLock<serde_json::Value>,
     proposed: RwLock<Option<serde_json::Value>>,
     reloaded: RwLock<(Option<jiff::Timestamp>, Vec<String>)>,
+    generation: std::sync::atomic::AtomicU64,
+    forward_generation: RwLock<Option<u64>>,
     /// Startup has spawned everything it starts.
     started_all: std::sync::atomic::AtomicBool,
     /// The routing rules in use, for checking partner names (F63).
@@ -163,6 +171,8 @@ impl Registry {
             config: RwLock::new(serde_json::to_value(config).unwrap_or(serde_json::Value::Null)),
             proposed: RwLock::new(None),
             reloaded: RwLock::new((None, Vec::new())),
+            generation: std::sync::atomic::AtomicU64::new(0),
+            forward_generation: RwLock::new(None),
             started_all: std::sync::atomic::AtomicBool::new(false),
             routes: RwLock::new(None),
             store: RwLock::new(None),
@@ -235,11 +245,18 @@ impl Registry {
         effective: serde_json::Value,
         proposed: Option<serde_json::Value>,
         pending_restart: Vec<String>,
+        generation: u64,
     ) {
+        self.generation.store(generation, std::sync::atomic::Ordering::SeqCst);
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = effective;
         *self.proposed.write().unwrap_or_else(|e| e.into_inner()) = proposed;
         *self.reloaded.write().unwrap_or_else(|e| e.into_inner()) =
             (Some(jiff::Timestamp::now()), pending_restart);
+    }
+
+    /// The configuration generation a forwarding round used.
+    pub fn forward_round(&self, generation: u64) {
+        *self.forward_generation.write().unwrap_or_else(|e| e.into_inner()) = Some(generation);
     }
 
     /// The routing rules partner names are checked against.
@@ -357,6 +374,8 @@ impl Registry {
             ready: self.ready(),
             reloaded_at: self.reloaded.read().unwrap_or_else(|e| e.into_inner()).0,
             pending_restart: self.reloaded.read().unwrap_or_else(|e| e.into_inner()).1.clone(),
+            config_generation: self.generation.load(std::sync::atomic::Ordering::SeqCst),
+            forward_generation: *self.forward_generation.read().unwrap_or_else(|e| e.into_inner()),
             listeners,
             links: self.links.read().unwrap_or_else(|e| e.into_inner()).clone(),
             partners: self

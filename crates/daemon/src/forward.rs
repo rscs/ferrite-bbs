@@ -45,8 +45,8 @@ pub async fn answer<T: Terminal>(t: &mut T, fwd: &Forwarder, login: &str, sid: &
 pub struct Scheduler {
     pub fwd: Arc<Forwarder>,
     pub node: Option<crate::node::NodeHandle>,
-    pub logins: Live<BTreeMap<String, ForwardLogin>>,
-    pub interval: Live<Duration>,
+    /// Partners, logins, and interval, taken once per round (F112).
+    pub settings: Live<crate::reload::ForwardSettings>,
     pub registry: Arc<crate::registry::Registry>,
     /// A test station: keep the queues up to date, but never call.
     pub isolated: bool,
@@ -58,12 +58,12 @@ pub async fn scheduler(
     mut kicks: tokio::sync::mpsc::Receiver<Option<String>>,
     mut stop: watch::Receiver<bool>,
 ) {
-    let Scheduler { fwd, node, logins, interval, registry, isolated } = sched;
+    let Scheduler { fwd, node, settings, registry, isolated } = sched;
     // A short delay first, so startup finishes before the first call.
     let mut next = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut trouble = ferrite_core::trouble::Trouble::new(Duration::from_secs(600));
     loop {
-        let partners = fwd.routes.get().partner.clone();
+        let partners = settings.get().partners.clone();
         let refreshed = publish(&fwd.store, &partners, &registry).await;
         let now = std::time::Instant::now();
         match &refreshed {
@@ -94,16 +94,18 @@ pub async fn scheduler(
         };
         let forced = kick.is_some();
         let only = kick.flatten().map(|p| p.to_ascii_uppercase());
+        // One snapshot for the whole round: partners and their logins from the
+        // same reload (F112).
+        let round = settings.get();
+        registry.forward_round(round.generation);
         if !forced {
-            next = tokio::time::Instant::now() + *interval.get();
+            next = tokio::time::Instant::now() + round.interval;
         }
-        // What the round uses: the rules and logins as they are now.
-        let partners = fwd.routes.get().partner.clone();
-        let logins = logins.get();
+        let (partners, logins) = (&round.partners, &round.logins);
         if isolated {
             continue;
         }
-        for p in &partners {
+        for p in partners {
             if only.as_deref().is_some_and(|o| !p.call.eq_ignore_ascii_case(o)) {
                 continue;
             }
@@ -111,7 +113,7 @@ pub async fn scheduler(
                 tracing::debug!(partner = %p.call, %why, "forwarding: not calling");
                 continue;
             }
-            let result = call_partner(&fwd, node.as_ref(), p, &logins).await;
+            let result = call_partner(&fwd, node.as_ref(), p, logins).await;
             match &result {
                 Ok(s) => tracing::info!(partner = %p.call, summary = ?s, "forwarding session done"),
                 Err(e) => tracing::warn!(partner = %p.call, error = %e, "forwarding call failed"),
