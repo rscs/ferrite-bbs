@@ -118,6 +118,21 @@ enum UserCommand {
     Roles { call: String, roles: String },
     /// List accounts.
     List,
+    /// SSH public keys for logging in by SSH.
+    Key {
+        #[command(subcommand)]
+        command: KeyCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum KeyCommand {
+    /// Add a public key, as in ~/.ssh/id_ed25519.pub (quote it).
+    Add { call: String, key: String },
+    /// List an account's keys by fingerprint.
+    List { call: String },
+    /// Remove a key, by its fingerprint (SHA256:...) or the key itself.
+    Remove { call: String, key: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -326,6 +341,11 @@ fn user(
         UserCommand::Passwd { call } => user_cmd::passwd(&db, &call)?,
         UserCommand::Roles { call, roles } => user_cmd::set_roles(&db, &call, &roles)?,
         UserCommand::List => user_cmd::list(&db)?,
+        UserCommand::Key { command } => match command {
+            KeyCommand::Add { call, key } => user_cmd::key_add(&db, &call, &key)?,
+            KeyCommand::List { call } => user_cmd::key_list(&db, &call)?,
+            KeyCommand::Remove { call, key } => user_cmd::key_remove(&db, &call, &key)?,
+        },
     }
     Ok(ExitCode::SUCCESS)
 }

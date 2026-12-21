@@ -83,6 +83,13 @@ guest_login = true
 # listen = ["0.0.0.0:143"]
 # listen_tls = ["0.0.0.0:993"]
 
+[ssh]
+# The BBS over SSH. Log in with a BBS password, or an Ed25519 key added with
+# `ferrite-bbs user key add CALL "ssh-ed25519 AAAA..."` or on the web
+# settings page. The host key is made on first start.
+# listen = ["0.0.0.0:2222"]
+# host_key = "data/ssh_host_ed25519_key"
+
 [nntp]
 # NNTP for newsreaders: the public areas as newsgroups. Log in with a BBS
 # account; posting files a bulletin (add a Distribution header, e.g. "ww", for

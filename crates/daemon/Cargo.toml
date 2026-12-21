@@ -40,9 +40,11 @@ ferrite-netrom = { version = "0.1.0", path = "../netrom" }
 ferrite-tls = { version = "0.1.0", path = "../tls" }
 ferrite-imap = { version = "0.1.0", path = "../imap" }
 ferrite-nntp = { version = "0.1.0", path = "../nntp" }
+ferrite-ssh = { version = "0.1.0", path = "../ssh" }
 
 [dev-dependencies]
 rcgen = "0.14.12"
+russh = { version = "0.66.2", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1.16.0"
 tempfile = "3.27.0"

@@ -409,6 +409,35 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         ));
     }
 
+    if !config.ssh.listen.is_empty() {
+        let path = config
+            .ssh
+            .host_key
+            .clone()
+            .unwrap_or_else(|| config.paths.data_dir.join("ssh_host_ed25519_key"));
+        let key = ferrite_ssh::host_key(&path)
+            .with_context(|| format!("loading the SSH host key {}", path.display()))?;
+        let ssh = Arc::new(ferrite_ssh::Server::new(mailbox.clone(), key));
+        for addr in &config.ssh.listen {
+            let server = ssh.clone();
+            tokio::spawn(listen::serve(
+                "ssh",
+                *addr,
+                permit_for(&config.ssh.permit),
+                registry.clone(),
+                stop_rx.clone(),
+                move |stream, peer| {
+                    let server = server.clone();
+                    async move {
+                        if let Err(e) = server.session(stream, peer).await {
+                            tracing::debug!(%peer, error = %e, "ssh connection ended with an error");
+                        }
+                    }
+                },
+            ));
+        }
+    }
+
     let pop3 = Arc::new(ferrite_pop3::Server { store: mailbox.store.clone(), hostname });
     for addr in &config.pop3.listen {
         let server = pop3.clone();

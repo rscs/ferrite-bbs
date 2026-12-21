@@ -70,6 +70,49 @@ pub fn set_roles(db: &Path, call: &str, roles: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn key_add(db: &Path, call: &str, key: &str) -> anyhow::Result<()> {
+    let login = login(call)?;
+    let (stored, fingerprint) = ferrite_ssh::parse_key(key).map_err(|e| anyhow::anyhow!(e))?;
+    let mut store = Store::open(db)?;
+    let Some(user) = store.user_by_login(&login)? else { bail!("no such user {login}") };
+    store.transaction(|tx| tx.add_ssh_key(user.id, &stored))?;
+    println!("{login}: added {fingerprint}");
+    Ok(())
+}
+
+pub fn key_list(db: &Path, call: &str) -> anyhow::Result<()> {
+    let login = login(call)?;
+    let store = Store::open(db)?;
+    let Some(user) = store.user_by_login(&login)? else { bail!("no such user {login}") };
+    let keys = store.ssh_keys(user.id)?;
+    if keys.is_empty() {
+        println!("{login} has no SSH keys");
+    }
+    for k in keys {
+        println!("{}  {}", ferrite_ssh::fingerprint(&k), k.split(' ').next().unwrap_or(""));
+    }
+    Ok(())
+}
+
+/// `key` is a fingerprint (`SHA256:...`) or the public key itself.
+pub fn key_remove(db: &Path, call: &str, key: &str) -> anyhow::Result<()> {
+    let login = login(call)?;
+    let mut store = Store::open(db)?;
+    let Some(user) = store.user_by_login(&login)? else { bail!("no such user {login}") };
+    let wanted = match ferrite_ssh::parse_key(key) {
+        Ok((stored, _)) => Some(stored),
+        Err(_) => {
+            store.ssh_keys(user.id)?.into_iter().find(|k| ferrite_ssh::fingerprint(k) == key.trim())
+        }
+    };
+    let Some(wanted) = wanted else { bail!("{login} has no such key") };
+    if !store.transaction(|tx| tx.remove_ssh_key(user.id, &wanted))? {
+        bail!("{login} has no such key");
+    }
+    println!("{login}: removed {}", ferrite_ssh::fingerprint(&wanted));
+    Ok(())
+}
+
 pub fn list(db: &Path) -> anyhow::Result<()> {
     let store = Store::open(db)?;
     println!("{:<10} {:<24} {:<9} name / home BBS", "login", "roles", "password");

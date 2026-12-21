@@ -53,6 +53,8 @@ pub struct Config {
     #[serde(default)]
     pub nntp: Listener,
     #[serde(default)]
+    pub ssh: Ssh,
+    #[serde(default)]
     pub finger: Listener,
     #[serde(default)]
     pub netrom: NetRom,
@@ -502,6 +504,22 @@ pub struct Pop3 {
     pub permit: Option<Vec<Cidr>>,
 }
 
+/// The BBS over SSH.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ssh {
+    /// Addresses to listen on, e.g. `["0.0.0.0:2222"]`.
+    #[serde(default)]
+    pub listen: Vec<std::net::SocketAddr>,
+    /// Overrides `[access] permit` for this listener.
+    #[serde(default)]
+    pub permit: Option<Vec<Cidr>>,
+    /// The host key file, made on first start. Default:
+    /// `ssh_host_ed25519_key` in the data directory.
+    #[serde(default)]
+    pub host_key: Option<PathBuf>,
+}
+
 /// Forwarding schedule and checks. Partners themselves are in `routes.toml`;
 /// their logins are in the secrets file.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -775,6 +793,7 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
     config.paths.secrets_file = config.paths.secrets_file.as_deref().map(|p| resolve(base, p));
     config.paths.routes_file = resolve(base, &config.paths.routes_file);
     config.aprs.log = config.aprs.log.as_deref().map(|p| resolve(base, p));
+    config.ssh.host_key = config.ssh.host_key.as_deref().map(|p| resolve(base, p));
     if let Some(t) = &mut config.tls {
         t.cert = resolve(base, &t.cert);
         t.key = resolve(base, &t.key);

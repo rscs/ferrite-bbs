@@ -93,6 +93,8 @@ pub enum Identity {
     Password,
     /// The link layer already says who it is (an AX.25 or NET/ROM connect).
     Callsign(Callsign),
+    /// The transport has already checked the login (SSH).
+    Account(User),
 }
 
 /// How a session ended.
@@ -152,6 +154,13 @@ async fn login<T: Terminal>(
     cx: &Context,
     identity: Identity,
 ) -> io::Result<Result<User, Ended>> {
+    let identity = match identity {
+        Identity::Account(u) => {
+            touch(cx, u.id).await?;
+            return Ok(Ok(u));
+        }
+        other => other,
+    };
     if let Identity::Callsign(call) = identity {
         let login = call.without_ssid().to_string();
         return Ok(match find_or_guest(cx, &login, &call.to_string()).await? {

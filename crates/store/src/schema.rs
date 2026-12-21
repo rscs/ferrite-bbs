@@ -133,4 +133,14 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX forward_queue_partner ON forward_queue (partner, state);
     "#,
+    // 4: SSH public keys.
+    r#"
+    -- A user's SSH public keys, in OpenSSH one-line form (`ssh-ed25519 AAAA...`).
+    CREATE TABLE ssh_keys (
+        user_id  INTEGER NOT NULL REFERENCES users (id),
+        key      TEXT NOT NULL,
+        added_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, key)
+    );
+    "#,
 ];

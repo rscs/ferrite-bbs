@@ -269,6 +269,15 @@ impl Store {
         Ok(self.conn.query_row(&sql, [login], user_row).optional()?)
     }
 
+    /// A user's SSH public keys, as stored (OpenSSH one-line form, without
+    /// the comment).
+    pub fn ssh_keys(&self, user_id: i64) -> Result<Vec<String>> {
+        let mut stmt =
+            self.conn.prepare("SELECT key FROM ssh_keys WHERE user_id = ?1 ORDER BY added_at")?;
+        let rows = stmt.query_map([user_id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn users(&self) -> Result<Vec<User>> {
         let mut stmt =
             self.conn.prepare(&format!("SELECT {USER_COLUMNS} FROM users ORDER BY login"))?;
@@ -334,6 +343,24 @@ impl Tx<'_> {
             params![user_id, area_id, uid],
         )?;
         Ok(())
+    }
+
+    /// Adds an SSH public key (`algorithm base64`). Adding it again is a no-op.
+    pub fn add_ssh_key(&self, user_id: i64, key: &str) -> Result<()> {
+        self.tx.execute(
+            "INSERT OR IGNORE INTO ssh_keys (user_id, key, added_at)
+             VALUES (?1, ?2, CAST(strftime('%s', 'now') AS INTEGER))",
+            params![user_id, key],
+        )?;
+        Ok(())
+    }
+
+    /// Removes an SSH public key. Returns false if the user didn't have it.
+    pub fn remove_ssh_key(&self, user_id: i64, key: &str) -> Result<bool> {
+        Ok(self.tx.execute(
+            "DELETE FROM ssh_keys WHERE user_id = ?1 AND key = ?2",
+            params![user_id, key],
+        )? == 1)
     }
 
     /// Marks one message unread for a user (IMAP's `-FLAGS \Seen`).
