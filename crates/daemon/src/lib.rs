@@ -523,7 +523,13 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         }
     }
 
-    let pop3 = Arc::new(ferrite_pop3::Server { store: mailbox.store.clone(), hostname });
+    let pop3 = Arc::new(ferrite_pop3::Server {
+        store: mailbox.store.clone(),
+        hostname,
+        tls: tls.clone(),
+        plaintext_auth: config.pop3.plaintext_auth,
+        leases: Default::default(),
+    });
     for addr in &config.pop3.listen {
         let server = pop3.clone();
         tokio::spawn(listen::serve(
@@ -535,8 +541,32 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
             move |stream, peer| {
                 let server = server.clone();
                 async move {
-                    if let Err(e) = server.session(stream).await {
+                    if let Err(e) = server.session(stream, peer).await {
                         tracing::debug!(%peer, error = %e, "pop3 session ended with an error");
+                    }
+                }
+            },
+        ));
+    }
+    for addr in &config.pop3.listen_tls {
+        let (server, tls) =
+            (pop3.clone(), tls.clone().expect("config load checks listen_tls has [tls]"));
+        tokio::spawn(listen::serve(
+            "pop3s",
+            *addr,
+            permit_for(|c| c.pop3.permit.clone()),
+            registry.clone(),
+            stop_rx.clone(),
+            move |stream, peer| {
+                let (server, tls) = (server.clone(), tls.clone());
+                async move {
+                    match tls.accept(stream).await {
+                        Ok(s) => {
+                            if let Err(e) = server.session_tls(s, peer).await {
+                                tracing::debug!(%peer, error = %e, "pop3s session ended with an error");
+                            }
+                        }
+                        Err(e) => tracing::debug!(%peer, error = %e, "pop3s: TLS handshake failed"),
                     }
                 }
             },

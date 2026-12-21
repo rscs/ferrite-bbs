@@ -77,7 +77,13 @@ guest_login = true
 # give_up_hours = 120
 
 [pop3]
+# POP3 for mail apps: the user's personal mailbox. Passwords need TLS: STLS
+# on `listen` (with [tls]) or `listen_tls` (995). Only loopback may log in
+# without it, unless plaintext_auth = true (a listener only a trusted network
+# such as 44Net can reach). One session per mailbox at a time.
 # listen = ["0.0.0.0:1100"]
+# listen_tls = ["0.0.0.0:995"]
+# plaintext_auth = false
 
 [imap]
 # IMAP for mail apps: INBOX is the user's mailbox, and the bulletin areas are

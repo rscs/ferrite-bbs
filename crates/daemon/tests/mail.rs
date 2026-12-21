@@ -177,12 +177,15 @@ async fn smtp_in_out_and_pop3() {
     let pop = Arc::new(ferrite_pop3::Server {
         store: store.clone(),
         hostname: "q1abc.example.org".into(),
+        tls: None,
+        plaintext_auth: false,
+        leases: Default::default(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pop_addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        let (s, _) = listener.accept().await.unwrap();
-        pop.session(s).await
+        let (s, peer) = listener.accept().await.unwrap();
+        pop.session(s, peer).await
     });
     let mut p = Line::connect(pop_addr).await;
     assert!(p.line().await.starts_with("+OK"));

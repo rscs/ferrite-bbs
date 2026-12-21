@@ -507,9 +507,17 @@ fn default_give_up_hours() -> u64 {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pop3 {
-    /// Addresses to listen on, e.g. `["0.0.0.0:1100"]`.
+    /// Addresses to listen on, e.g. `["0.0.0.0:1100"]`. STLS upgrades a
+    /// connection when [tls] is set.
     #[serde(default)]
     pub listen: Vec<std::net::SocketAddr>,
+    /// Implicit-TLS addresses (port 995); needs [tls].
+    #[serde(default)]
+    pub listen_tls: Vec<std::net::SocketAddr>,
+    /// Accept passwords without TLS from any address, not just loopback. For a
+    /// listener reachable only over a trusted network (e.g. 44Net).
+    #[serde(default)]
+    pub plaintext_auth: bool,
     /// Overrides `[access] permit` for this listener.
     #[serde(default)]
     pub permit: Option<Vec<Cidr>>,
@@ -937,7 +945,8 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
         || !config.web.listen_tls.is_empty()
         || !config.imap.listen_tls.is_empty()
         || !config.nntp.listen_tls.is_empty()
-        || !config.irc.listen_tls.is_empty();
+        || !config.irc.listen_tls.is_empty()
+        || !config.pop3.listen_tls.is_empty();
     if config.tls.is_none() && wants_tls {
         return Err(invalid("listen_tls is set, but there's no [tls] cert and key"));
     }

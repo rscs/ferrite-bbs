@@ -1,24 +1,70 @@
-//! POP3 (RFC 1939, with CAPA from RFC 2449) for a user's personal mailbox.
+//! POP3 (RFC 1939, with CAPA and response codes from RFC 2449, STLS from RFC
+//! 2595) for a user's personal mailbox.
 //!
 //! Accounts and passwords are the BBS's. The mailbox is the user's private area,
 //! as the BBS lists it. Messages read here are marked read there too, and
-//! messages deleted here are killed there. A POP3 session holds no lock, so mail
-//! keeps arriving while a client is connected. New messages show up at the next
-//! login.
+//! messages deleted here are killed there.
+//!
+//! - Passwords travel only under TLS (STLS, or implicit TLS on 995), except
+//!   from loopback or when `plaintext_auth` allows it (e.g. a 44Net-only
+//!   listener).
+//! - One POP3 session per mailbox: a second login gets `[IN-USE]`. The lease
+//!   ends with the session however it ends (QUIT, disconnect, timeout).
+//! - The session works on the mailbox as it was at login. Mail arriving, or
+//!   changes made over IMAP or at the BBS meanwhile, show at the next login;
+//!   deleting something already killed elsewhere does nothing.
 
+use std::collections::HashSet;
 use std::io;
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ferrite_store::{ListEntry, StoreHandle};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use ferrite_tls::BoxIo;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 const TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Server {
     pub store: StoreHandle,
     pub hostname: String,
+    /// For STLS. Without it, only loopback or `plaintext_auth` can log in.
+    pub tls: Option<Arc<ferrite_tls::Tls>>,
+    /// Allow passwords without TLS from anywhere (not just loopback).
+    pub plaintext_auth: bool,
+    /// Mailboxes (user ids) with a session in progress.
+    pub leases: Arc<Mutex<HashSet<i64>>>,
+}
+
+impl std::fmt::Debug for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Server")
+            .field("hostname", &self.hostname)
+            .field("tls", &self.tls.is_some())
+            .field("plaintext_auth", &self.plaintext_auth)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A mailbox's lease, held for the session; released when dropped.
+struct Lease {
+    leases: Arc<Mutex<HashSet<i64>>>,
+    user_id: i64,
+}
+
+impl Lease {
+    fn take(leases: &Arc<Mutex<HashSet<i64>>>, user_id: i64) -> Option<Self> {
+        let mut held = leases.lock().unwrap_or_else(|e| e.into_inner());
+        held.insert(user_id).then(|| Self { leases: leases.clone(), user_id })
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.leases.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.user_id);
+    }
 }
 
 struct Mailbox {
@@ -26,22 +72,61 @@ struct Mailbox {
     area_id: Option<i64>,
     messages: Vec<ListEntry>,
     deleted: Vec<bool>,
+    _lease: Lease,
 }
 
+/// Why a login didn't open the mailbox.
+enum Refused {
+    BadPassword,
+    InUse,
+}
+
+type Io = BufReader<BoxIo>;
+
 impl Server {
-    pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(
+    /// Serves one connection on a plain stream (STLS may upgrade it).
+    pub async fn session<S: ferrite_tls::Io + 'static>(
         self: Arc<Self>,
         stream: S,
+        peer: SocketAddr,
     ) -> io::Result<()> {
-        let (r, mut w) = tokio::io::split(stream);
-        let mut r = BufReader::new(r);
-        send(&mut w, &format!("+OK {} POP3 server (ferrite-bbs) ready", self.hostname)).await?;
+        self.serve(Box::new(stream), peer, false).await
+    }
+
+    /// Serves one connection that is already TLS (port 995).
+    pub async fn session_tls(self: Arc<Self>, stream: BoxIo, peer: SocketAddr) -> io::Result<()> {
+        self.serve(stream, peer, true).await
+    }
+
+    fn capa(&self, secure: bool) -> String {
+        let mut c = String::from("+OK\r\nUSER\r\nUIDL\r\nTOP\r\nPIPELINING\r\nRESP-CODES\r\n");
+        if self.tls.is_some() && !secure {
+            c.push_str("STLS\r\n");
+        }
+        c.push('.');
+        c
+    }
+
+    /// Whether a password may be sent on this connection.
+    fn may_authenticate(&self, peer: SocketAddr, secure: bool) -> bool {
+        secure || self.plaintext_auth || peer.ip().is_loopback()
+    }
+
+    async fn serve(
+        self: Arc<Self>,
+        stream: BoxIo,
+        peer: SocketAddr,
+        mut secure: bool,
+    ) -> io::Result<()> {
+        let mut io: Io = BufReader::new(stream);
+        send(io.get_mut(), &format!("+OK {} POP3 server (ferrite-bbs) ready", self.hostname))
+            .await?;
         let mut user: Option<String> = None;
         let mut mbox: Option<Mailbox> = None;
 
         loop {
             let mut line = String::new();
-            let n = match tokio::time::timeout(TIMEOUT, (&mut r).take(1024).read_line(&mut line))
+            let n = match tokio::time::timeout(TIMEOUT, (&mut io).take(1024).read_line(&mut line))
                 .await
             {
                 Ok(n) => n?,
@@ -59,32 +144,63 @@ impl Server {
             let Some(mb) = mbox.as_mut() else {
                 // Authorization state.
                 match cmd.as_str() {
-                    "CAPA" => send(&mut w, "+OK\r\nUSER\r\nUIDL\r\nTOP\r\nPIPELINING\r\n.").await?,
+                    "CAPA" => send(io.get_mut(), &self.capa(secure)).await?,
+                    "STLS" => {
+                        let Some(tls) = self.tls.clone().filter(|_| !secure) else {
+                            send(io.get_mut(), "-ERR STLS not available").await?;
+                            continue;
+                        };
+                        if !io.buffer().is_empty() {
+                            // Pipelined after STLS: possibly injected (RFC 2595 4).
+                            send(io.get_mut(), "-ERR data after STLS").await?;
+                            return Ok(());
+                        }
+                        send(io.get_mut(), "+OK begin TLS").await?;
+                        let placeholder: BoxIo = Box::new(tokio::io::duplex(1).0);
+                        let plain =
+                            std::mem::replace(&mut io, BufReader::new(placeholder)).into_inner();
+                        io = BufReader::new(tls.accept(plain).await?);
+                        secure = true;
+                        user = None;
+                    }
+                    "USER" | "PASS" if !self.may_authenticate(peer, secure) => {
+                        send(io.get_mut(), "-ERR [AUTH] use STLS, or port 995, to log in").await?;
+                    }
                     "USER" if !arg.is_empty() => {
                         user = Some(arg);
-                        send(&mut w, "+OK").await?;
+                        send(io.get_mut(), "+OK").await?;
                     }
                     "PASS" => match user.take() {
                         Some(u) => match self.login(&u, &arg).await? {
-                            Some(m) => {
+                            Ok(m) => {
                                 let (count, size) = totals(&m);
                                 mbox = Some(m);
-                                send(&mut w, &format!("+OK {count} messages ({size} octets)"))
-                                    .await?;
+                                send(
+                                    io.get_mut(),
+                                    &format!("+OK {count} messages ({size} octets)"),
+                                )
+                                .await?;
                             }
-                            None => {
+                            Err(Refused::InUse) => {
+                                send(
+                                    io.get_mut(),
+                                    "-ERR [IN-USE] mailbox in use by another session",
+                                )
+                                .await?;
+                            }
+                            Err(Refused::BadPassword) => {
                                 // Slow down guessing.
                                 tokio::time::sleep(Duration::from_secs(1)).await;
-                                send(&mut w, "-ERR authentication failed").await?;
+                                send(io.get_mut(), "-ERR [AUTH] authentication failed").await?;
                             }
                         },
-                        None => send(&mut w, "-ERR USER first").await?,
+                        None => send(io.get_mut(), "-ERR USER first").await?,
                     },
                     "QUIT" => {
-                        send(&mut w, "+OK bye").await?;
+                        send(io.get_mut(), "+OK bye").await?;
                         return Ok(());
                     }
-                    _ => send(&mut w, "-ERR log in first").await?,
+                    _ => send(io.get_mut(), "-ERR log in first").await?,
                 }
                 continue;
             };
@@ -97,7 +213,7 @@ impl Server {
             match cmd.as_str() {
                 "STAT" => {
                     let (count, size) = totals(mb);
-                    send(&mut w, &format!("+OK {count} {size}")).await?;
+                    send(io.get_mut(), &format!("+OK {count} {size}")).await?;
                 }
                 "LIST" | "UIDL" => {
                     let value = |i: usize| -> String {
@@ -113,24 +229,26 @@ impl Server {
                             out.push_str(&format!("\r\n{} {}", i + 1, value(i)));
                         }
                         out.push_str("\r\n.");
-                        send(&mut w, &out).await?;
+                        send(io.get_mut(), &out).await?;
                     } else {
                         match num(&arg, mb) {
-                            Some(i) => send(&mut w, &format!("+OK {} {}", i + 1, value(i))).await?,
-                            None => send(&mut w, "-ERR no such message").await?,
+                            Some(i) => {
+                                send(io.get_mut(), &format!("+OK {} {}", i + 1, value(i))).await?
+                            }
+                            None => send(io.get_mut(), "-ERR no such message").await?,
                         }
                     }
                 }
                 "RETR" | "TOP" => {
                     let Some(i) = num(&arg, mb) else {
-                        send(&mut w, "-ERR no such message").await?;
+                        send(io.get_mut(), "-ERR no such message").await?;
                         continue;
                     };
                     let lines: Option<usize> = if cmd == "TOP" {
                         match arg.split_whitespace().nth(1).and_then(|n| n.parse().ok()) {
                             Some(n) => Some(n),
                             None => {
-                                send(&mut w, "-ERR TOP needs a line count").await?;
+                                send(io.get_mut(), "-ERR TOP needs a line count").await?;
                                 continue;
                             }
                         }
@@ -145,14 +263,14 @@ impl Server {
                         .await
                         .map_err(io::Error::other)?;
                     let Ok(Some((_, raw))) = got else {
-                        send(&mut w, "-ERR message is gone").await?;
+                        send(io.get_mut(), "-ERR message is gone").await?;
                         continue;
                     };
                     let mut out = b"+OK\r\n".to_vec();
                     out.extend(stuff(&canonical(&raw.raw), lines));
                     out.extend_from_slice(b".\r\n");
-                    w.write_all(&out).await?;
-                    w.flush().await?;
+                    io.get_mut().write_all(&out).await?;
+                    io.get_mut().flush().await?;
                     if lines.is_none() {
                         let marked = self
                             .store
@@ -171,16 +289,16 @@ impl Server {
                 "DELE" => match num(&arg, mb) {
                     Some(i) => {
                         mb.deleted[i] = true;
-                        send(&mut w, "+OK deleted").await?;
+                        send(io.get_mut(), "+OK deleted").await?;
                     }
-                    None => send(&mut w, "-ERR no such message").await?,
+                    None => send(io.get_mut(), "-ERR no such message").await?,
                 },
                 "RSET" => {
                     mb.deleted.iter_mut().for_each(|d| *d = false);
-                    send(&mut w, "+OK").await?;
+                    send(io.get_mut(), "+OK").await?;
                 }
-                "NOOP" => send(&mut w, "+OK").await?,
-                "CAPA" => send(&mut w, "+OK\r\nUSER\r\nUIDL\r\nTOP\r\nPIPELINING\r\n.").await?,
+                "NOOP" => send(io.get_mut(), "+OK").await?,
+                "CAPA" => send(io.get_mut(), &self.capa(true)).await?,
                 "QUIT" => {
                     // The update state: deletions happen only now (RFC 1939).
                     let doomed: Vec<i64> = mb
@@ -206,20 +324,20 @@ impl Server {
                             })
                             .await;
                         if !matches!(result, Ok(Ok(()))) {
-                            send(&mut w, "-ERR some messages weren't deleted").await?;
+                            send(io.get_mut(), "-ERR some messages weren't deleted").await?;
                             return Ok(());
                         }
                     }
-                    send(&mut w, &format!("+OK bye ({n} deleted)")).await?;
+                    send(io.get_mut(), &format!("+OK bye ({n} deleted)")).await?;
                     return Ok(());
                 }
-                _ => send(&mut w, "-ERR unknown command").await?,
+                _ => send(io.get_mut(), "-ERR unknown command").await?,
             }
         }
     }
 
-    /// Checks the password and loads the mailbox.
-    async fn login(&self, user: &str, password: &str) -> io::Result<Option<Mailbox>> {
+    /// Checks the password, takes the mailbox's lease, and loads it.
+    async fn login(&self, user: &str, password: &str) -> io::Result<Result<Mailbox, Refused>> {
         let login = user.split('@').next().unwrap_or(user).trim().to_uppercase();
         let l = login.clone();
         let found = self
@@ -228,16 +346,20 @@ impl Server {
             .await
             .map_err(io::Error::other)?
             .map_err(io::Error::other)?;
-        let Some(u) = found.filter(|u| !u.has_role("disabled")) else { return Ok(None) };
-        let Some(hash) = u.password_hash.clone() else { return Ok(None) };
+        let Some(u) = found.filter(|u| !u.has_role("disabled")) else {
+            return Ok(Err(Refused::BadPassword));
+        };
+        let Some(hash) = u.password_hash.clone() else { return Ok(Err(Refused::BadPassword)) };
         let pw = password.to_string();
         let ok =
             tokio::task::spawn_blocking(move || ferrite_store::auth::verify_password(&hash, &pw))
                 .await
                 .unwrap_or(false);
         if !ok {
-            return Ok(None);
+            return Ok(Err(Refused::BadPassword));
         }
+        // Before the snapshot, so two sessions never work on the same one.
+        let Some(lease) = Lease::take(&self.leases, u.id) else { return Ok(Err(Refused::InUse)) };
         let (area_name, user_id) = (login.to_ascii_lowercase(), u.id);
         let (area_id, messages) = self
             .store
@@ -261,7 +383,7 @@ impl Server {
             .map_err(io::Error::other)?
             .map_err(io::Error::other)?;
         let deleted = vec![false; messages.len()];
-        Ok(Some(Mailbox { user_id, area_id, messages, deleted }))
+        Ok(Ok(Mailbox { user_id, area_id, messages, deleted, _lease: lease }))
     }
 }
 
