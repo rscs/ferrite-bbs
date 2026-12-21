@@ -8,21 +8,55 @@ use ferrite_mailbox::{Context, Ended, Identity, Terminal, run};
 use ferrite_routing::{Routes, Station};
 use ferrite_store::{AreaKind, Store, StoreHandle, Table, UserRecord};
 
-/// Plays a script of input lines and collects the output.
+/// Plays a script of input lines and collects the output. Two lines are
+/// stage directions, not input: `(wait)` never answers (for timeouts), and
+/// `(mail)` delivers a personal message to Q3DEF, as another session would.
 struct Script {
     input: VecDeque<String>,
     output: String,
+    store: Option<StoreHandle>,
 }
 
 impl Script {
     fn new(lines: &[&str]) -> Self {
-        Self { input: lines.iter().map(|s| s.to_string()).collect(), output: String::new() }
+        Self {
+            input: lines.iter().map(|s| s.to_string()).collect(),
+            output: String::new(),
+            store: None,
+        }
     }
 }
 
 impl Terminal for Script {
     async fn read_line(&mut self) -> io::Result<Option<String>> {
-        Ok(self.input.pop_front())
+        loop {
+            match self.input.front().map(String::as_str) {
+                Some("(wait)") => std::future::pending::<()>().await,
+                Some("(mail)") => {
+                    self.input.pop_front();
+                    let store = self.store.clone().expect("a store for (mail)");
+                    store
+                        .call(|s| {
+                            s.transaction(|tx| {
+                                let a = tx.ensure_area("q3def", None, AreaKind::Private, false)?;
+                                let m = tx.insert_message(&ferrite_store::NewMessage {
+                                    kind: Some('P'),
+                                    subject: Some("Arrived meanwhile".into()),
+                                    to_addr: Some("q3def".into()),
+                                    raw: b"Subject: Arrived meanwhile\r\n\r\nHello.\r\n".to_vec(),
+                                    origin: "test".into(),
+                                    ..Default::default()
+                                })?;
+                                tx.add_to_area(m, a, None)
+                            })
+                        })
+                        .await
+                        .unwrap()
+                        .unwrap();
+                }
+                _ => return Ok(self.input.pop_front()),
+            }
+        }
     }
     async fn write_text(&mut self, text: &str) -> io::Result<()> {
         self.output.push_str(text);
@@ -363,4 +397,137 @@ async fn paging_at_the_prompt() {
     // Out of range.
     let (_, out) = session(&cx, &["q3def", "secret-3", "PAGE 2", "B"]).await;
     assert!(out.contains("Usage: PAGE n"), "{out}");
+}
+
+/// Read marks for Q3DEF in an area, oldest first.
+async fn read_marks(store: &StoreHandle, area: &'static str) -> Vec<bool> {
+    store
+        .call(move |s| {
+            let uid = s.user_by_login("Q3DEF")?.unwrap().id;
+            let Some(area) = s.area_id(area)? else { return Ok(vec![]) };
+            Ok::<_, ferrite_store::StoreError>(
+                s.list_area(area, uid)?.into_iter().map(|e| e.read).collect(),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Two bulletins in tech, posted by Q3DEF.
+const TWO_BULLETINS: [&str; 10] = [
+    "q3def",
+    "secret-3",
+    "SB tech@ww",
+    "one",
+    "first",
+    "/EX",
+    "SB tech@ww",
+    "two",
+    "second",
+    "/EX",
+];
+
+async fn with_bulletins(cx: &Context, then: &[&str]) -> String {
+    let lines: Vec<&str> = TWO_BULLETINS.iter().chain(then).copied().collect();
+    session(cx, &lines).await.1
+}
+
+/// F32: Q at the more-prompt stops the command. What wasn't shown in full
+/// stays unread: the message it stopped in, and the ones after it.
+#[tokio::test]
+async fn q_at_the_pager_leaves_the_rest_unread() {
+    let (cx, store) = context(vec![]);
+    let out = with_bulletins(&cx, &["A tech", "PAGE 4", "R 1 2", "Q", "B"]).await;
+    assert!(out.contains("-- more") && !out.contains("Message #2"), "{out}");
+    assert_eq!(read_marks(&store, "tech").await, [false, false], "{out}");
+}
+
+/// A message shown in full before the user stops stays read.
+#[tokio::test]
+async fn messages_shown_before_q_stay_read() {
+    let (cx, store) = context(vec![]);
+    let out = with_bulletins(&cx, &["A tech", "PAGE 12", "R 1 2", "Q", "B"]).await;
+    assert!(out.contains("Message #2") && out.contains("-- more"), "{out}");
+    assert!(!out.contains("second"), "stopped inside #2: {out}");
+    assert_eq!(read_marks(&store, "tech").await, [true, false], "{out}");
+}
+
+/// Going away at the more-prompt, by disconnecting or by not answering,
+/// is the same as Q.
+#[tokio::test]
+async fn disconnect_or_timeout_at_the_pager() {
+    let (cx, store) = context(vec![]);
+    let out = with_bulletins(&cx, &["A tech", "PAGE 4", "R 1 2"]).await;
+    assert!(out.contains("-- more"), "{out}");
+    assert_eq!(read_marks(&store, "tech").await, [false, false], "disconnect: {out}");
+
+    let (mut cx, store) = context(vec![]);
+    cx.idle_timeout = std::time::Duration::from_millis(200);
+    let out = with_bulletins(&cx, &["A tech", "PAGE 4", "R 1 2", "(wait)"]).await;
+    assert!(out.contains("-- more"), "{out}");
+    assert_eq!(read_marks(&store, "tech").await, [false, false], "timeout: {out}");
+}
+
+/// RM stops at Q too, and KM afterwards kills nothing unseen.
+#[tokio::test]
+async fn rm_stops_at_q_and_km_spares_the_rest() {
+    let (cx, store) = context(vec![]);
+    let (_, seed) = session(
+        &cx,
+        &[
+            "q1abc", "sysop-pw", "SP q3def", "First", "a", "/EX", "SP q3def", "Second", "b", "/EX",
+            "B",
+        ],
+    )
+    .await;
+    assert!(seed.contains("Message queued"), "{seed}");
+    let (_, out) = session(&cx, &["q3def", "secret-3", "PAGE 4", "RM", "Q", "KM", "B"]).await;
+    assert!(out.contains("-- more") && out.contains("0 read messages killed"), "{out}");
+    assert_eq!(read_marks(&store, "q3def").await, [false, false], "{out}");
+}
+
+/// F33: SR without a number replies to the message last read only in the
+/// area it was read in. After KM or A moves elsewhere, it asks; after RM it
+/// replies to what RM showed.
+#[tokio::test]
+async fn reply_needs_a_number_after_changing_area() {
+    let (cx, _) = context(vec![]);
+    let (_, seed) =
+        session(&cx, &["q1abc", "sysop-pw", "SP q3def", "Private subject", "unread", "/EX", "B"])
+            .await;
+    assert!(seed.contains("Message queued"), "{seed}");
+    for change in ["KM", "A q3def"] {
+        let out = with_bulletins(&cx, &["PAGE 0", "A tech", "R 1", change, "SR", "B"]).await;
+        assert!(out.contains("Reply to which message?"), "{change}: {out}");
+        assert!(
+            !out.contains("Re: Private subject") && !out.contains("Re: one"),
+            "{change}: {out}"
+        );
+    }
+    let out = with_bulletins(&cx, &["PAGE 0", "A tech", "R 1", "RM", "SR", "/ABORT", "B"]).await;
+    assert!(out.contains("Re: Private subject") && !out.contains("Re: one"), "{out}");
+    // In the same area it still works.
+    let out = with_bulletins(&cx, &["PAGE 0", "A tech", "R 1", "SR", "/ABORT", "B"]).await;
+    assert!(out.contains("Replying to") && out.contains("Re: one"), "{out}");
+}
+
+/// F34: a personal mailbox made during the session (by the user's own
+/// message, or mail from elsewhere) is seen at once.
+#[tokio::test]
+async fn a_new_personal_mailbox_is_seen_at_once() {
+    let (cx, store) = context(vec![]);
+    let (_, out) =
+        session(&cx, &["q3def", "secret-3", "SP q3def", "Selftest", "body", "/EX", "L", "B"]).await;
+    assert!(out.contains("Message queued"), "{out}");
+    assert_eq!(store.call(|s| s.count(Table::MessageAreas)).await.unwrap().unwrap(), 1);
+    assert!(out.contains("Selftest"), "{out}");
+
+    let (cx, store) = context(vec![]);
+    let mut t = Script::new(&["q3def", "secret-3", "L", "(mail)", "L", "R 1", "B"]);
+    t.store = Some(store.clone());
+    run(&mut t, &cx, Identity::Password).await.unwrap();
+    let out = t.output;
+    assert!(out.contains("No messages.") && out.contains("Arrived meanwhile"), "{out}");
+    assert!(out.contains("Hello."), "{out}");
 }

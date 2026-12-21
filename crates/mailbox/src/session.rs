@@ -297,7 +297,9 @@ struct Session<'a> {
     /// e.g. an empty personal mailbox).
     area: String,
     area_id: Option<i64>,
-    last_read: Option<i64>,
+    /// The message last read, as (area id, number): `SR` without a number
+    /// replies to it, but only in that area (F33).
+    last_read: Option<(i64, i64)>,
 }
 
 impl<'a> Session<'a> {
@@ -514,6 +516,17 @@ impl<'a> Session<'a> {
         crate::access::may_read(&self.user, name, kind)
     }
 
+    /// The current area's id. One that didn't exist when selected (a personal
+    /// mailbox before its first message) is looked up again, since mail may
+    /// have created it since (F34).
+    async fn area(&self) -> io::Result<Option<i64>> {
+        if self.area_id.is_some() {
+            return Ok(self.area_id);
+        }
+        let n = self.area.clone();
+        self.store(move |s| s.area_id(&n)).await
+    }
+
     async fn select_area(&mut self, name: &str) -> io::Result<bool> {
         let n = name.to_ascii_lowercase();
         let id = self.store(move |s| s.area_id(&n)).await?;
@@ -552,13 +565,12 @@ impl<'a> Session<'a> {
             return t.write_text(&format!("No such area: {want}\n")).await;
         }
         self.select_area(&want).await?;
-        self.last_read = None;
         let (count, unread) = known.map_or((0, 0), |a| (a.messages, a.unread));
         t.write_text(&format!("{want}: {count} messages, {unread} new.\n")).await
     }
 
     async fn current_list(&self) -> io::Result<Vec<ListEntry>> {
-        let Some(area) = self.area_id else { return Ok(Vec::new()) };
+        let Some(area) = self.area().await? else { return Ok(Vec::new()) };
         let uid = self.user.id;
         let mut list = self.store(move |s| s.list_area(area, uid)).await?;
         if !self.user.is_sysop() {
@@ -618,12 +630,15 @@ impl<'a> Session<'a> {
         }
         for n in nums {
             self.read_one(t, n, full).await?;
+            if t.output_stopped() {
+                break;
+            }
         }
         Ok(())
     }
 
     async fn read_one<T: Terminal>(&mut self, t: &mut T, n: i64, full: bool) -> io::Result<()> {
-        let Some(area) = self.area_id else {
+        let Some(area) = self.area().await? else {
             return t.write_text(&format!("No message {n}.\n")).await;
         };
         let uid = self.user.id;
@@ -654,8 +669,13 @@ impl<'a> Session<'a> {
             t.write_raw(body_of(&raw.raw)).await?;
         }
         t.write_text("\n").await?;
+        // Stopped partway (Q at the more-prompt, a timeout, a disconnect):
+        // the rest wasn't seen, so it isn't read, and KM won't take it (F32).
+        if t.output_stopped() {
+            return Ok(());
+        }
         self.store(move |s| s.transaction(|tx| tx.mark_read(uid, area, n))).await?;
-        self.last_read = Some(n);
+        self.last_read = Some((area, n));
         Ok(())
     }
 
@@ -669,6 +689,9 @@ impl<'a> Session<'a> {
         }
         for n in unread {
             self.read_one(t, n, false).await?;
+            if t.output_stopped() {
+                break;
+            }
         }
         Ok(())
     }
@@ -777,10 +800,12 @@ impl<'a> Session<'a> {
     }
 
     async fn reply<T: Terminal>(&mut self, t: &mut T, rest: &str) -> io::Result<()> {
-        let Some(n) = numbers(rest).first().copied().or(self.last_read) else {
+        let here = self.area().await?;
+        let last = self.last_read.filter(|(a, _)| Some(*a) == here).map(|(_, n)| n);
+        let Some(n) = numbers(rest).first().copied().or(last) else {
             return t.write_text("Reply to which message? (SR n)\n").await;
         };
-        let Some(area) = self.area_id else {
+        let Some(area) = here else {
             return t.write_text(&format!("No message {n}.\n")).await;
         };
         let uid = self.user.id;
@@ -819,7 +844,9 @@ impl<'a> Session<'a> {
     // ---- killing ----
 
     async fn kill<T: Terminal>(&mut self, t: &mut T, rest: &str) -> io::Result<()> {
-        let Some(area) = self.area_id else { return t.write_text("Nothing to kill here.\n").await };
+        let Some(area) = self.area().await? else {
+            return t.write_text("Nothing to kill here.\n").await;
+        };
         let list = self.current_list().await?;
         let me = self.user.login.to_ascii_lowercase();
         let own_box = self.area == me;
@@ -848,7 +875,9 @@ impl<'a> Session<'a> {
     async fn kill_mine<T: Terminal>(&mut self, t: &mut T) -> io::Result<()> {
         let login = self.user.login.clone();
         self.select_area(&login).await?;
-        let Some(area) = self.area_id else { return t.write_text("No personal mail.\n").await };
+        let Some(area) = self.area().await? else {
+            return t.write_text("No personal mail.\n").await;
+        };
         let read: Vec<i64> =
             self.current_list().await?.iter().filter(|e| e.read).map(|e| e.uid).collect();
         let n = read.len();
@@ -1005,7 +1034,9 @@ impl<'a> Session<'a> {
         let Some(target) = parts.pop().map(str::to_ascii_lowercase) else {
             return t.write_text("Usage: MM n... area (MC to copy)\n").await;
         };
-        let Some(from) = self.area_id else { return t.write_text("No messages here.\n").await };
+        let Some(from) = self.area().await? else {
+            return t.write_text("No messages here.\n").await;
+        };
         let nums = numbers(&parts.join(" "));
         let tgt = target.clone();
         let results = self
@@ -1039,7 +1070,9 @@ impl<'a> Session<'a> {
     }
 
     async fn hold<T: Terminal>(&mut self, t: &mut T, rest: &str) -> io::Result<()> {
-        let Some(area) = self.area_id else { return t.write_text("No messages here.\n").await };
+        let Some(area) = self.area().await? else {
+            return t.write_text("No messages here.\n").await;
+        };
         let (nums, reason) = split_numbers(rest);
         let reason = if reason.is_empty() { format!("by {}", self.user.login) } else { reason };
         let hold = Hold::Other(format!("manual: {reason}"));
@@ -1061,7 +1094,9 @@ impl<'a> Session<'a> {
     }
 
     async fn release<T: Terminal>(&mut self, t: &mut T, rest: &str) -> io::Result<()> {
-        let Some(area) = self.area_id else { return t.write_text("No messages here.\n").await };
+        let Some(area) = self.area().await? else {
+            return t.write_text("No messages here.\n").await;
+        };
         let mut words = rest.split_whitespace();
         if words.clone().next().is_some_and(|w| w.eq_ignore_ascii_case("all")) {
             words.next();

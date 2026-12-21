@@ -197,6 +197,10 @@ impl<T: Terminal> Terminal for Paged<'_, T> {
         self.stopped = false;
     }
 
+    fn output_stopped(&self) -> bool {
+        self.stopped
+    }
+
     fn peer(&self) -> String {
         self.inner.peer()
     }

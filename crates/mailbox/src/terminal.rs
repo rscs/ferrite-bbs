@@ -105,6 +105,13 @@ pub trait Terminal: Send {
     fn suspend_paging(&mut self, _suspended: bool) {}
     /// A new page starts here (the session's prompt).
     fn reset_paging(&mut self) {}
+    /// Whether the user stopped the output at the more-prompt (Q, a timeout,
+    /// or a disconnect): everything written since was dropped. A command
+    /// showing several messages stops there, and marks read only those shown
+    /// in full.
+    fn output_stopped(&self) -> bool {
+        false
+    }
     /// Where the user is connected from, for logs, e.g. `telnet 44.68.41.2:51000`.
     fn peer(&self) -> String;
 }
