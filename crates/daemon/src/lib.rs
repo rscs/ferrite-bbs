@@ -282,6 +282,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         hostname: hostname.clone(),
         smarthost: config.smtp.smarthost.clone(),
         give_up: std::time::Duration::from_secs(config.smtp.give_up_hours * 3600),
+        unrecorded: Default::default(),
     };
     if !isolated {
         tokio::spawn(client.run(std::time::Duration::from_secs(60), stop_rx.clone()));

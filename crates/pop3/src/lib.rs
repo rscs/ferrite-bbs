@@ -149,15 +149,23 @@ impl Server {
                         continue;
                     };
                     let mut out = b"+OK\r\n".to_vec();
-                    out.extend(stuff(&raw.raw, lines));
+                    out.extend(stuff(&canonical(&raw.raw), lines));
                     out.extend_from_slice(b".\r\n");
                     w.write_all(&out).await?;
                     w.flush().await?;
                     if lines.is_none() {
-                        let _ = self
+                        let marked = self
                             .store
                             .call(move |s| s.transaction(|tx| tx.mark_read(user_id, area, uid)))
                             .await;
+                        if !matches!(marked, Ok(Ok(_))) {
+                            tracing::warn!(
+                                user_id,
+                                area,
+                                uid,
+                                "pop3: retrieved, but not marked read"
+                            );
+                        }
                     }
                 }
                 "DELE" => match num(&arg, mb) {
@@ -235,10 +243,18 @@ impl Server {
             .store
             .call(move |s| -> ferrite_store::Result<(Option<i64>, Vec<ListEntry>)> {
                 let id = s.area_id(&area_name)?;
-                let list = match id {
+                let mut list = match id {
                     Some(a) => s.list_area(a, user_id)?,
                     None => Vec::new(),
                 };
+                // Sizes as sent: the canonical form (RFC 1939 section 11).
+                if let Some(a) = id {
+                    for e in &mut list {
+                        if let Some((_, raw)) = s.read_message(a, e.uid, user_id)? {
+                            e.size = canonical(&raw.raw).len() as i64;
+                        }
+                    }
+                }
                 Ok((id, list))
             })
             .await
@@ -263,8 +279,25 @@ async fn send<W: AsyncWrite + Unpin>(w: &mut W, text: &str) -> io::Result<()> {
     w.flush().await
 }
 
+/// The message as POP3 sends it: lines end in CR LF (a bare LF gets its CR),
+/// and the last line ends too. Sizes are counted on this, so LIST and STAT
+/// agree with what RETR sends (before dot-stuffing).
+fn canonical(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + 16);
+    for (i, &b) in raw.iter().enumerate() {
+        if b == b'\n' && (i == 0 || raw[i - 1] != b'\r') {
+            out.push(b'\r');
+        }
+        out.push(b);
+    }
+    if !out.ends_with(b"\r\n") {
+        out.extend_from_slice(b"\r\n");
+    }
+    out
+}
+
 /// Dot-stuffs a message for the wire. With `body_lines`, sends the headers and
-/// only that many body lines (TOP).
+/// only that many body lines (TOP). `raw` is already [`canonical`].
 fn stuff(raw: &[u8], body_lines: Option<usize>) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len() + 16);
     let mut in_body = false;
@@ -303,5 +336,27 @@ mod tests {
         );
         assert_eq!(stuff(raw, Some(1)), b"Subject: x\r\n\r\nline one\r\n".to_vec());
         assert_eq!(stuff(raw, Some(0)), b"Subject: x\r\n\r\n".to_vec());
+    }
+
+    /// F12: what LIST and STAT count is what RETR sends, once un-stuffed,
+    /// whatever the stored line endings.
+    #[test]
+    fn sizes_match_what_is_sent() {
+        for raw in [
+            &b"Subject: lf\n\nbare LF\n.dot\n"[..],
+            b"Subject: none\r\n\r\nno final newline",
+            b"Subject: crlf\r\n\r\n.leading dot\r\nend\r\n",
+        ] {
+            let c = canonical(raw);
+            assert!(!c.windows(2).any(|w| w[1] == b'\n' && w[0] != b'\r'), "no bare LF");
+            assert!(c.ends_with(b"\r\n"));
+            let sent = stuff(&c, None);
+            let unstuffed: Vec<u8> = sent
+                .split_inclusive(|&b| b == b'\n')
+                .flat_map(|l| l.strip_prefix(b".").unwrap_or(l).to_vec())
+                .collect();
+            assert_eq!(unstuffed, c, "{}", String::from_utf8_lossy(raw));
+        }
+        assert_eq!(canonical(b"a\r\n"), b"a\r\n", "already canonical: unchanged");
     }
 }

@@ -170,4 +170,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE users ADD COLUMN page_lines INTEGER;
     "#,
+    // 7: when a deferred message may be tried again, so the queue can ask for
+    // what's due before limiting the batch.
+    r#"
+    ALTER TABLE forward_queue ADD COLUMN next_attempt_at INTEGER;
+    CREATE INDEX forward_queue_due ON forward_queue (partner, state, next_attempt_at);
+    "#,
 ];

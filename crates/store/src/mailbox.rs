@@ -159,14 +159,29 @@ impl Store {
     /// Messages queued for `partner` that are pending or deferred, oldest
     /// first, at most `limit`.
     pub fn forward_queue(&self, partner: &str, limit: i64) -> Result<Vec<QueuedMessage>> {
+        self.queued(partner, None, limit)
+    }
+
+    /// Like [`forward_queue`](Self::forward_queue), but only what's due by
+    /// `now`: never tried, or deferred until then or earlier. The limit
+    /// applies after that, so messages waiting out a backoff can't crowd out
+    /// one that's ready. Soonest due first.
+    pub fn due_queue(&self, partner: &str, now: i64, limit: i64) -> Result<Vec<QueuedMessage>> {
+        self.queued(partner, Some(now), limit)
+    }
+
+    fn queued(&self, partner: &str, due_by: Option<i64>, limit: i64) -> Result<Vec<QueuedMessage>> {
         let mut stmt = self.conn.prepare(
             "SELECT q.message_id, q.partner, q.attempts, q.updated_at, m.bid, m.kind,
                     m.to_addr, m.from_addr, m.subject, m.raw, m.received_at
              FROM forward_queue q JOIN messages m ON m.id = q.message_id
              WHERE q.partner = ?1 AND q.state IN ('pending', 'deferred')
-             ORDER BY q.message_id LIMIT ?2",
+               AND (?3 IS NULL OR q.next_attempt_at IS NULL OR q.next_attempt_at <= ?3)
+             ORDER BY CASE WHEN ?3 IS NULL THEN 0 ELSE COALESCE(q.next_attempt_at, 0) END,
+                      q.message_id
+             LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![partner, limit], |r| {
+        let rows = stmt.query_map(params![partner, limit, due_by], |r| {
             Ok(QueuedMessage {
                 message_id: r.get(0)?,
                 partner: r.get(1)?,
@@ -182,6 +197,18 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A message's state in a partner's queue, if it's queued there.
+    pub fn forward_state(&self, message_id: i64, partner: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT state FROM forward_queue WHERE message_id = ?1 AND partner = ?2",
+                params![message_id, partner],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// Messages waiting per partner (pending or deferred).
@@ -600,12 +627,25 @@ impl Tx<'_> {
     /// Records the outcome of a delivery attempt: `sent`, `rejected` (final), or
     /// `deferred` (try again later; counts an attempt).
     pub fn set_forward_state(&self, message_id: i64, partner: &str, state: &str) -> Result<()> {
+        self.set_forward_state_until(message_id, partner, state, None)
+    }
+
+    /// Sets the state, and for a deferral when to try again (`next_attempt`,
+    /// epoch seconds; `None`: whenever it's next asked for).
+    pub fn set_forward_state_until(
+        &self,
+        message_id: i64,
+        partner: &str,
+        state: &str,
+        next_attempt: Option<i64>,
+    ) -> Result<()> {
         self.tx.execute(
             "UPDATE forward_queue SET state = ?3,
                     attempts = attempts + CASE WHEN ?3 = 'deferred' THEN 1 ELSE 0 END,
-                    updated_at = CAST(strftime('%s', 'now') AS INTEGER)
+                    updated_at = CAST(strftime('%s', 'now') AS INTEGER),
+                    next_attempt_at = ?4
              WHERE message_id = ?1 AND partner = ?2",
-            params![message_id, partner, state],
+            params![message_id, partner, state, next_attempt],
         )?;
         Ok(())
     }

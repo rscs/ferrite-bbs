@@ -157,6 +157,7 @@ async fn smtp_in_out_and_pop3() {
         hostname: "q1abc.example.org".into(),
         smarthost: Some(far.to_string()),
         give_up: Duration::from_secs(3600),
+        unrecorded: Default::default(),
     };
     assert_eq!(client.run_once().await, 1);
     assert_eq!(client.run_once().await, 0, "sent; nothing left");
@@ -247,4 +248,83 @@ async fn recipients_are_stored_all_or_nothing() {
     let reply = session(false).await;
     assert!(reply.starts_with("250"), "{reply}");
     assert_eq!(messages().await, 2, "both recipients stored");
+}
+
+/// Queues an outbound message to `to` directly in the store; returns its id.
+async fn queue_out(store: &StoreHandle, to: &str) -> i64 {
+    let to = to.to_string();
+    store
+        .call(move |s| {
+            s.transaction(|tx| {
+                let id = tx.insert_message(&ferrite_store::NewMessage {
+                    kind: Some('P'),
+                    to_addr: Some(to.clone()),
+                    from_addr: Some("q3def@q1abc.example.org".into()),
+                    raw: format!("To: {to}\r\nSubject: out\r\n\r\nbody\r\n").into_bytes(),
+                    origin: "test".into(),
+                    ..Default::default()
+                })?;
+                tx.queue_forward(id, ferrite_routing::SMTP_QUEUE)?;
+                Ok(id)
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn smtp_state(store: &StoreHandle, id: i64) -> String {
+    store
+        .call(move |s| s.forward_state(id, ferrite_routing::SMTP_QUEUE))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_or_default()
+}
+
+/// F04: messages waiting out a backoff don't crowd out one that's due.
+/// F08: an outcome the store didn't take isn't sent again; it's recorded on
+/// the next pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_outbound_queue_finds_whats_due_and_never_resends() {
+    let (cx, store) = mailbox("Q1ABC", "q1abc.example.org", ROUTES);
+    let _ = cx;
+    let (far_cx, _) =
+        mailbox("Q2XYZ", "elsewhere.example.org", "[local]\nhosts = [\"elsewhere.example.org\"]\n");
+    let far = smtp_server(far_cx, "elsewhere.example.org", &[]).await;
+    let client = ferrite_smtp::Client {
+        store: store.clone(),
+        hostname: "q1abc.example.org".into(),
+        smarthost: Some(far.to_string()),
+        give_up: Duration::from_secs(86_400 * 5),
+        unrecorded: Default::default(),
+    };
+    let tomorrow = jiff::Timestamp::now().as_second() + 86_400;
+    for _ in 0..100 {
+        let id = queue_out(&store, "pat@elsewhere.example.org").await;
+        store
+            .call(move |s| {
+                s.transaction(|tx| {
+                    tx.set_forward_state_until(
+                        id,
+                        ferrite_routing::SMTP_QUEUE,
+                        "deferred",
+                        Some(tomorrow),
+                    )
+                })
+            })
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let ready = queue_out(&store, "pat@elsewhere.example.org").await;
+    assert_eq!(client.run_once().await, 1, "the one that's due, past the 100 that aren't");
+    assert_eq!(smtp_state(&store, ready).await, "sent");
+
+    // As if the far end accepted it but the store didn't take "sent".
+    let delivered = queue_out(&store, "pat@elsewhere.example.org").await;
+    client.unrecorded.lock().unwrap().insert(delivered, "sent");
+    assert_eq!(client.run_once().await, 0, "not sent again");
+    assert_eq!(smtp_state(&store, delivered).await, "sent", "recorded at last");
+    assert!(client.unrecorded.lock().unwrap().is_empty());
 }

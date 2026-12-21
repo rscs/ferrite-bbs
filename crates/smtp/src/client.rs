@@ -23,6 +23,12 @@ pub struct Client {
     pub smarthost: Option<String>,
     /// Give up on a message after this long.
     pub give_up: Duration,
+    /// Outcomes that couldn't be recorded in the store (message id, state).
+    /// Such messages aren't tried again while the daemon runs, and recording
+    /// is retried each pass: a message the far end accepted must not go out
+    /// twice because the database had a bad moment. (After a restart it
+    /// could; that's logged as an error when it happens.)
+    pub unrecorded: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<i64, &'static str>>>,
 }
 
 /// Seconds to wait after the given number of failed attempts.
@@ -46,13 +52,22 @@ impl Client {
     /// Returns how many were attempted.
     pub async fn run_once(&self) -> usize {
         let now = jiff::Timestamp::now().as_second();
-        let queued = match self.store.call(|s| s.forward_queue(SMTP_QUEUE, 100)).await {
+        // First, try again to record outcomes that didn't stick.
+        let pending: Vec<(i64, &'static str)> =
+            self.lock_unrecorded().iter().map(|(k, v)| (*k, *v)).collect();
+        for (id, state) in pending {
+            if self.record(id, state, None).await {
+                self.lock_unrecorded().remove(&id);
+                tracing::info!(message = id, state, "smtp: outcome recorded at last");
+            }
+        }
+        let queued = match self.store.call(move |s| s.due_queue(SMTP_QUEUE, now, 100)).await {
             Ok(Ok(q)) => q,
             _ => return 0,
         };
         let mut attempted = 0;
         for m in queued {
-            if m.attempts > 0 && now < m.updated_at + backoff(m.attempts - 1) {
+            if self.lock_unrecorded().contains_key(&m.message_id) {
                 continue;
             }
             attempted += 1;
@@ -76,13 +91,42 @@ impl Client {
                     tracing::warn!(message = m.message_id, error = %e, "smtp: rejected")
                 }
             }
-            let id = m.message_id;
-            let _ = self
-                .store
-                .call(move |s| s.transaction(|tx| tx.set_forward_state(id, SMTP_QUEUE, state)))
-                .await;
+            let next = (state == "deferred").then(|| now + backoff(m.attempts));
+            if !self.record(m.message_id, state, next).await {
+                if matches!(result, Attempt::Sent) {
+                    tracing::error!(
+                        message = m.message_id,
+                        "smtp: delivered, but not recorded; it won't be sent again while running"
+                    );
+                }
+                self.lock_unrecorded().insert(m.message_id, state);
+            }
         }
         attempted
+    }
+
+    fn lock_unrecorded(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<i64, &'static str>> {
+        self.unrecorded.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Records a delivery outcome. False if the store didn't take it.
+    async fn record(&self, id: i64, state: &'static str, next: Option<i64>) -> bool {
+        match self
+            .store
+            .call(move |s| {
+                s.transaction(|tx| tx.set_forward_state_until(id, SMTP_QUEUE, state, next))
+            })
+            .await
+        {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
+                tracing::warn!(message = id, state, error = %e, "smtp: outcome not recorded");
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     /// Runs passes every `every` until `stop` turns true.
