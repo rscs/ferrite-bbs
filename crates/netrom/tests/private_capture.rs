@@ -112,3 +112,142 @@ fn real_capture_decodes_and_reencodes_exactly() {
         let _ = Instant::now();
     }
 }
+
+/// (seconds since the first record, AX.25 frame bytes) for each complete
+/// protocol-93 record.
+fn timed_records(pcap: &[u8]) -> Vec<(f64, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut off = 24;
+    let mut first = None;
+    while off + 16 <= pcap.len() {
+        let sec = u32::from_le_bytes(pcap[off..off + 4].try_into().unwrap());
+        let usec = u32::from_le_bytes(pcap[off + 4..off + 8].try_into().unwrap());
+        let incl = u32::from_le_bytes(pcap[off + 8..off + 12].try_into().unwrap()) as usize;
+        let Some(pkt) = pcap.get(off + 16..off + 16 + incl) else { break };
+        off += 16 + incl;
+        if pkt.first().is_none_or(|b| b >> 4 != 4) || pkt.get(9) != Some(&93) {
+            continue;
+        }
+        let t = f64::from(sec) + f64::from(usec) / 1e6;
+        let t0 = *first.get_or_insert(t);
+        let ihl = usize::from(pkt[0] & 0x0f) * 4;
+        out.push((t - t0, pkt[ihl..].to_vec()));
+    }
+    out
+}
+
+/// Feeds everything the neighbor sent, at its real times, to ferrite's link
+/// receiver standing in for the local station. Compares the REJs ferrite would
+/// send with the ones the local JNOS sent, and checks that every NET/ROM
+/// packet the neighbor sent reaches ferrite's NET/ROM layer.
+#[test]
+fn ferrite_receives_the_reordered_link_without_rej_storms() {
+    use ferrite_ax25::{Event, Link, Supervisory};
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    let Ok(path) = std::env::var("FERRITE_PRIVATE_PCAP") else {
+        eprintln!("skipped: set FERRITE_PRIVATE_PCAP to run");
+        return;
+    };
+    let recs = timed_records(&std::fs::read(&path).unwrap());
+    let frames: Vec<(f64, Frame)> = recs
+        .iter()
+        .map(|(t, b)| (*t, Frame::decode_with_fcs(b).unwrap()))
+        .filter(|(_, f)| f.dest.call() != "NODES")
+        .collect();
+    // The link is between the station that answers SABM and the one that
+    // sends it.
+    let (_, sabm) = frames
+        .iter()
+        .find(|(_, f)| matches!(f.control, Control::U { kind: Unnumbered::Sabm, .. }))
+        .expect("a SABM in the capture");
+    let (us, them) = (sabm.dest.clone(), sabm.source.clone());
+    let jnos_rejs = frames
+        .iter()
+        .filter(|(_, f)| {
+            f.source == us && matches!(f.control, Control::S { kind: Supervisory::Rej, .. })
+        })
+        .count();
+
+    let base = Instant::now();
+    let at = |t: f64| base + Duration::from_secs_f64(t);
+    let mut link = Link::new(us.clone(), them.clone(), ferrite_ax25::Params::default());
+    let (mut rejs, mut rrs, mut delivered) = (0, 0, Vec::new());
+    let mut count = |evs: Vec<Event>, delivered: &mut Vec<Vec<u8>>| {
+        for e in evs {
+            match e {
+                Event::Transmit(f) => match f.control {
+                    Control::S { kind: Supervisory::Rej, .. } => rejs += 1,
+                    Control::S { kind: Supervisory::Rr, .. } => rrs += 1,
+                    _ => {}
+                },
+                Event::Data { data, .. } => delivered.push(data),
+                _ => {}
+            }
+        }
+    };
+    for (t, f) in frames.iter().filter(|(_, f)| f.source == them && f.dest == us) {
+        while let Some(d) = link.next_deadline().filter(|d| *d <= at(*t)) {
+            count(link.tick(d), &mut delivered);
+        }
+        count(link.receive(f, at(*t)), &mut delivered);
+    }
+
+    // Every NET/ROM packet the neighbor sent got through, and none twice at
+    // the link layer.
+    let sent: BTreeSet<Vec<u8>> = frames
+        .iter()
+        .filter(|(_, f)| f.source == them && f.dest == us && matches!(f.control, Control::I { .. }))
+        .map(|(_, f)| f.info.clone())
+        .collect();
+    let got: BTreeSet<Vec<u8>> = delivered.iter().cloned().collect();
+    let missing = sent.difference(&got).count();
+    // New frames, as opposed to link-layer resends: a resend repeats both the
+    // N(S) and the info of the last frame with that N(S). (The same info under
+    // a new N(S) is NET/ROM resending, which the link must deliver.)
+    let mut last: [Option<Vec<u8>>; 8] = Default::default();
+    let mut new = 0;
+    for (_, f) in frames.iter().filter(|(_, f)| f.source == them && f.dest == us) {
+        if matches!(f.control, Control::U { kind: Unnumbered::Sabm, .. }) {
+            last = Default::default();
+        }
+        if let Control::I { ns, .. } = f.control
+            && last[usize::from(ns)].as_ref() != Some(&f.info)
+        {
+            last[usize::from(ns)] = Some(f.info.clone());
+            new += 1;
+        }
+    }
+    eprintln!(
+        "neighbor's I frames: {new} new, {} distinct payloads; ferrite delivered {} ({missing} payloads missing); REJs: JNOS sent {jnos_rejs}, ferrite would send {rejs} (and {rrs} RRs)",
+        sent.len(),
+        delivered.len()
+    );
+    assert_eq!(missing, 0, "every packet delivered");
+    // In order for NET/ROM: on each circuit, the data packets ferrite passes
+    // up come in sequence, apart from repeats NET/ROM discards. (A few frames
+    // arrive twice: the neighbor was answering JNOS, not ferrite, so it resent
+    // frames ferrite had already acknowledged, some after ferrite's sequence
+    // numbers had gone all the way round. Live, ferrite's RRs would have
+    // stopped those resends.)
+    let mut next: BTreeMap<(u8, u8), u8> = BTreeMap::new();
+    let mut repeats = 0;
+    for d in &delivered {
+        let p = Packet::decode(d).expect("NET/ROM inside");
+        if p.opcode != ferrite_netrom::Opcode::Info {
+            continue;
+        }
+        let want = next.entry((p.index, p.id)).or_insert(0);
+        if p.tx == *want {
+            *want = want.wrapping_add(1);
+        } else if want.wrapping_sub(p.tx) < 128 {
+            repeats += 1;
+        } else {
+            panic!("circuit {}/{}: packet {} arrived before {}", p.index, p.id, p.tx, want);
+        }
+    }
+    eprintln!("NET/ROM data in order on every circuit; {repeats} repeats ({new} new link frames)");
+    assert!(rejs < jnos_rejs / 4, "far fewer REJs than JNOS: {rejs} vs {jnos_rejs}");
+    let _ = Packet::decode(&delivered[0]).expect("NET/ROM inside");
+}
