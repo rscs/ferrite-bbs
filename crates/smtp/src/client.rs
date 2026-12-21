@@ -84,22 +84,24 @@ impl Client {
         };
         let mut attempted = 0;
         for key in keys {
-            let m = match self.store.call(move |s| s.queued_one(&key)).await {
+            // Claimed in one step: still waiting and due, now in flight. A
+            // delivery held, sent, or changed since the scan is skipped (F98).
+            let m = match self.store.call(move |s| s.claim_delivery(&key, now)).await {
                 Ok(Ok(Some(m))) => m,
-                _ => continue,
+                Ok(Ok(None)) => continue,
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, "smtp: couldn't claim a delivery; not sent");
+                    continue;
+                }
+                Err(_) => return attempted,
             };
-            // One delivery per recipient: `""` is the message's own To.
+            // One delivery per recipient: `""` is the message's own To. The
+            // claim made it durably in flight (`offered`): if the outcome
+            // can't be recorded, or the daemon stops mid-delivery, it isn't
+            // sent again on its own (F08a). One claimed again was put back
+            // by a sysop, so an old unrecorded outcome no longer applies.
             let key = (m.message_id, m.recipient.clone().unwrap_or_default());
-            if self.lock_unrecorded().contains_key(&key) {
-                continue;
-            }
-            // Durably "in flight" before connecting: if the outcome can't be
-            // recorded afterwards, or the daemon stops mid-delivery, the
-            // message stays `offered` and isn't sent again on its own
-            // (F08a). If even this can't be written, don't send.
-            if !self.record(m.message_id, &key.1, "offered", None).await {
-                continue;
-            }
+            self.lock_unrecorded().remove(&key);
             attempted += 1;
             let result = self.attempt(&m).await;
             let queued_at = m.received_at.unwrap_or(m.updated_at);
@@ -151,16 +153,27 @@ impl Client {
     }
 
     /// Records a delivery outcome. False if the store didn't take it.
+    /// Records an attempt's outcome, only over the claim it came from. If the
+    /// delivery was changed meanwhile (a sysop requeued it, say), that change
+    /// stands and the outcome is dropped with a warning (F98).
     async fn record(&self, id: i64, rcpt: &str, state: &'static str, next: Option<i64>) -> bool {
         let rcpt = rcpt.to_string();
         match self
             .store
             .call(move |s| {
-                s.transaction(|tx| tx.set_delivery_state(id, SMTP_QUEUE, &rcpt, state, next))
+                s.transaction(|tx| tx.finish_delivery(id, SMTP_QUEUE, &rcpt, state, next))
             })
             .await
         {
-            Ok(Ok(())) => true,
+            Ok(Ok(true)) => true,
+            Ok(Ok(false)) => {
+                tracing::warn!(
+                    message = id,
+                    state,
+                    "smtp: the delivery changed while in flight; its new state stands"
+                );
+                true
+            }
             Ok(Err(e)) => {
                 tracing::warn!(message = id, state, error = %e, "smtp: outcome not recorded");
                 false

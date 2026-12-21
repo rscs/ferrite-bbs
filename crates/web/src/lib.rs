@@ -177,27 +177,45 @@ impl Web {
     ) -> std::io::Result<()> {
         let local = listener.local_addr()?;
         let (tx, rx) = tokio::sync::mpsc::channel(64);
-        // Handshakes run in their own tasks, so a slow client can't hold up
-        // the others.
-        tokio::spawn(async move {
+        // The accept loop is part of this future, not a detached task, and
+        // owns the listener and the handshakes: when this future is dropped,
+        // the port is free at once and handshakes in progress stop (F100).
+        // Handshakes run as tasks of their own, so a slow client can't hold
+        // up the others.
+        let accepting = async move {
+            let mut handshakes = tokio::task::JoinSet::new();
             loop {
-                let Ok((sock, peer)) = listener.accept().await else { continue };
-                let (tls, tx) = (tls.clone(), tx.clone());
-                tokio::spawn(async move {
-                    match tls.accept(sock).await {
-                        Ok(s) => {
-                            let _ = tx.send((s, peer)).await;
+                tokio::select! {
+                    accepted = listener.accept() => match accepted {
+                        Ok((sock, peer)) => {
+                            let (tls, tx) = (tls.clone(), tx.clone());
+                            handshakes.spawn(async move {
+                                match tls.accept(sock).await {
+                                    Ok(s) => {
+                                        let _ = tx.send((s, peer)).await;
+                                    }
+                                    Err(e) => tracing::debug!(%peer, error = %e, "https: TLS handshake failed"),
+                                }
+                            });
                         }
-                        Err(e) => tracing::debug!(%peer, error = %e, "https: TLS handshake failed"),
-                    }
-                });
+                        Err(e) => {
+                            tracing::warn!(error = %e, "https: accept failed");
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                    },
+                    Some(_) = handshakes.join_next() => {}
+                    () = tx.closed() => return,
+                }
             }
-        });
-        axum::serve(
+        };
+        let serving = axum::serve(
             TlsListener { rx, local },
             self.router().into_make_service_with_connect_info::<Peer>(),
-        )
-        .await
+        );
+        tokio::select! {
+            r = serving => r,
+            () = accepting => Err(std::io::Error::other("https: the accept loop ended")),
+        }
     }
 }
 

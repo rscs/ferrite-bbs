@@ -309,6 +309,40 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Claims one delivery for an attempt: if it's still waiting and due by
+    /// `now`, it becomes `offered` (in flight) and is returned with its
+    /// message; otherwise (held, sent, deferred, or changed meanwhile) `None`.
+    /// One store call, so nothing can change it between the check and the
+    /// claim (F98). A hold placed once an attempt is in flight doesn't stop
+    /// that attempt: the hold applies to what hasn't been tried.
+    pub fn claim_delivery(&mut self, key: &QueueKey, now: i64) -> Result<Option<QueuedMessage>> {
+        let claimed = self.transaction(|tx| {
+            Ok(tx.tx.execute(
+                "UPDATE forward_queue SET state = 'offered',
+                        updated_at = CAST(strftime('%s', 'now') AS INTEGER)
+                 WHERE message_id = ?1 AND partner = ?2 AND recipient = ?3
+                   AND state IN ('pending', 'deferred')
+                   AND (next_attempt_at IS NULL OR next_attempt_at <= ?4)",
+                params![key.message_id, key.partner, key.recipient, now],
+            )? == 1)
+        })?;
+        if !claimed {
+            return Ok(None);
+        }
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT q.message_id, q.partner, q.attempts, q.updated_at, m.bid, m.kind,
+                        m.to_addr, m.from_addr, m.subject, m.raw, m.received_at,
+                        NULLIF(q.recipient, '')
+                 FROM forward_queue q JOIN messages m ON m.id = q.message_id
+                 WHERE q.message_id = ?1 AND q.partner = ?2 AND q.recipient = ?3",
+                params![key.message_id, key.partner, key.recipient],
+                queued_message,
+            )
+            .optional()?)
+    }
+
     /// One delivery with its message, if it's still waiting.
     pub fn queued_one(&self, key: &QueueKey) -> Result<Option<QueuedMessage>> {
         Ok(self
@@ -653,11 +687,55 @@ impl Tx<'_> {
         Ok(true)
     }
 
+    /// Gives a released filing the area's next number, so it's new to every
+    /// reader that couldn't see it: IMAP sessions learn of it as a new UID (a
+    /// lower one would break their ordering), and one that could sees the old
+    /// number go. Whoever had read it (a sysop who saw it held) still has.
+    /// (F99)
+    fn renumber(&self, area_id: i64, uid: i64) -> Result<i64> {
+        // Who has read it under the old number, before anything changes.
+        let readers: Vec<i64> = {
+            let mut stmt = self.tx.prepare(
+                "SELECT u.user_id FROM (SELECT user_id FROM read_marks WHERE area_id = ?1
+                                        UNION SELECT user_id FROM read_exceptions
+                                              WHERE area_id = ?1 AND uid = ?2) u
+                 WHERE COALESCE((SELECT e.is_read FROM read_exceptions e
+                                 WHERE e.user_id = u.user_id AND e.area_id = ?1 AND e.uid = ?2),
+                                ?2 <= COALESCE((SELECT r.high_water_uid FROM read_marks r
+                                                WHERE r.user_id = u.user_id AND r.area_id = ?1), 0))",
+            )?;
+            let rows = stmt.query_map(params![area_id, uid], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let new: i64 = self.tx.query_row(
+            "UPDATE areas SET next_uid = next_uid + 1 WHERE id = ?1 RETURNING next_uid - 1",
+            [area_id],
+            |r| r.get(0),
+        )?;
+        self.tx.execute(
+            "UPDATE message_areas SET uid = ?3 WHERE area_id = ?1 AND uid = ?2",
+            params![area_id, uid, new],
+        )?;
+        self.tx.execute(
+            "DELETE FROM read_exceptions WHERE area_id = ?1 AND uid = ?2",
+            params![area_id, uid],
+        )?;
+        for user in readers {
+            self.tx.execute(
+                "INSERT INTO read_exceptions (user_id, area_id, uid, is_read) VALUES (?1, ?2, ?3, 1)
+                 ON CONFLICT (user_id, area_id, uid) DO UPDATE SET is_read = 1",
+                params![user, area_id, new],
+            )?;
+        }
+        Ok(new)
+    }
+
     /// Holds a message in an area with a reason, or releases it (`None`).
     /// Holding stops its deliveries not yet tried; releasing the last held
-    /// copy sends what waited (F31).
+    /// copy sends what waited (F31). A release also gives the message a new
+    /// number in the area (F99).
     pub fn set_hold(&self, area_id: i64, uid: i64, hold: Option<&Hold>) -> Result<bool> {
-        let Some((message_id, _)) = self.filing(area_id, uid)? else { return Ok(false) };
+        let Some((message_id, was)) = self.filing(area_id, uid)? else { return Ok(false) };
         let (reason, detail) = match hold {
             Some(h) => {
                 let (r, d) = h.columns();
@@ -678,6 +756,9 @@ impl Tx<'_> {
             )?;
         } else {
             self.settle_held(message_id, false)?;
+            if was.is_some() {
+                self.renumber(area_id, uid)?;
+            }
         }
         Ok(true)
     }
@@ -685,13 +766,14 @@ impl Tx<'_> {
     /// Releases every held message in an area whose hold reason is `reason`, or
     /// every held message if `reason` is `None`. Returns how many.
     pub fn release_all(&self, area_id: i64, reason: Option<&str>) -> Result<usize> {
-        let ids: Vec<i64> = {
+        let held: Vec<(i64, i64)> = {
             let mut stmt = self.tx.prepare(
-                "SELECT message_id FROM message_areas
+                "SELECT message_id, uid FROM message_areas
                  WHERE area_id = ?1 AND killed_at IS NULL AND hold_reason IS NOT NULL
-                   AND (?2 IS NULL OR hold_reason = ?2)",
+                   AND (?2 IS NULL OR hold_reason = ?2)
+                 ORDER BY uid",
             )?;
-            let rows = stmt.query_map(params![area_id, reason], |r| r.get(0))?;
+            let rows = stmt.query_map(params![area_id, reason], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
         let n = self.tx.execute(
@@ -700,8 +782,9 @@ impl Tx<'_> {
                AND (?2 IS NULL OR hold_reason = ?2)",
             params![area_id, reason],
         )?;
-        for id in ids {
+        for (id, uid) in held {
             self.settle_held(id, false)?;
+            self.renumber(area_id, uid)?;
         }
         Ok(n)
     }
@@ -917,6 +1000,27 @@ impl Tx<'_> {
         self.set_state(message_id, partner, Some(recipient), state, next_attempt)
     }
 
+    /// Records how a claimed attempt ended: only while the delivery is still
+    /// `offered`, so a late result can't overwrite a newer decision (a sysop's
+    /// requeue, say). Returns whether it was recorded (F98).
+    pub fn finish_delivery(
+        &self,
+        message_id: i64,
+        partner: &str,
+        recipient: &str,
+        state: &str,
+        next_attempt: Option<i64>,
+    ) -> Result<bool> {
+        Ok(self.tx.execute(
+            "UPDATE forward_queue SET state = ?4,
+                    attempts = attempts + CASE WHEN ?4 = 'deferred' THEN 1 ELSE 0 END,
+                    updated_at = CAST(strftime('%s', 'now') AS INTEGER),
+                    next_attempt_at = ?5
+             WHERE message_id = ?1 AND partner = ?2 AND recipient = ?3 AND state = 'offered'",
+            params![message_id, partner, recipient, state, next_attempt],
+        )? == 1)
+    }
+
     fn set_state(
         &self,
         message_id: i64,
@@ -1083,7 +1187,8 @@ mod tests {
         })
         .unwrap();
         let list = s.list_area(a, u).unwrap();
-        assert_eq!(list.iter().map(|e| e.uid).collect::<Vec<_>>(), vec![2, 3, 5]);
+        // The released one (5) is new mail now, under the next number (F99).
+        assert_eq!(list.iter().map(|e| e.uid).collect::<Vec<_>>(), vec![2, 3, 6]);
         assert_eq!(list[0].held.as_deref(), Some("manual"));
         assert_eq!(list[2].held, None, "released");
         assert!(s.read_message(a, 1, u).unwrap().is_none(), "killed");

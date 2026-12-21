@@ -171,7 +171,8 @@ fn a_second_release_is_harmless() {
     let area = tech(&s);
     s.transaction(|tx| tx.release_all(area, None)).unwrap();
     s.transaction(|tx| tx.set_forward_state(id, "Q4GHI", "sent")).unwrap();
-    assert!(s.transaction(|tx| tx.set_hold(area, 1, None)).unwrap());
+    // Released, it's message 2 now (new mail gets the next number).
+    assert!(s.transaction(|tx| tx.set_hold(area, 2, None)).unwrap());
     assert_eq!(s.transaction(|tx| tx.release_all(area, None)).unwrap(), 0);
     assert_eq!(deliveries(&s, id), [row("Q2XYZ", "", "pending"), row("Q4GHI", "", "sent")]);
 }

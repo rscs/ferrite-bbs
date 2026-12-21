@@ -248,10 +248,11 @@ async fn mark_all_read_spares_what_was_hidden() {
     assert!(list.contains("Feedline loss"));
     assert_eq!(list.matches("<strong>new</strong>").count(), 1, "the released one is new: {list}");
 
+    // Released, it was renumbered as new mail: it's message 4 now.
     let op = Http::login(addr, "q1abc").await;
-    hold(&store, 2, Some(ferrite_store::Hold::Manual)).await;
+    hold(&store, 4, Some(ferrite_store::Hold::Manual)).await;
     assert_eq!(op.post("/area/tech/read", "").await.0, 303);
-    hold(&store, 2, None).await;
+    hold(&store, 4, None).await;
     let (_, list) = op.get("/area/tech").await;
     assert!(!list.contains("<strong>new</strong>"), "the sysop saw it held: {list}");
 }

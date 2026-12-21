@@ -24,6 +24,25 @@ use tokio::sync::watch;
 use crate::registry::Registry;
 
 /// Runs the daemon until it receives Ctrl-C or SIGTERM.
+/// Lets the registry (the admin `reload` request, SIGHUP) reload through
+/// `reloader`. The hook holds the reloader weakly: the reloader holds the
+/// registry, and a strong reference back would keep both alive for ever
+/// (F101). The daemon keeps the reloader for as long as it runs.
+pub fn install_reload(registry: &Arc<Registry>, reloader: &Arc<reload::Reloader>) {
+    let r = Arc::downgrade(reloader);
+    registry.set_reload(Arc::new(move || {
+        let result = match r.upgrade() {
+            Some(r) => r.reload(),
+            None => Err("the daemon is stopping".to_string()),
+        };
+        match &result {
+            Ok(m) => tracing::info!("{m}"),
+            Err(e) => tracing::warn!("config not reloaded: {e}"),
+        }
+        result
+    }));
+}
+
 /// How long shutdown waits for connections and workers to finish.
 const DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -652,17 +671,7 @@ pub async fn run_until(
         permits,
         registry.clone(),
     ));
-    registry.set_reload({
-        let r = reloader.clone();
-        Arc::new(move || {
-            let result = r.reload();
-            match &result {
-                Ok(m) => tracing::info!("{m}"),
-                Err(e) => tracing::warn!("config not reloaded: {e}"),
-            }
-            result
-        })
-    });
+    install_reload(&registry, &reloader);
     #[cfg(unix)]
     {
         let (registry, mut stop) = (registry.clone(), stop_rx.clone());
@@ -800,6 +809,39 @@ fn wp_tasks(wp: &ferrite_config::WhitePages) -> (bool, bool) {
 #[cfg(test)]
 mod wp_task_tests {
     use super::*;
+
+    /// F101: the reload hook doesn't keep the registry and reloader alive:
+    /// set up and torn down again and again, both go.
+    #[test]
+    fn the_reload_hook_doesnt_keep_the_daemon_alive() {
+        let config: ferrite_config::Config = toml::from_str(
+            "[station]
+callsign = 'Q1ABC'",
+        )
+        .unwrap();
+        for _ in 0..3 {
+            let registry = Arc::new(Registry::new("test".into(), &config));
+            let reloader = Arc::new(reload::Reloader::new(
+                std::path::PathBuf::from("none.toml"),
+                config.clone(),
+                Default::default(),
+                Live::new(Default::default()),
+                Live::new(config.mailbox.clone()),
+                Live::new(None),
+                Live::new(std::time::Duration::from_secs(60)),
+                Live::new(Default::default()),
+                Live::new(config.expire.clone()),
+                Vec::new(),
+                registry.clone(),
+            ));
+            install_reload(&registry, &reloader);
+            let (r, g) = (Arc::downgrade(&registry), Arc::downgrade(&reloader));
+            drop(reloader);
+            assert!(registry.reload().is_err(), "the daemon is stopping: no reload");
+            drop(registry);
+            assert!(r.upgrade().is_none() && g.upgrade().is_none(), "both freed");
+        }
+    }
 
     #[test]
     fn white_pages_expiry_runs_without_updates() {

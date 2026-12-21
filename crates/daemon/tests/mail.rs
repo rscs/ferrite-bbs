@@ -324,8 +324,18 @@ async fn the_outbound_queue_finds_whats_due_and_never_resends() {
     assert_eq!(client.run_once().await, 1, "the one that's due, past the 100 that aren't");
     assert_eq!(smtp_state(&store, ready).await, "sent");
 
-    // As if the far end accepted it but the store didn't take "sent".
+    // As if the far end accepted it but the store didn't take "sent": the
+    // claim (offered) was recorded, the outcome wasn't.
     let delivered = queue_out(&store, "pat@elsewhere.example.org").await;
+    store
+        .call(move |s| {
+            s.transaction(|tx| {
+                tx.set_delivery_state(delivered, ferrite_routing::SMTP_QUEUE, "", "offered", None)
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
     client.unrecorded.lock().unwrap().insert((delivered, String::new()), ("sent", None));
     assert_eq!(client.run_once().await, 0, "not sent again");
     assert_eq!(smtp_state(&store, delivered).await, "sent", "recorded at last");
