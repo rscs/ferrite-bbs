@@ -80,6 +80,15 @@ enum Command {
         #[arg(long, global = true)]
         socket: Option<PathBuf>,
     },
+    /// Reload the configuration of a running daemon (as SIGHUP does): routing
+    /// rules, forwarding logins, [forward], [expire], [mailbox], [access], and
+    /// listeners' permit lists take effect at once; other changes wait for a
+    /// restart, and the reply says which.
+    Reload {
+        /// The admin socket or pipe. Defaults to the one named in the config.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     /// NET/ROM controls for a running daemon.
     Nodes {
         #[command(subcommand)]
@@ -200,6 +209,7 @@ fn main() -> ExitCode {
         Command::Forward { command: ForwardCommand::Kick { partner }, socket } => {
             control(config_path, socket, Request::ForwardKick { partner })
         }
+        Command::Reload { socket } => control(config_path, socket, Request::Reload),
         Command::Nodes { command: NodesCommand::Broadcast, socket } => {
             control(config_path, socket, Request::NodesBroadcast)
         }
@@ -466,6 +476,12 @@ fn print_status(r: &StatusReport) {
         println!("station    {station}");
     }
     println!("config     {}", r.config_path);
+    if let Some(t) = r.reloaded_at {
+        println!("reloaded   {t}");
+    }
+    if !r.pending_restart.is_empty() {
+        println!("restart    needed for {}", r.pending_restart.join(", "));
+    }
     if r.listeners.is_empty() {
         println!("listeners  none");
     } else {

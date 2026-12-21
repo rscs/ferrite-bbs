@@ -49,7 +49,7 @@ struct Login {
 #[derive(Clone)]
 pub struct Web {
     mailbox: Arc<Context>,
-    permit: Arc<Vec<Cidr>>,
+    permit: ferrite_core::Live<Vec<Cidr>>,
     sessions: Arc<Mutex<HashMap<String, Login>>>,
     health: Arc<dyn Fn() -> serde_json::Value + Send + Sync>,
 }
@@ -69,10 +69,17 @@ impl Web {
     ) -> Self {
         Self {
             mailbox,
-            permit: Arc::new(permit),
+            permit: ferrite_core::Live::new(permit),
             sessions: Arc::default(),
             health: Arc::new(health),
         }
+    }
+
+    /// Uses `permit` as the access list, shared with whoever updates it
+    /// (the daemon, on a config reload).
+    pub fn with_permit(mut self, permit: ferrite_core::Live<Vec<Cidr>>) -> Self {
+        self.permit = permit;
+        self
     }
 
     pub fn router(self) -> Router {
@@ -218,7 +225,7 @@ async fn access(
     req: Request,
     next: Next,
 ) -> Response {
-    if !ferrite_config::permits(&web.permit, peer.ip()) {
+    if !ferrite_config::permits(&web.permit.get(), peer.ip()) {
         return (StatusCode::FORBIDDEN, "not permitted from this network").into_response();
     }
     next.run(req).await
@@ -991,7 +998,7 @@ async fn post_submit(
     let body: Vec<u8> = f.body.replace("\r\n", "\n").replace('\n', "\r\n").into_bytes();
     let from = web.mailbox.sender_address(&me.login);
     let (routes, station, subject, origin) = (
-        web.mailbox.routes.clone(),
+        web.mailbox.routes.get(),
         web.mailbox.station.clone(),
         f.subject,
         format!("web:{}", me.login),

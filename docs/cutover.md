@@ -298,7 +298,23 @@ to start, and the log says it's too new. That's when `--database` is
 needed. It loses any mail that arrived after that backup, so roll back soon
 or not at all.
 
-## 9. Backups
+## 9. Changing the configuration
+
+Most edits don't need a restart:
+
+```sh
+sudo systemctl reload ferrite-bbs      # or: ferrite-bbs reload
+```
+
+The files are checked first; if anything is wrong, the running configuration
+stays and the error says where (file, line, column). Taking effect at once:
+`routes.toml`, the forwarding logins in the secrets file, `[forward]`,
+`[expire]`, `[mailbox]`, `[access]`, and every listener's `permit` list.
+Anything else (listeners and ports, `[[axip]]`, `[netrom]`, `[convers]`,
+`[aprs]`, `[tls]`, paths, logging) is reported as needing a restart, and
+`status` keeps saying so until there is one.
+
+## 10. Backups
 
 Apart from the upgrade backups, copy the database regularly. The daemon can
 keep running while you do:

@@ -9,6 +9,7 @@ pub mod listen;
 pub mod logging;
 pub mod node;
 pub mod registry;
+pub mod reload;
 pub mod route_cmd;
 pub mod telnet;
 pub mod user_cmd;
@@ -17,6 +18,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use ferrite_config::Loaded;
+use ferrite_core::Live;
 use tokio::sync::watch;
 
 use crate::registry::Registry;
@@ -105,8 +107,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
             .hierarchy
             .clone()
             .unwrap_or_else(|| config.station.callsign.base().to_string()),
-        hold_older_than: (config.forward.hold_older_than_days > 0)
-            .then(|| std::time::Duration::from_secs(config.forward.hold_older_than_days * 86_400)),
+        hold_older_than: Live::new(reload::hold_older_than(config)),
     });
     let node = if isolated {
         None
@@ -126,19 +127,15 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
     let sched = forward::Scheduler {
         fwd: forwarder.clone(),
         node,
-        partners: mailbox.routes.partner.clone(),
-        logins: loaded.secrets.forward.clone(),
-        interval: std::time::Duration::from_secs(config.forward.interval_minutes.max(1) * 60),
+        logins: Live::new(loaded.secrets.forward.clone()),
+        interval: Live::new(reload::forward_interval(config)),
         registry: registry.clone(),
         isolated,
     };
+    let (logins, interval) = (sched.logins.clone(), sched.interval.clone());
     tokio::spawn(forward::scheduler(sched, kick_rx, stop_rx.clone()));
-    tokio::spawn(forward::expiry(
-        mailbox.store.clone(),
-        config.expire.bulletin_days,
-        config.expire.at.clone(),
-        stop_rx.clone(),
-    ));
+    let expire = Live::new(config.expire.clone());
+    tokio::spawn(forward::expiry(mailbox.store.clone(), expire.clone(), stop_rx.clone()));
 
     if config.aprs.server.is_some() && !isolated {
         let call =
@@ -162,7 +159,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
                 }
                 wait = std::time::Duration::from_secs(wpc.update_hours * 3600);
                 let (routes, station, hier, dests) = (
-                    cx.routes.clone(),
+                    cx.routes.get(),
                     cx.station.clone(),
                     cx.hierarchy.clone(),
                     wpc.destinations.clone(),
@@ -195,8 +192,12 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         .hostname
         .clone()
         .unwrap_or_else(|| config.station.callsign.base().to_ascii_lowercase());
-    let permit_for = |own: &Option<Vec<ferrite_config::Cidr>>| {
-        own.clone().unwrap_or_else(|| config.access.permit.clone())
+    // Each listener's access list, live: a reload replaces them all.
+    let mut permits: Vec<(Live<Vec<ferrite_config::Cidr>>, reload::PermitOf)> = Vec::new();
+    let mut permit_for = |of: reload::PermitOf| {
+        let live = Live::new(reload::permit(config, of));
+        permits.push((live.clone(), of));
+        live
     };
 
     for addr in &config.telnet.listen {
@@ -205,7 +206,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         tokio::spawn(listen::serve(
             "telnet",
             *addr,
-            permit_for(&config.telnet.permit),
+            permit_for(|c| c.telnet.permit.clone()),
             registry.clone(),
             stop_rx.clone(),
             move |stream, peer| telnet::session(stream, peer, cx.clone(), fwd.clone()),
@@ -238,7 +239,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         tokio::spawn(listen::serve(
             "smtp",
             *addr,
-            permit_for(&config.smtp.permit),
+            permit_for(|c| c.smtp.permit.clone()),
             registry.clone(),
             stop_rx.clone(),
             move |stream, peer| {
@@ -257,7 +258,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         tokio::spawn(listen::serve(
             "smtps",
             *addr,
-            permit_for(&config.smtp.permit),
+            permit_for(|c| c.smtp.permit.clone()),
             registry.clone(),
             stop_rx.clone(),
             move |stream, peer| {
@@ -291,7 +292,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         tokio::spawn(listen::serve(
             "finger",
             *addr,
-            permit_for(&config.finger.permit),
+            permit_for(|c| c.finger.permit.clone()),
             registry.clone(),
             stop_rx.clone(),
             move |stream, _peer| finger::session(stream, cx.clone()),
@@ -304,17 +305,18 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
     let web_tls = config.web.listen_tls.iter().map(|a| (*a, tls.clone()));
     for (addr, tls) in web_addrs.chain(web_tls).collect::<Vec<_>>() {
         let reg = registry.clone();
-        let web =
-            ferrite_web::Web::new(mailbox.clone(), permit_for(&config.web.permit), move || {
-                let s = reg.status();
-                serde_json::json!({
-                    "status": "ok",
-                    "version": s.version,
-                    "uptime_seconds": s.uptime_seconds,
-                    "listeners": s.listeners,
-                    "sessions": s.sessions.len(),
-                })
-            });
+        let web_permit = permit_for(|c| c.web.permit.clone());
+        let web = ferrite_web::Web::new(mailbox.clone(), Vec::new(), move || {
+            let s = reg.status();
+            serde_json::json!({
+                "status": "ok",
+                "version": s.version,
+                "uptime_seconds": s.uptime_seconds,
+                "listeners": s.listeners,
+                "sessions": s.sessions.len(),
+            })
+        })
+        .with_permit(web_permit);
         let registry = registry.clone();
         tokio::spawn(async move {
             let record = |state| {
@@ -356,7 +358,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         tokio::spawn(listen::serve(
             "imap",
             *addr,
-            permit_for(&config.imap.permit),
+            permit_for(|c| c.imap.permit.clone()),
             registry.clone(),
             stop_rx.clone(),
             move |stream, peer| {
@@ -375,7 +377,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         tokio::spawn(listen::serve(
             "imaps",
             *addr,
-            permit_for(&config.imap.permit),
+            permit_for(|c| c.imap.permit.clone()),
             registry.clone(),
             stop_rx.clone(),
             move |stream, peer| {
@@ -405,7 +407,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         tokio::spawn(listen::serve(
             "nntp",
             *addr,
-            permit_for(&config.nntp.permit),
+            permit_for(|c| c.nntp.permit.clone()),
             registry.clone(),
             stop_rx.clone(),
             move |stream, peer| {
@@ -424,7 +426,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         tokio::spawn(listen::serve(
             "nntps",
             *addr,
-            permit_for(&config.nntp.permit),
+            permit_for(|c| c.nntp.permit.clone()),
             registry.clone(),
             stop_rx.clone(),
             move |stream, peer| {
@@ -453,7 +455,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         tokio::spawn(listen::serve(
             "irc",
             *addr,
-            permit_for(&config.irc.permit),
+            permit_for(|c| c.irc.permit.clone()),
             registry.clone(),
             stop_rx.clone(),
             move |stream, peer| {
@@ -472,7 +474,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         tokio::spawn(listen::serve(
             "ircs",
             *addr,
-            permit_for(&config.irc.permit),
+            permit_for(|c| c.irc.permit.clone()),
             registry.clone(),
             stop_rx.clone(),
             move |stream, peer| {
@@ -505,7 +507,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
             tokio::spawn(listen::serve(
                 "ssh",
                 *addr,
-                permit_for(&config.ssh.permit),
+                permit_for(|c| c.ssh.permit.clone()),
                 registry.clone(),
                 stop_rx.clone(),
                 move |stream, peer| {
@@ -526,7 +528,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         tokio::spawn(listen::serve(
             "pop3",
             *addr,
-            permit_for(&config.pop3.permit),
+            permit_for(|c| c.pop3.permit.clone()),
             registry.clone(),
             stop_rx.clone(),
             move |stream, peer| {
@@ -538,6 +540,52 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
                 }
             },
         ));
+    }
+
+    // Reloading: SIGHUP (systemctl reload) or the admin `reload` request.
+    let reloader = Arc::new(reload::Reloader::new(
+        loaded.path.clone(),
+        config.clone(),
+        loaded.secrets.clone(),
+        mailbox.routes.clone(),
+        mailbox.config.clone(),
+        forwarder.hold_older_than.clone(),
+        interval,
+        logins,
+        expire,
+        permits,
+        registry.clone(),
+    ));
+    registry.set_reload({
+        let r = reloader.clone();
+        Arc::new(move || {
+            let result = r.reload();
+            match &result {
+                Ok(m) => tracing::info!("{m}"),
+                Err(e) => tracing::warn!("config not reloaded: {e}"),
+            }
+            result
+        })
+    });
+    #[cfg(unix)]
+    {
+        let (registry, mut stop) = (registry.clone(), stop_rx.clone());
+        tokio::spawn(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            let Ok(mut hup) = signal(SignalKind::hangup()) else {
+                tracing::warn!("can't listen for SIGHUP; reload with `ferrite-bbs reload`");
+                return;
+            };
+            loop {
+                tokio::select! {
+                    _ = hup.recv() => {
+                        tracing::info!("SIGHUP: reloading the configuration");
+                        let _ = registry.reload();
+                    }
+                    _ = stop.wait_for(|s| *s) => return,
+                }
+            }
+        });
     }
 
     let endpoint = loaded.admin_socket();

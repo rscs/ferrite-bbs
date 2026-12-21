@@ -1,7 +1,5 @@
 //! Two stations forward to each other over the telnet transport. Fake calls.
 
-use std::sync::Arc;
-
 use ferrite_core::MessageType;
 use ferrite_fwd::{Forwarder, Sid, Summary};
 use ferrite_mailbox::{Post, Terminal};
@@ -21,21 +19,16 @@ fn station(call: &str, partner: &str) -> Forwarder {
     );
     Forwarder {
         store: StoreHandle::spawn(store),
-        routes: Arc::new(Routes::parse("t", &routes).unwrap()),
+        routes: ferrite_core::Live::new(Routes::parse("t", &routes).unwrap()),
         station: Station { callsign: call.parse().unwrap(), hosts: vec![] },
         hierarchy: format!("{call}.#NYC.NY.USA.NOAM"),
-        hold_older_than: None,
+        hold_older_than: ferrite_core::Live::new(None),
     }
 }
 
 async fn post(f: &Forwarder, to: &str, kind: MessageType, subject: &str, body: &str) -> String {
-    let (routes, station, to, subject, body) = (
-        f.routes.clone(),
-        f.station.clone(),
-        to.to_string(),
-        subject.to_string(),
-        body.to_string(),
-    );
+    let (routes, station, to, subject, body) =
+        (f.routes.get(), f.station.clone(), to.to_string(), subject.to_string(), body.to_string());
     let from = format!(
         "{}@{}",
         station.callsign.base().to_ascii_lowercase(),

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ferrite_config::{Gateway, GatewayKind};
-use ferrite_core::{Callsign, MessageType};
+use ferrite_core::{Callsign, Live, MessageType};
 use ferrite_routing::{Routes, Station};
 use ferrite_store::{AreaKind, Hold, ListEntry, StoreHandle, User, UserRecord};
 
@@ -30,11 +30,13 @@ pub const SID_B1: &str = "[FERRITE-0.1-B1FHM$]";
 #[derive(Debug)]
 pub struct Context {
     pub store: StoreHandle,
-    pub routes: Arc<Routes>,
+    /// The routing rules; replaced on a config reload.
+    pub routes: Live<Routes>,
     pub station: Station,
     /// This station's hierarchical address, for From lines.
     pub hierarchy: Option<String>,
-    pub config: ferrite_config::Mailbox,
+    /// `[mailbox]`; replaced on a config reload.
+    pub config: Live<ferrite_config::Mailbox>,
     /// Sessions in progress: id -> login.
     pub online: Mutex<BTreeMap<u64, String>>,
     /// The NET/ROM node table, as last published by the node (empty without
@@ -56,10 +58,10 @@ impl Context {
     ) -> Self {
         Self {
             store,
-            routes,
+            routes: Live::from_arc(routes),
             station,
             hierarchy,
-            config,
+            config: Live::new(config),
             online: Mutex::new(BTreeMap::new()),
             nodes: Mutex::new(Vec::new()),
             idle_timeout: Duration::from_secs(30 * 60),
@@ -202,7 +204,7 @@ async fn login<T: Terminal>(
             let l = login.clone();
             cx.store.call(move |s| s.user_by_login(&l)).await.map_err(gone)?.map_err(store_err)?
         };
-        if user.is_none() && cx.config.guest_login && name.parse::<Callsign>().is_ok() {
+        if user.is_none() && cx.config.get().guest_login && name.parse::<Callsign>().is_ok() {
             if let Some(u) = find_or_guest(cx, &login, &name).await? {
                 t.write_text("Welcome! You're logged in as a guest: you can read but not send.\n")
                     .await?;
@@ -247,7 +249,7 @@ async fn login<T: Terminal>(
 /// An existing account, or a new guest account if guests are allowed.
 async fn find_or_guest(cx: &Context, login: &str, callsign: &str) -> io::Result<Option<User>> {
     let (login, callsign, guests) =
-        (login.to_string(), callsign.to_string(), cx.config.guest_login);
+        (login.to_string(), callsign.to_string(), cx.config.get().guest_login);
     cx.store
         .call(move |s| -> ferrite_store::Result<Option<User>> {
             if let Some(u) = s.user_by_login(&login)? {
@@ -368,7 +370,7 @@ impl<'a> Session<'a> {
             None => (line.to_ascii_uppercase(), ""),
         };
         if let Some(g) =
-            self.cx.config.gateway.iter().find(|g| g.name.eq_ignore_ascii_case(&cmd)).cloned()
+            self.cx.config.get().gateway.iter().find(|g| g.name.eq_ignore_ascii_case(&cmd)).cloned()
         {
             self.gateway(t, &g).await?;
             return Ok(Flow::Continue);
@@ -406,7 +408,7 @@ impl<'a> Session<'a> {
                 t.write_text(if e { "Expert mode on.\n" } else { "Expert mode off.\n" }).await?;
             }
             "I" | "INFO" => {
-                let text = self.cx.config.info.clone().unwrap_or_else(|| {
+                let text = self.cx.config.get().info.clone().unwrap_or_else(|| {
                     format!("{} running ferrite-bbs {}.", self.cx.own(), env!("CARGO_PKG_VERSION"))
                 });
                 t.write_text(&format!("{text}\n")).await?;
@@ -463,7 +465,7 @@ impl<'a> Session<'a> {
 ",
             );
         }
-        for g in &self.cx.config.gateway {
+        for g in &self.cx.config.get().gateway {
             let _ = writeln!(h, "{:<15} {}", g.name, g.description.as_deref().unwrap_or(&g.target));
         }
         if self.user.is_sysop() {
@@ -734,7 +736,7 @@ impl<'a> Session<'a> {
         let from = args.from.clone().unwrap_or_else(|| self.sender_address());
         let origin = format!("mailbox:{}", self.user.login);
         let (routes, station, to, bid) =
-            (self.cx.routes.clone(), self.cx.station.clone(), args.to.clone(), args.bid.clone());
+            (self.cx.routes.get(), self.cx.station.clone(), args.to.clone(), args.bid.clone());
         let result = self
             .cx
             .store

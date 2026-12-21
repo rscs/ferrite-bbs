@@ -49,12 +49,13 @@ impl Server {
     fn is_local(&self, domain: &str) -> bool {
         let d = domain.trim_end_matches('.').to_ascii_lowercase();
         let st = &self.mailbox.station;
+        let routes = self.mailbox.routes.get();
         d == st.callsign.base().to_ascii_lowercase()
             || d == self.hostname.to_ascii_lowercase()
             || st
                 .hosts
                 .iter()
-                .chain(self.mailbox.routes.local.hosts.iter())
+                .chain(routes.local.hosts.iter())
                 .any(|h| ferrite_routing::glob::matches(h, &d))
     }
 
@@ -87,7 +88,7 @@ impl Server {
         };
         // Route it now, so a refusal is a 550 to the client rather than a bounce.
         let (routes, station, d, s) = (
-            self.mailbox.routes.clone(),
+            self.mailbox.routes.get(),
             self.mailbox.station.clone(),
             dest.clone(),
             sender.to_string(),
@@ -441,7 +442,7 @@ impl Server {
         let mut ok = 0;
         let mut first_error = None;
         for rc in rcpts {
-            let (routes, station) = (self.mailbox.routes.clone(), self.mailbox.station.clone());
+            let (routes, station) = (self.mailbox.routes.get(), self.mailbox.station.clone());
             let (body, received, sender, subject, this_bid) =
                 (body.to_vec(), received.to_string(), sender.clone(), subject.clone(), bid.take());
             // A logged-in sender is recorded by login, for their Sent folder.

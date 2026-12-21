@@ -39,6 +39,12 @@ pub struct StatusReport {
     /// The configuration in effect, after defaults and path resolution. Secrets
     /// are not part of it.
     pub config: serde_json::Value,
+    /// When the configuration was last reloaded, if it has been.
+    #[serde(default)]
+    pub reloaded_at: Option<jiff::Timestamp>,
+    /// Changed sections that wait for a restart.
+    #[serde(default)]
+    pub pending_restart: Vec<String>,
     pub listeners: Vec<ListenerInfo>,
     /// AX.25 links to NET/ROM neighbors.
     pub links: Vec<LinkInfo>,
@@ -73,10 +79,24 @@ pub struct PartnerInfo {
 }
 
 /// Ways to prod running services from the admin socket.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Controls {
     kick: Option<tokio::sync::mpsc::Sender<Option<String>>>,
     broadcast: Option<tokio::sync::mpsc::Sender<()>>,
+    reload: Option<ReloadHook>,
+}
+
+/// Reloads the configuration, returning what it did or why it couldn't.
+pub type ReloadHook = std::sync::Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
+
+impl std::fmt::Debug for Controls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Controls")
+            .field("kick", &self.kick.is_some())
+            .field("broadcast", &self.broadcast.is_some())
+            .field("reload", &self.reload.is_some())
+            .finish()
+    }
 }
 
 /// A connection in progress.
@@ -94,7 +114,8 @@ pub struct Registry {
     started_at: jiff::Timestamp,
     started: Instant,
     config_path: String,
-    config: serde_json::Value,
+    config: RwLock<serde_json::Value>,
+    reloaded: RwLock<(Option<jiff::Timestamp>, Vec<String>)>,
     listeners: RwLock<Vec<ListenerInfo>>,
     sessions: RwLock<std::collections::BTreeMap<u64, SessionInfo>>,
     next_session: std::sync::atomic::AtomicU64,
@@ -110,7 +131,8 @@ impl Registry {
             started_at: jiff::Timestamp::now(),
             started: Instant::now(),
             config_path,
-            config: serde_json::to_value(config).unwrap_or(serde_json::Value::Null),
+            config: RwLock::new(serde_json::to_value(config).unwrap_or(serde_json::Value::Null)),
+            reloaded: RwLock::new((None, Vec::new())),
             listeners: RwLock::new(Vec::new()),
             sessions: RwLock::new(std::collections::BTreeMap::new()),
             next_session: std::sync::atomic::AtomicU64::new(1),
@@ -161,6 +183,25 @@ impl Registry {
         self.controls.lock().unwrap_or_else(|e| e.into_inner()).kick = Some(tx);
     }
 
+    pub fn set_reload(&self, hook: ReloadHook) {
+        self.controls.lock().unwrap_or_else(|e| e.into_inner()).reload = Some(hook);
+    }
+
+    /// Reloads the configuration (the admin `reload` request).
+    pub fn reload(&self) -> Result<String, String> {
+        let hook = self.controls.lock().unwrap_or_else(|e| e.into_inner()).reload.clone();
+        hook.ok_or_else(|| "reloading isn't available".to_string())?()
+    }
+
+    /// Records a reload: the configuration now in effect, and what waits for
+    /// a restart.
+    pub fn reloaded(&self, config: &Config, pending_restart: Vec<String>) {
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) =
+            serde_json::to_value(config).unwrap_or(serde_json::Value::Null);
+        *self.reloaded.write().unwrap_or_else(|e| e.into_inner()) =
+            (Some(jiff::Timestamp::now()), pending_restart);
+    }
+
     pub fn set_broadcast(&self, tx: tokio::sync::mpsc::Sender<()>) {
         self.controls.lock().unwrap_or_else(|e| e.into_inner()).broadcast = Some(tx);
     }
@@ -204,7 +245,9 @@ impl Registry {
             started_at: self.started_at,
             uptime_seconds: self.started.elapsed().as_secs(),
             config_path: self.config_path.clone(),
-            config: self.config.clone(),
+            config: self.config.read().unwrap_or_else(|e| e.into_inner()).clone(),
+            reloaded_at: self.reloaded.read().unwrap_or_else(|e| e.into_inner()).0,
+            pending_restart: self.reloaded.read().unwrap_or_else(|e| e.into_inner()).1.clone(),
             listeners,
             links: self.links.read().unwrap_or_else(|e| e.into_inner()).clone(),
             partners: self

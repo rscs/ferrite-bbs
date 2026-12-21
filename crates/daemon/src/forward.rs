@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferrite_config::ForwardLogin;
+use ferrite_core::Live;
 use ferrite_fwd::{Forwarder, Sid};
 use ferrite_mailbox::Terminal;
 use ferrite_routing::Partner;
@@ -37,16 +38,15 @@ pub async fn answer<T: Terminal>(t: &mut T, fwd: &Forwarder, login: &str, sid: &
     }
 }
 
-/// Calls each partner with a telnet connect string when it has mail queued and
-/// it's within its hours. Runs every `interval` until `stop`.
-/// The forwarding schedule's fixed inputs.
+/// The forwarding schedule's inputs. Partners come from the forwarder's
+/// routing rules; those, the logins, and the interval are read afresh each
+/// round, so a config reload takes effect at the next one.
 #[derive(Debug)]
 pub struct Scheduler {
     pub fwd: Arc<Forwarder>,
     pub node: Option<crate::node::NodeHandle>,
-    pub partners: Vec<Partner>,
-    pub logins: BTreeMap<String, ForwardLogin>,
-    pub interval: Duration,
+    pub logins: Live<BTreeMap<String, ForwardLogin>>,
+    pub interval: Live<Duration>,
     pub registry: Arc<crate::registry::Registry>,
     /// A test station: keep the queues up to date, but never call.
     pub isolated: bool,
@@ -58,10 +58,11 @@ pub async fn scheduler(
     mut kicks: tokio::sync::mpsc::Receiver<Option<String>>,
     mut stop: watch::Receiver<bool>,
 ) {
-    let Scheduler { fwd, node, partners, logins, interval, registry, isolated } = sched;
+    let Scheduler { fwd, node, logins, interval, registry, isolated } = sched;
     // A short delay first, so startup finishes before the first call.
     let mut next = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
+        let partners = fwd.routes.get().partner.clone();
         publish(&fwd.store, &partners, &registry).await;
         // A kick calls now, ignoring hours and an empty queue: it's also how to
         // collect mail waiting at the partner.
@@ -73,8 +74,11 @@ pub async fn scheduler(
         let forced = kick.is_some();
         let only = kick.flatten().map(|p| p.to_ascii_uppercase());
         if !forced {
-            next = tokio::time::Instant::now() + interval;
+            next = tokio::time::Instant::now() + *interval.get();
         }
+        // What the round uses: the rules and logins as they are now.
+        let partners = fwd.routes.get().partner.clone();
+        let logins = logins.get();
         if isolated {
             continue;
         }
@@ -222,19 +226,18 @@ async fn prompt(
 /// Kills old bulletins once a day at `at` (`HH:MM` UTC).
 pub async fn expiry(
     store: StoreHandle,
-    bulletin_days: u64,
-    at: String,
+    settings: Live<ferrite_config::Expire>,
     mut stop: watch::Receiver<bool>,
 ) {
-    if bulletin_days == 0 {
-        return;
-    }
-    let (h, m) = at
-        .split_once(':')
-        .and_then(|(h, m)| Some((h.parse::<i8>().ok()?, m.parse::<i8>().ok()?)))
-        .filter(|(h, m)| (0..24).contains(h) && (0..60).contains(m))
-        .unwrap_or((2, 15));
     loop {
+        // Read each day, so a reload changes the time and the age.
+        let cfg = settings.get();
+        let (h, m) = cfg
+            .at
+            .split_once(':')
+            .and_then(|(h, m)| Some((h.parse::<i8>().ok()?, m.parse::<i8>().ok()?)))
+            .filter(|(h, m)| (0..24).contains(h) && (0..60).contains(m))
+            .unwrap_or((2, 15));
         let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::UTC);
         let today = now.date().at(h, m, 0, 0).to_zoned_datetime(jiff::tz::TimeZone::UTC).ok();
         let next = match today {
@@ -246,6 +249,10 @@ pub async fn expiry(
         tokio::select! {
             () = tokio::time::sleep(Duration::from_secs(wait)) => {}
             _ = stop.wait_for(|s| *s) => return,
+        }
+        let bulletin_days = settings.get().bulletin_days;
+        if bulletin_days == 0 {
+            continue;
         }
         let cutoff = jiff::Timestamp::now().as_second() - bulletin_days as i64 * 86_400;
         match store.call(move |s| s.transaction(|tx| tx.expire_bulletins(cutoff))).await {

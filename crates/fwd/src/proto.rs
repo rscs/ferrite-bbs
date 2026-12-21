@@ -21,10 +21,9 @@
 //! NO wording, turnaround).
 
 use std::io;
-use std::sync::Arc;
 use std::time::Duration;
 
-use ferrite_core::MessageType;
+use ferrite_core::{Live, MessageType};
 use ferrite_mailbox::{Post, PostError, Terminal};
 use ferrite_routing::{Input, Outcome, Router, Routes, Station};
 use ferrite_store::{Hold, QueuedMessage, StoreHandle};
@@ -38,13 +37,14 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 #[derive(Debug, Clone)]
 pub struct Forwarder {
     pub store: StoreHandle,
-    pub routes: Arc<Routes>,
+    /// The routing rules; replaced on a config reload.
+    pub routes: Live<Routes>,
     pub station: Station,
     /// This station's hierarchical address, for R: lines.
     pub hierarchy: String,
     /// Hold bulletins older than this on arrival (JNOS `holdold`). `None`
     /// disables the check, e.g. for a first bulk sync.
-    pub hold_older_than: Option<Duration>,
+    pub hold_older_than: Live<Option<Duration>>,
 }
 
 /// What a session did.
@@ -351,7 +351,7 @@ impl Forwarder {
         }
         let (bid, routes, station, to, kind, from, partner) = (
             p.bid.clone(),
-            self.routes.clone(),
+            self.routes.get(),
             self.station.clone(),
             p.to.clone(),
             p.kind,
@@ -399,7 +399,7 @@ impl Forwarder {
         let force_hold = if rline::has_visited(&trail, &self.own()) {
             Some(Hold::Loop)
         } else if let (Some(max), Some(t), MessageType::Bulletin) =
-            (self.hold_older_than, origin, p.kind)
+            (*self.hold_older_than.get(), origin, p.kind)
         {
             (now - t > max.as_secs() as i64).then_some(Hold::Age)
         } else {
@@ -414,7 +414,7 @@ impl Forwarder {
             None => from_user,
         };
         let (routes, station, p2, subject, body, partner, origin_s) = (
-            self.routes.clone(),
+            self.routes.get(),
             self.station.clone(),
             p.clone(),
             subject.to_string(),

@@ -16,7 +16,6 @@
 mod support;
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use ferrite_ax25::{Control, Frame, PID_NETROM};
 use ferrite_fwd::{Forwarder, Sid, fbb};
@@ -174,10 +173,10 @@ async fn ferrite_answers_a_real_b1_partner_as_jnos_did() {
     }
     let fwd = Forwarder {
         store: StoreHandle::spawn(store),
-        routes: Arc::new(Routes::default()),
+        routes: ferrite_core::Live::new(Routes::default()),
         station: Station { callsign: local.parse().unwrap(), hosts: vec![] },
         hierarchy: local.clone(),
-        hold_older_than: None,
+        hold_older_than: ferrite_core::Live::new(None),
     };
 
     let (mut replayed, mut messages, mut decoded_only) = (Vec::new(), 0, 0);

@@ -16,7 +16,7 @@ use crate::registry::{ListenerInfo, ListenerState, Registry};
 pub async fn serve<F, Fut>(
     name: &'static str,
     addr: SocketAddr,
-    permit: Vec<Cidr>,
+    permit: ferrite_core::Live<Vec<Cidr>>,
     registry: Arc<Registry>,
     mut stop: watch::Receiver<bool>,
     handle: F,
@@ -47,7 +47,7 @@ pub async fn serve<F, Fut>(
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, peer)) => {
-                    if !ferrite_config::permits(&permit, peer.ip()) {
+                    if !ferrite_config::permits(&permit.get(), peer.ip()) {
                         tracing::info!(service = name, %peer, "connection refused by access list");
                         continue;
                     }

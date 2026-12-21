@@ -859,7 +859,7 @@ impl Session {
             .call(move |s| {
                 ferrite_mailbox::post(
                     s,
-                    &cx.routes,
+                    &cx.routes.get(),
                     &cx.station,
                     &Post {
                         kind: MessageType::Bulletin,

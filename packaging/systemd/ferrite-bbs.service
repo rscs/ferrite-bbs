@@ -9,6 +9,8 @@ User=ferrite
 Group=ferrite
 ExecStartPre=/usr/bin/ferrite-bbs --config /etc/ferrite-bbs/ferrite.toml check-config
 ExecStart=/usr/bin/ferrite-bbs --config /etc/ferrite-bbs/ferrite.toml run
+# systemctl reload: routing rules and the settings that can change live.
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
 

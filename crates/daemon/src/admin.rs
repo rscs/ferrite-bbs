@@ -29,6 +29,8 @@ pub enum Request {
     },
     /// Send NODES now.
     NodesBroadcast,
+    /// Reload the configuration.
+    Reload,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +51,10 @@ fn handle(request: &str, registry: &Registry) -> Response {
                 Err(e) => Response::Error { message: e },
             }
         }
+        Ok(Request::Reload) => match registry.reload() {
+            Ok(message) => Response::Ok { message },
+            Err(message) => Response::Error { message: format!("not reloaded: {message}") },
+        },
         Ok(Request::NodesBroadcast) => match registry.broadcast() {
             Ok(()) => Response::Ok { message: "NODES broadcast sent".into() },
             Err(e) => Response::Error { message: e.into() },
