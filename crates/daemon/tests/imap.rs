@@ -484,3 +484,57 @@ async fn own_folders_and_refiling() {
     assert_eq!(archive.iter().filter_map(|e| e.subject.clone()).collect::<Vec<_>>(), [subject]);
     assert!(tech.iter().all(|e| e.uid != uid), "gone from tech");
 }
+
+/// Uploads `raw` to Sent.
+async fn append_sent(c: &mut Client<TcpStream>, raw: &str) {
+    c.ok(&format!("APPEND Sent {{{}+}}\r\n{raw}", raw.len())).await;
+}
+
+async fn sent_count(addr: SocketAddr) -> Vec<String> {
+    let mut again = connect(addr).await;
+    again.ok("LOGIN q3def imap-pass").await;
+    again.ok("STATUS Sent (MESSAGES)").await
+}
+
+/// F40: a reply that names its parent (References, or a quoted header in the
+/// body) doesn't make the parent look like a copy of something already
+/// there. A client moving mail newest first keeps both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_doesnt_hide_its_parent() {
+    let addr = server(store(), None).await;
+    let mut c = connect(addr).await;
+    c.ok("LOGIN q3def imap-pass").await;
+    let reply = "Message-ID: <reply@example.org>\r\nReferences: <parent@example.org>\r\nSubject: reply\r\n\r\nnewer\r\n";
+    let quoting = "Message-ID: <quote@example.org>\r\nSubject: fwd\r\n\r\n> Message-ID: <parent@example.org>\r\n> older\r\n";
+    let parent = "Message-ID: <parent@example.org>\r\nSubject: parent\r\n\r\nolder\r\n";
+    for raw in [reply, quoting, parent] {
+        append_sent(&mut c, raw).await;
+    }
+    assert_eq!(sent_count(addr).await, ["* STATUS Sent (MESSAGES 3)"]);
+    // A real copy, with its Message-ID folded onto a second line, is still
+    // recognized and not stored twice.
+    append_sent(&mut c, "Message-ID:\r\n <parent@example.org>\r\nSubject: parent\r\n\r\nolder\r\n")
+        .await;
+    assert_eq!(sent_count(addr).await, ["* STATUS Sent (MESSAGES 3)"]);
+}
+
+/// F41: uploading a message again after expunging it from Sent restores it,
+/// under a new UID; the expunged one stays gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expunged_upload_can_be_restored() {
+    let addr = server(store(), None).await;
+    let mut c = connect(addr).await;
+    c.ok("LOGIN q3def imap-pass").await;
+    let msg = "Message-ID: <restored@example.org>\r\nSubject: restore\r\n\r\nsaved\r\n";
+    append_sent(&mut c, msg).await;
+    let first = c.ok("SELECT Sent").await;
+    let old_uid = c.ok("UID FETCH 1 (UID)").await;
+    c.ok("STORE 1 +FLAGS.SILENT (\\Deleted)").await;
+    c.ok("EXPUNGE").await;
+    assert_eq!(c.ok("STATUS Sent (MESSAGES)").await, ["* STATUS Sent (MESSAGES 0)"], "{first:?}");
+    append_sent(&mut c, msg).await;
+    assert_eq!(sent_count(addr).await, ["* STATUS Sent (MESSAGES 1)"]);
+    c.ok("SELECT Sent").await;
+    let new_uid = c.ok("UID FETCH 1:* (UID)").await;
+    assert_ne!(old_uid, new_uid, "a new UID: {old_uid:?} {new_uid:?}");
+}

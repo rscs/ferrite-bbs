@@ -54,20 +54,32 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The UID the next sent message will have: above every message id.
-    /// Whether something `login` sent here carries `message_id` (as it
-    /// appears in the header, e.g. `<abc@example.org>`): a mail client's copy
-    /// of a message it sent through this station.
-    pub fn sent_has_message_id(&self, login: &str, message_id: &str) -> Result<bool> {
+    /// Whether a message in `login`'s Sent, as they see it, has `message_id`
+    /// (e.g. `<abc@example.org>`) as its own Message-ID: a mail client's copy
+    /// of a message it sent through this station. Only the header field
+    /// counts, not a mention in References or a quoted body (F40), and not
+    /// a message they removed from Sent (F41); anything less certain keeps
+    /// the upload.
+    pub fn sent_has_message_id(&self, user_id: i64, login: &str, message_id: &str) -> Result<bool> {
         let [a, b, c, d, e] = origins(login);
-        Ok(self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM messages
-                            WHERE origin IN (?1, ?2, ?3, ?4, ?5) AND instr(raw, ?6) > 0)",
-            params![a, b, c, d, e, message_id.as_bytes()],
-            |r| r.get(0),
-        )?)
+        let want = message_id.trim();
+        let mut stmt = self.conn.prepare(
+            "SELECT raw FROM messages m
+             WHERE origin IN (?2, ?3, ?4, ?5, ?6) AND instr(raw, ?7) > 0
+               AND NOT EXISTS (SELECT 1 FROM sent_hidden h
+                               WHERE h.user_id = ?1 AND h.message_id = m.id)",
+        )?;
+        let mut rows = stmt.query(params![user_id, a, b, c, d, e, want.as_bytes()])?;
+        while let Some(r) = rows.next()? {
+            let raw: Vec<u8> = r.get(0)?;
+            if header_field(&raw, "message-id").as_deref() == Some(want) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
+    /// The UID the next sent message will have: above every message id.
     pub fn sent_next_uid(&self) -> Result<i64> {
         Ok(self
             .conn
@@ -225,5 +237,51 @@ mod tests {
         assert_eq!(s.draft_raw(me + 1, d1).unwrap(), None, "only the owner's");
         s.transaction(|tx| tx.set_draft_seen(me, d1, false)).unwrap();
         assert!(!s.drafts(me).unwrap()[0].read);
+    }
+}
+
+/// A header field's value, unfolded and trimmed: the first field named `name`
+/// (without regard to case) before the blank line that ends the header.
+fn header_field(raw: &[u8], name: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(raw);
+    let mut found: Option<String> = None;
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with([' ', '\t']) {
+            if let Some(v) = found.as_mut() {
+                v.push(' ');
+                v.push_str(line.trim());
+            }
+            continue;
+        }
+        if found.is_some() {
+            break;
+        }
+        if let Some((n, v)) = line.split_once(':')
+            && n.trim().eq_ignore_ascii_case(name)
+        {
+            found = Some(v.trim().to_string());
+        }
+    }
+    found.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::header_field;
+
+    #[test]
+    fn header_fields() {
+        let raw = b"Message-ID:\r\n <a@example.org>\r\nReferences: <b@example.org>\r\n\r\nMessage-ID: <c@example.org>\r\n";
+        assert_eq!(header_field(raw, "message-id").as_deref(), Some("<a@example.org>"), "folded");
+        assert_eq!(header_field(raw, "references").as_deref(), Some("<b@example.org>"));
+        assert_eq!(
+            header_field(b"Subject: x\n\nMessage-ID: <c@example.org>\n", "message-id"),
+            None,
+            "not the body"
+        );
     }
 }

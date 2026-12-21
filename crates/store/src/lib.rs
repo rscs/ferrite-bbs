@@ -158,6 +158,9 @@ impl Store {
     /// to date.
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
+        // Refuse a newer database before changing anything in it: the journal
+        // mode is stored in the file (F53).
+        too_new(&conn)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         Self::init(conn)
     }
@@ -517,12 +520,18 @@ impl Tx<'_> {
     }
 }
 
-fn migrate(conn: &mut Connection) -> Result<()> {
+/// The schema version, or `TooNew` if this program can't use it.
+fn too_new(conn: &Connection) -> Result<i64> {
     let supported = schema::MIGRATIONS.len() as i64;
     let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if current > supported {
         return Err(StoreError::TooNew { found: current, supported });
     }
+    Ok(current)
+}
+
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let current = too_new(conn)?;
     for (i, sql) in schema::MIGRATIONS.iter().enumerate().skip(current as usize) {
         let tx = conn.transaction()?;
         tx.execute_batch(sql)?;
@@ -543,6 +552,63 @@ mod tests {
             raw: format!("Subject: {bid}\r\n\r\nbody\r\n").into_bytes(),
             origin: "test".into(),
             ..Default::default()
+        }
+    }
+
+    /// F53: a database newer than this program is refused untouched: its
+    /// journal mode stays as it was.
+    #[test]
+    fn a_newer_database_is_left_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("future.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        conn.pragma_update(None, "user_version", schema::MIGRATIONS.len() as i64 + 1).unwrap();
+        drop(conn);
+        assert!(matches!(Store::open(&path), Err(StoreError::TooNew { .. })));
+        let conn = Connection::open(&path).unwrap();
+        let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
+        assert_eq!(mode, "delete");
+        assert!(!d.path().join("future.db-wal").exists());
+    }
+
+    /// Every older schema, with data in it, upgrades to the current one: the
+    /// message bytes and UIDs survive, numbering carries on, and SQLite finds
+    /// the file sound. (From the fourth review's controls.)
+    #[test]
+    fn every_older_schema_upgrades() {
+        for version in 1..schema::MIGRATIONS.len() {
+            let d = tempfile::tempdir().unwrap();
+            let path = d.path().join("old.db");
+            let conn = Connection::open(&path).unwrap();
+            for sql in &schema::MIGRATIONS[..version] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", version as i64).unwrap();
+            conn.execute_batch(
+                "INSERT INTO areas (id, name, kind, uid_validity, next_uid)
+                     VALUES (1, 'tech', 'public', 88, 12);
+                 INSERT INTO messages (id, bid, kind, raw, origin)
+                     VALUES (1, 'Q1_TEST', 'B', X'80FF00', 'test');
+                 INSERT INTO message_areas (message_id, area_id, uid) VALUES (1, 1, 11);",
+            )
+            .unwrap();
+            drop(conn);
+            let mut s = Store::open(&path).unwrap();
+            assert_eq!(s.schema_version().unwrap(), schema::MIGRATIONS.len() as i64);
+            assert_eq!(s.read_message(1, 11, 0).unwrap().unwrap().1.raw, [128, 255, 0]);
+            let uid = s
+                .transaction(|tx| {
+                    let id = tx.insert_message(&msg("Q2_TEST"))?;
+                    tx.add_to_area(id, 1, None)
+                })
+                .unwrap();
+            assert_eq!(uid, 12, "from version {version}");
+            drop(s);
+            let s = Store::open(&path).unwrap();
+            assert_eq!(s.list_area(1, 0).unwrap().len(), 2);
+            let ok: String = s.conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+            assert_eq!(ok, "ok", "from version {version}");
         }
     }
 

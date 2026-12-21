@@ -1257,8 +1257,8 @@ impl Session {
             Kind::Sent => {
                 let login = user.login.clone();
                 if let Some(mid) = header_field(raw, "message-id") {
-                    let l = login.clone();
-                    if self.store(move |s| s.sent_has_message_id(&l, &mid)).await? {
+                    let (l, user_id) = (login.clone(), user.id);
+                    if self.store(move |s| s.sent_has_message_id(user_id, &l, &mid)).await? {
                         tracing::debug!(user = %login, "imap: APPEND to Sent is a copy of a sent message");
                         return Ok(format!("{tag} OK APPEND completed\r\n"));
                     }
