@@ -186,12 +186,10 @@ async fn call_partner(
 /// Why not to call now, if so.
 async fn due(store: &StoreHandle, p: &Partner) -> Result<(), String> {
     if let Some(h) = &p.hours
-        && let Some((from, to)) = ferrite_routing::rules::parse_hours(h)
+        && let Some(window) = ferrite_routing::rules::parse_hours(h)
     {
         let hour = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::UTC).hour() as u8;
-        let inside =
-            if from <= to { (from..=to).contains(&hour) } else { hour >= from || hour <= to };
-        if !inside {
+        if !ferrite_routing::rules::in_hours(window, hour) {
             return Err(format!("outside hours {h}"));
         }
     }

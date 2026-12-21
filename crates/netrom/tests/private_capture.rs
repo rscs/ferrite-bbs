@@ -1,8 +1,9 @@
-//! Runs a real AXIP capture through the AX.25 and NET/ROM parsers. Private:
-//! it runs only when pointed at a capture, which never goes in the repo.
+//! Runs a real AXIP capture through the AX.25 and NET/ROM parsers. Private,
+//! and ignored by default: run it on purpose, pointed at a capture (which
+//! never goes in the repo). Without one it fails rather than passing unseen.
 //!
 //! ```sh
-//! FERRITE_PRIVATE_PCAP='C:\path\axip.pcap' cargo test -p ferrite-netrom --test private_capture -- --nocapture
+//! FERRITE_PRIVATE_PCAP='C:\path\axip.pcap' cargo test -p ferrite-netrom --test private_capture -- --ignored --nocapture
 //! ```
 //!
 //! The capture must be raw IP (tcpdump `-i wg0`, linktype 101) of IP protocol
@@ -35,14 +36,14 @@ fn records(pcap: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
 }
 
 #[test]
+#[ignore = "needs a private capture: set FERRITE_PRIVATE_PCAP and pass --ignored"]
 fn real_capture_decodes_and_reencodes_exactly() {
-    let Ok(path) = std::env::var("FERRITE_PRIVATE_PCAP") else {
-        eprintln!("skipped: set FERRITE_PRIVATE_PCAP to run");
-        return;
-    };
+    let path = std::env::var("FERRITE_PRIVATE_PCAP")
+        .expect("FERRITE_PRIVATE_PCAP: the capture to check (this test only runs on purpose)");
     let pcap = std::fs::read(&path).unwrap();
     let recs = records(&pcap);
     assert!(!recs.is_empty(), "no protocol-93 records");
+    println!("checking {} frames from the capture", recs.len());
 
     let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
     let mut nodes_by_sender: BTreeMap<String, Vec<Nodes>> = BTreeMap::new();
@@ -141,16 +142,16 @@ fn timed_records(pcap: &[u8]) -> Vec<(f64, Vec<u8>)> {
 /// send with the ones the local JNOS sent, and checks that every NET/ROM
 /// packet the neighbor sent reaches ferrite's NET/ROM layer.
 #[test]
+#[ignore = "needs a private capture: set FERRITE_PRIVATE_PCAP and pass --ignored"]
 fn ferrite_receives_the_reordered_link_without_rej_storms() {
     use ferrite_ax25::{Event, Link, Supervisory};
     use std::collections::BTreeSet;
     use std::time::Duration;
 
-    let Ok(path) = std::env::var("FERRITE_PRIVATE_PCAP") else {
-        eprintln!("skipped: set FERRITE_PRIVATE_PCAP to run");
-        return;
-    };
+    let path = std::env::var("FERRITE_PRIVATE_PCAP")
+        .expect("FERRITE_PRIVATE_PCAP: the capture to replay (this test only runs on purpose)");
     let recs = timed_records(&std::fs::read(&path).unwrap());
+    println!("replaying {} frames from the capture", recs.len());
     let frames: Vec<(f64, Frame)> = recs
         .iter()
         .map(|(t, b)| (*t, Frame::decode_with_fcs(b).unwrap()))

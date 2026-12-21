@@ -5,7 +5,7 @@
 //! the same check on a real JNOS snapshot, and only when pointed at one:
 //!
 //! ```sh
-//! FERRITE_PRIVATE_JNOS='C:\Temp\jnos' FERRITE_PRIVATE_CALL=Q1ABC cargo test --test routing_corpus
+//! FERRITE_PRIVATE_JNOS='C:\Temp\jnos' FERRITE_PRIVATE_CALL=Q1ABC cargo test --test routing_corpus -- --ignored --nocapture
 //! ```
 
 use std::path::Path;
@@ -122,14 +122,13 @@ fn synthetic_jnos_directory_replays_exactly() {
 }
 
 #[test]
+#[ignore = "needs a private JNOS snapshot: set FERRITE_PRIVATE_JNOS and FERRITE_PRIVATE_CALL, pass --ignored"]
 fn private_jnos_snapshot_replays_exactly() {
-    let (Ok(jnos), Ok(call)) =
-        (std::env::var("FERRITE_PRIVATE_JNOS"), std::env::var("FERRITE_PRIVATE_CALL"))
-    else {
-        eprintln!("skipped: set FERRITE_PRIVATE_JNOS and FERRITE_PRIVATE_CALL to run");
-        return;
-    };
+    let jnos = std::env::var("FERRITE_PRIVATE_JNOS")
+        .expect("FERRITE_PRIVATE_JNOS: the JNOS directory (this test only runs on purpose)");
+    let call = std::env::var("FERRITE_PRIVATE_CALL").expect("FERRITE_PRIVATE_CALL: its callsign");
     let (n, differ, _) = replay(Path::new(&jnos), &call);
     assert!(n > 0);
+    println!("replayed {n} messages from the snapshot");
     assert!(differ.is_empty(), "{} of {n} differ:\n{}", differ.len(), differ.join("\n"));
 }

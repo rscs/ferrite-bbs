@@ -1,8 +1,9 @@
-//! Replays a real B1 forwarding capture against ferrite. Private: it runs only
-//! when pointed at a capture, which never goes in the repo.
+//! Replays a real B1 forwarding capture against ferrite. Private, and ignored
+//! by default: run it on purpose, pointed at a capture (which never goes in
+//! the repo). Without one it fails rather than passing unseen.
 //!
 //! ```sh
-//! FERRITE_PRIVATE_PCAP='C:\path\axip.pcap' cargo test -p ferrite-fwd --test private_b1 -- --nocapture
+//! FERRITE_PRIVATE_PCAP='C:\path\axip.pcap' cargo test -p ferrite-fwd --test private_b1 -- --ignored --nocapture
 //! ```
 //!
 //! The capture is raw IP of protocol 93 (tcpdump on the WireGuard interface)
@@ -147,13 +148,13 @@ fn split(b: &[u8]) -> (Vec<String>, Vec<fbb::Received>) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a private capture: set FERRITE_PRIVATE_PCAP and pass --ignored"]
 async fn ferrite_answers_a_real_b1_partner_as_jnos_did() {
-    let Ok(path) = std::env::var("FERRITE_PRIVATE_PCAP") else {
-        eprintln!("skipped: set FERRITE_PRIVATE_PCAP to run");
-        return;
-    };
+    let path = std::env::var("FERRITE_PRIVATE_PCAP")
+        .expect("FERRITE_PRIVATE_PCAP: the capture to replay (this test only runs on purpose)");
     let sessions = sessions(&records(&std::fs::read(&path).unwrap()));
     assert!(!sessions.is_empty(), "no NET/ROM sessions with data");
+    println!("replaying {} B1 sessions from the capture", sessions.len());
 
     // One station for the whole replay, so BIDs accepted early are known
     // later, as they were to JNOS. Areas for everything proposed.

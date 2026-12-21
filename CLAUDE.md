@@ -99,7 +99,9 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
   `route simulate --corpus <db>` replays stored mail. The author's whole spool
   replays exactly as JNOS filed it. `tests/routing_corpus.rs` has the public
   synthetic version, plus a private one gated on `FERRITE_PRIVATE_JNOS` and
-  `FERRITE_PRIVATE_CALL`.
+  `FERRITE_PRIVATE_CALL`. The private tests (this one, and the capture tests
+  on `FERRITE_PRIVATE_PCAP`) are `#[ignore]`d: run them on purpose with
+  `-- --ignored`, and they fail if their input is missing.
 - **M4 (telnet BBS and accounts): done.** `ftpusers` accounts import with
   Argon2id passwords and roles. `ferrite-bbs user add|passwd|roles|list`
   bootstraps accounts. The mailbox runs over telnet, with access control by

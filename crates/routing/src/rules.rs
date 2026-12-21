@@ -333,6 +333,12 @@ fn check_rule(r: &Rule) -> Result<(), String> {
 }
 
 /// `"00-23"` -> `(0, 23)`.
+/// Whether `hour` (UTC, 0 to 23) falls in `from`..=`to`, which wraps past
+/// midnight when `from` is later than `to` (`22-02`: 22, 23, 0, 1, 2).
+pub fn in_hours((from, to): (u8, u8), hour: u8) -> bool {
+    if from <= to { (from..=to).contains(&hour) } else { hour >= from || hour <= to }
+}
+
 pub fn parse_hours(s: &str) -> Option<(u8, u8)> {
     let (a, b) = s.split_once('-')?;
     let (a, b): (u8, u8) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
