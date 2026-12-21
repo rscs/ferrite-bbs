@@ -642,9 +642,15 @@ impl<'a> Session<'a> {
             "ST" => MessageType::Traffic,
             _ => MessageType::Personal,
         };
-        let Some(args) = SendArgs::parse(rest) else {
+        let Some(mut args) = SendArgs::parse(rest) else {
             return t.write_text("Usage: SP call[@bbs] [< from] [$bid]\n").await;
         };
+        // Naming yourself is allowed: the RRI/DTN batch format puts the
+        // station of origin there (`ST 75025@NTSTX < Q1ABC`), normally the
+        // operator's own call.
+        if args.from.as_deref().is_some_and(|f| self.is_me(f)) {
+            args.from = None;
+        }
         if args.from.is_some() && !(self.user.is_sysop() || self.user.has_role("bbs")) {
             return t.write_text("Only the sysop can send as someone else.\n").await;
         }
@@ -746,6 +752,20 @@ impl<'a> Session<'a> {
 
     fn sender_address(&self) -> String {
         self.cx.sender_address(&self.user.login)
+    }
+
+    /// Whether `who` (a call, with or without SSID or `@bbs`) is this user.
+    fn is_me(&self, who: &str) -> bool {
+        let base = |s: &str| -> String {
+            let s = s.split('@').next().unwrap_or(s);
+            s.parse::<Callsign>()
+                .map(|c| c.without_ssid().to_string())
+                .unwrap_or_else(|_| s.to_string())
+                .to_ascii_uppercase()
+        };
+        let who = base(who);
+        who == base(&self.user.login)
+            || self.user.callsign.as_deref().is_some_and(|c| base(c) == who)
     }
 
     // ---- killing ----

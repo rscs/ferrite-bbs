@@ -290,3 +290,57 @@ async fn nodes_command() {
     assert!(out.contains("1 node. NODES <alias>"), "{out}");
     assert!(out.contains("No nodes match ZZZ."), "{out}");
 }
+
+/// The RRI/DTN batch format, pasted at the prompt by an ordinary user: each
+/// message is `ST zip@NTSst < station of origin`, the town line as the
+/// subject, the radiogram, and /EX. The station of origin is the operator.
+#[tokio::test]
+async fn an_rri_batch_pasted_at_the_prompt() {
+    let (cx, store) = context(vec![]);
+    let (_, out) = session(
+        &cx,
+        &[
+            "q3def",
+            "secret-3",
+            "ST 52548@NTSIA < Q3DEF",
+            "P CHILLICOTHE Q4GHI",
+            "",
+            "100 P Q3DEF 14 PLANO TX FEB 14",
+            "PAT EXAMPLE Q4GHI",
+            "CHILLICOTHE IA 52548",
+            "BT",
+            "NEED EXTENDED NET SUPPORT X",
+            "PLEASE ADVISE SCHEDULE 73",
+            "BT",
+            "PAT Q3DEF",
+            "",
+            "/EX",
+            "ST 54457 @ NTSWI < Q3DEF-5",
+            "P NEKOOSA Q5JKL",
+            "",
+            "101 P Q3DEF 14 PLANO TX FEB 14",
+            "BT",
+            "SECOND MESSAGE",
+            "BT",
+            "",
+            "/EX",
+            "ST 10001@NTSNY < Q5JKL",
+            "B",
+        ],
+    )
+    .await;
+    assert_eq!(out.matches("Message queued").count(), 2, "{out}");
+    assert!(
+        out.contains("Only the sysop can send as someone else."),
+        "another call still isn't allowed:\n{out}"
+    );
+    let kinds: Vec<(Option<char>, Option<String>)> = store
+        .call(|s| s.corpus().map(|c| c.into_iter().map(|m| (m.kind, m.to_addr)).collect()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        kinds,
+        [(Some('T'), Some("52548@ntsia".into())), (Some('T'), Some("54457@ntswi".into()))]
+    );
+}
