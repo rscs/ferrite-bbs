@@ -166,8 +166,17 @@ enum ForwardCommand {
     Kick { partner: Option<String> },
     /// Put a message back in a queue to be tried again: an SMTP delivery
     /// whose outcome is unknown (the log names it), or one that was rejected.
+    ///
+    /// By default only deliveries whose outcome is unknown go back (or the
+    /// message's only delivery). Each delivery is listed with its state.
     Requeue {
         message_id: i64,
+        /// Only the delivery to this address.
+        #[arg(long, conflicts_with = "all")]
+        to: Option<String>,
+        /// Every delivery that isn't sent or held.
+        #[arg(long)]
+        all: bool,
         /// The queue: a partner's call, or SMTP for internet mail.
         #[arg(long, default_value = "SMTP")]
         queue: String,
@@ -241,8 +250,16 @@ fn main() -> ExitCode {
         Command::Forward { command: ForwardCommand::Kick { partner }, socket } => {
             control(config_path, socket, Request::ForwardKick { partner })
         }
-        Command::Forward { command: ForwardCommand::Requeue { message_id, queue, db }, .. } => {
-            requeue(&config_path, db, message_id, &queue)
+        Command::Forward {
+            command: ForwardCommand::Requeue { message_id, to, all, queue, db },
+            ..
+        } => {
+            let which = match (&to, all) {
+                (Some(a), _) => ferrite_store::Requeue::To(a),
+                (None, true) => ferrite_store::Requeue::All,
+                (None, false) => ferrite_store::Requeue::Uncertain,
+            };
+            requeue(&config_path, db, message_id, &queue, which)
         }
         Command::Reload { socket } => control(config_path, socket, Request::Reload),
         Command::Nodes { command: NodesCommand::Broadcast, socket } => {
@@ -422,11 +439,14 @@ fn status(config_path: PathBuf, socket: Option<PathBuf>, json: bool) -> anyhow::
     }
 }
 
+/// `forward requeue`: puts the chosen deliveries back, and says what became
+/// of each (F102), with the reason when nothing could be (F103).
 fn requeue(
     config_path: &std::path::Path,
     db: Option<PathBuf>,
     message_id: i64,
     queue: &str,
+    which: ferrite_store::Requeue<'_>,
 ) -> anyhow::Result<ExitCode> {
     let db = match db {
         Some(d) => d,
@@ -434,13 +454,40 @@ fn requeue(
     };
     let mut store = ferrite_store::Store::open(&db)?;
     let queue = queue.to_ascii_uppercase();
-    if store.transaction(|tx| tx.requeue(message_id, &queue))? {
-        println!("message {message_id} is queued for {queue} again");
-        Ok(ExitCode::SUCCESS)
-    } else {
+    let report = store.transaction(|tx| tx.requeue_deliveries(message_id, &queue, which))?;
+    if report.is_empty() {
         eprintln!("message {message_id} isn't in the {queue} queue");
-        Ok(ExitCode::FAILURE)
+        return Ok(ExitCode::FAILURE);
     }
+    let why = |was: &str| match was {
+        "sent" => "sent: already delivered, so not sent again",
+        "held" => "held: it waits for a hold to be released (see the hold queue)",
+        "pending" => "pending: already waiting to go",
+        "offered" => "offered: outcome unknown; not chosen (use --to or --all)",
+        _ => "not chosen (use --to or --all)",
+    };
+    let put_back = report.iter().filter(|r| r.requeued).count();
+    let mut lines = Vec::new();
+    for r in &report {
+        let what =
+            if r.requeued { format!("{} -> pending", r.was) } else { why(&r.was).to_string() };
+        lines.push(format!(
+            "  {}: {what}",
+            if r.address.is_empty() { "(no address)" } else { &r.address }
+        ));
+    }
+    if put_back == 0 {
+        eprintln!("message {message_id}: nothing put back in the {queue} queue");
+        for l in &lines {
+            eprintln!("{l}");
+        }
+        return Ok(ExitCode::FAILURE);
+    }
+    println!("message {message_id}: {put_back} put back in the {queue} queue");
+    for l in &lines {
+        println!("{l}");
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn user(
@@ -725,7 +772,13 @@ fn print_status(r: &StatusReport) {
     if r.partners.is_empty() {
         println!("partners   none");
     } else {
-        println!("partners");
+        match (&r.partners_error, r.partners_refreshed_at) {
+            (Some(e), Some(t)) => {
+                println!("partners   (queue counts as of {t}; reading them fails: {e})")
+            }
+            (Some(e), None) => println!("partners   (queue counts unknown: {e})"),
+            _ => println!("partners"),
+        }
         for p in &r.partners {
             let last = match (&p.last_session, &p.last_result) {
                 (Some(t), Some(res)) => format!("last {t}: {res}"),

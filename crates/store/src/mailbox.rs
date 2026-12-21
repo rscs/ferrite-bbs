@@ -175,6 +175,27 @@ pub struct QueuedMessage {
     pub raw: Vec<u8>,
 }
 
+/// Which of a message's deliveries [`Tx::requeue_deliveries`] puts back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Requeue<'a> {
+    /// Those whose outcome is unknown (`offered`); or, if there are none and
+    /// the message has a single delivery, that one.
+    Uncertain,
+    /// The one to this address.
+    To(&'a str),
+    /// Every one that isn't sent or held.
+    All,
+}
+
+/// One of a message's deliveries in a requeue: where it goes, the state it
+/// was in, and whether it was put back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Requeued {
+    pub address: String,
+    pub was: String,
+    pub requeued: bool,
+}
+
 /// One delivery in the forward queue, without its message: what a worker
 /// pages through before loading each message it will actually send (F97).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -429,6 +450,19 @@ impl Store {
              ORDER BY partner, recipient",
         )?;
         let rows = stmt.query_map([message_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Deliveries whose outcome is unknown (`offered`), as (message id,
+    /// address): one line each for the operator, by recipient (F102).
+    pub fn forward_uncertain(&self, partner: &str) -> Result<Vec<(i64, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT q.message_id, COALESCE(NULLIF(q.recipient, ''), m.to_addr, '')
+             FROM forward_queue q JOIN messages m ON m.id = q.message_id
+             WHERE q.partner = ?1 AND q.state = 'offered'
+             ORDER BY q.message_id, q.recipient",
+        )?;
+        let rows = stmt.query_map([partner], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -866,10 +900,55 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Puts a message back in a partner's queue to be tried again (after a
-    /// delivery whose outcome is uncertain, or a rejection). Deliveries
-    /// already sent, or waiting for a hold, are left alone. False if nothing
-    /// for that partner could be.
+    /// Puts chosen deliveries of a message back in a partner's queue, and
+    /// reports every delivery it has there: address, prior state, and
+    /// whether it was put back. Sent and held deliveries are never put back
+    /// (F102, F103). An empty report: the message isn't in that queue.
+    pub fn requeue_deliveries(
+        &self,
+        message_id: i64,
+        partner: &str,
+        which: Requeue<'_>,
+    ) -> Result<Vec<Requeued>> {
+        let rows: Vec<(String, String, String)> = {
+            let mut stmt = self.tx.prepare(
+                "SELECT q.recipient, COALESCE(NULLIF(q.recipient, ''), m.to_addr, ''), q.state
+                 FROM forward_queue q JOIN messages m ON m.id = q.message_id
+                 WHERE q.message_id = ?1 AND q.partner = ?2 ORDER BY q.recipient",
+            )?;
+            let rows = stmt.query_map(params![message_id, partner], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let retryable = |state: &str| matches!(state, "offered" | "rejected" | "deferred");
+        let uncertain = rows.iter().filter(|(_, _, s)| s == "offered").count();
+        let single = rows.len() == 1;
+        let chosen = |address: &str, state: &str| match which {
+            Requeue::Uncertain if uncertain > 0 => state == "offered",
+            Requeue::Uncertain => single,
+            Requeue::To(a) => address.eq_ignore_ascii_case(a.trim()),
+            Requeue::All => true,
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for (recipient, address, state) in rows {
+            let requeued = retryable(&state) && chosen(&address, &state);
+            if requeued {
+                self.tx.execute(
+                    "UPDATE forward_queue SET state = 'pending', next_attempt_at = NULL,
+                            updated_at = CAST(strftime('%s', 'now') AS INTEGER)
+                     WHERE message_id = ?1 AND partner = ?2 AND recipient = ?3",
+                    params![message_id, partner, recipient],
+                )?;
+            }
+            out.push(Requeued { address, was: state, requeued });
+        }
+        Ok(out)
+    }
+
+    /// Puts every delivery of a message to a partner back in the queue that
+    /// isn't sent or held. False if none could be. (See
+    /// [`requeue_deliveries`](Self::requeue_deliveries) to choose.)
     pub fn requeue(&self, message_id: i64, partner: &str) -> Result<bool> {
         Ok(self.tx.execute(
             "UPDATE forward_queue SET state = 'pending', next_attempt_at = NULL,

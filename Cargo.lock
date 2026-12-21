@@ -700,6 +700,7 @@ name = "ferrite-aprs"
 version = "0.1.0"
 dependencies = [
  "ferrite-config",
+ "ferrite-core",
  "serde",
  "tempfile",
  "tokio",

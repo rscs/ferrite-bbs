@@ -83,7 +83,7 @@ pub fn key_add(db: &Path, call: &str, key: &str) -> anyhow::Result<()> {
 
 pub fn key_list(db: &Path, call: &str) -> anyhow::Result<()> {
     let login = login(call)?;
-    let store = Store::open(db)?;
+    let store = Store::open_existing(db)?;
     let Some(user) = store.user_by_login(&login)? else { bail!("no such user {login}") };
     let keys = store.ssh_keys(user.id)?;
     if keys.is_empty() {
@@ -119,8 +119,10 @@ pub fn key_remove(db: &Path, call: &str, key: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Lists accounts. The database must exist: it's opened read-only, so a
+/// mistyped path is an error, not a new empty station (F104).
 pub fn list(db: &Path) -> anyhow::Result<()> {
-    let store = Store::open(db)?;
+    let store = Store::open_existing(db)?;
     println!("{:<10} {:<24} {:<9} name / home BBS", "login", "roles", "password");
     for u in store.users()? {
         println!(

@@ -114,8 +114,9 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
 pub async fn run(cfg: Config, call: String, passcode: i32, mut stop: watch::Receiver<bool>) {
     let Some(server) = cfg.server.clone() else { return };
     let mut backoff = Duration::from_secs(5);
+    let mut log = PacketLog::new(cfg.log.clone(), cfg.log_max_bytes);
     loop {
-        let session = connect_and_serve(&cfg, &server, &call, passcode, stop.clone());
+        let session = connect_and_serve(&cfg, &server, &call, passcode, stop.clone(), &mut log);
         tokio::select! {
             result = session => match result {
                 Ok(()) => tracing::info!(%server, "aprs-is: connection closed"),
@@ -137,6 +138,7 @@ async fn connect_and_serve(
     call: &str,
     passcode: i32,
     mut stop: watch::Receiver<bool>,
+    log: &mut PacketLog,
 ) -> std::io::Result<()> {
     let stream =
         tokio::time::timeout(Duration::from_secs(30), TcpStream::connect(server)).await.map_err(
@@ -187,7 +189,7 @@ async fn connect_and_serve(
                         None => {}
                     }
                 } else if !text.is_empty() {
-                    log_packet(cfg, &text).await;
+                    log.write(&text).await;
                 }
             }
             () = tokio::time::sleep_until(next_beacon), if wants_beacons && verified => {
@@ -219,22 +221,122 @@ fn logresp(comment: &str, call: &str) -> Option<bool> {
     }
 }
 
-/// Appends a packet to the log, rotating to `<log>.1` past the size limit.
-async fn log_packet(cfg: &Config, text: &str) {
-    let Some(path) = &cfg.log else { return };
-    if let Ok(meta) = tokio::fs::metadata(path).await
-        && meta.len() > cfg.log_max_bytes
-    {
-        let mut old = path.clone().into_os_string();
-        old.push(".1");
-        let _ = tokio::fs::rename(path, &old).await;
+/// The packet log: appends, rotating to `<log>.1` past the size limit. A
+/// failure is reported (operation and path, never the packet), at most
+/// every ten minutes while it lasts, and its end is reported with how many
+/// packets went unlogged. Reception goes on regardless (F106).
+#[derive(Debug)]
+pub struct PacketLog {
+    path: Option<std::path::PathBuf>,
+    max_bytes: u64,
+    trouble: ferrite_core::trouble::Trouble,
+    /// Rotation failing doesn't lose packets (the log just grows), so it's
+    /// reported apart from writing.
+    rotation: ferrite_core::trouble::Trouble,
+    /// Packets that couldn't be logged, since the start.
+    pub dropped: u64,
+    dropped_now: u64,
+}
+
+impl PacketLog {
+    pub fn new(path: Option<std::path::PathBuf>, max_bytes: u64) -> Self {
+        Self {
+            path,
+            max_bytes,
+            trouble: ferrite_core::trouble::Trouble::new(Duration::from_secs(600)),
+            rotation: ferrite_core::trouble::Trouble::new(Duration::from_secs(600)),
+            dropped: 0,
+            dropped_now: 0,
+        }
     }
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if let Ok(mut f) = tokio::fs::OpenOptions::new().create(true).append(true).open(path).await {
-        let _ = f.write_all(format!("{stamp} {text}\n").as_bytes()).await;
+
+    /// Whether writing to the log is failing now.
+    pub fn failing(&self) -> bool {
+        self.trouble.failing()
+    }
+
+    /// Logs a packet heard.
+    pub async fn write(&mut self, text: &str) {
+        let Some(path) = self.path.clone() else { return };
+        let now = std::time::Instant::now();
+        match self.rotate(&path).await {
+            Ok(()) => {
+                if let ferrite_core::trouble::Say::Recovered { after } = self.rotation.ok(now) {
+                    tracing::info!(path = %path.display(), after = ?after, "aprs-is: the packet log rotates again");
+                }
+            }
+            Err(e) => {
+                if let ferrite_core::trouble::Say::Failing { since, repeats } =
+                    self.rotation.failed(now)
+                {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %e,
+                        failing_for = ?since,
+                        repeats,
+                        "aprs-is: the packet log can't be rotated; it keeps growing"
+                    );
+                }
+            }
+        }
+        match self.append(&path, text).await {
+            Ok(()) => {
+                if let ferrite_core::trouble::Say::Recovered { after } = self.trouble.ok(now) {
+                    tracing::info!(
+                        path = %path.display(),
+                        unlogged = std::mem::take(&mut self.dropped_now),
+                        after = ?after,
+                        "aprs-is: the packet log works again"
+                    );
+                }
+            }
+            Err((op, e)) => {
+                self.dropped += 1;
+                self.dropped_now += 1;
+                if let ferrite_core::trouble::Say::Failing { since, repeats } =
+                    self.trouble.failed(now)
+                {
+                    tracing::warn!(
+                        path = %path.display(),
+                        operation = op,
+                        error = %e,
+                        failing_for = ?since,
+                        repeats,
+                        "aprs-is: packets aren't being logged"
+                    );
+                }
+            }
+        }
+    }
+
+    async fn append(
+        &self,
+        path: &std::path::Path,
+        text: &str,
+    ) -> Result<(), (&'static str, std::io::Error)> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut f = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .await
+            .map_err(|e| ("opening", e))?;
+        f.write_all(format!("{stamp} {text}\n").as_bytes()).await.map_err(|e| ("writing", e))
+    }
+
+    /// Moves the log to `<log>.1` once it's past the size limit.
+    async fn rotate(&self, path: &std::path::Path) -> std::io::Result<()> {
+        match tokio::fs::metadata(path).await {
+            Ok(meta) if meta.len() > self.max_bytes => {
+                let mut old = path.to_path_buf().into_os_string();
+                old.push(".1");
+                tokio::fs::rename(path, &old).await
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -255,6 +357,32 @@ mod tests {
         assert_eq!(format_position(91.0, 0.0, 0), None);
         // Rounding up to 60 minutes carries into the degrees.
         assert_eq!(format_position(40.99999, 0.0, 0).unwrap().0, "4100.00N");
+    }
+
+    /// F106: a log that can't be written counts what it loses and works again
+    /// once it can; one that can't rotate keeps every packet.
+    #[tokio::test]
+    async fn the_packet_log_reports_and_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join("aprs.log");
+        let mut log = PacketLog::new(Some(path.clone()), 64);
+        log.write("Q2XYZ>APRS:>one").await;
+        log.write("Q2XYZ>APRS:>two").await;
+        assert_eq!(log.dropped, 2, "no directory yet");
+        assert!(log.failing());
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        log.write("Q2XYZ>APRS:>three").await;
+        assert!(!log.failing(), "works again");
+        assert!(std::fs::read_to_string(&path).unwrap().contains(">three"));
+
+        // The rotated name is taken by a directory: rotation fails, logging
+        // goes on.
+        std::fs::create_dir(dir.path().join("sub").join("aprs.log.1")).unwrap();
+        for i in 0..5 {
+            log.write(&format!("Q2XYZ>APRS:>more {i} and some length to pass the limit")).await;
+        }
+        assert_eq!(log.dropped, 2, "nothing lost to a failed rotation");
+        assert!(std::fs::read_to_string(&path).unwrap().contains(">more 4"));
     }
 
     #[test]

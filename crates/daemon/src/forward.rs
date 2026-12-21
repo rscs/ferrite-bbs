@@ -61,9 +61,30 @@ pub async fn scheduler(
     let Scheduler { fwd, node, logins, interval, registry, isolated } = sched;
     // A short delay first, so startup finishes before the first call.
     let mut next = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut trouble = ferrite_core::trouble::Trouble::new(Duration::from_secs(600));
     loop {
         let partners = fwd.routes.get().partner.clone();
-        publish(&fwd.store, &partners, &registry).await;
+        let refreshed = publish(&fwd.store, &partners, &registry).await;
+        let now = std::time::Instant::now();
+        match &refreshed {
+            Ok(()) => {
+                if let ferrite_core::trouble::Say::Recovered { after } = trouble.ok(now) {
+                    tracing::info!(after = ?after, "forwarding: queue counts can be read again");
+                }
+            }
+            Err(e) => {
+                if let ferrite_core::trouble::Say::Failing { since, repeats } = trouble.failed(now)
+                {
+                    tracing::warn!(
+                        error = %e,
+                        failing_for = ?since,
+                        repeats,
+                        "forwarding: queue counts couldn't be read; status shows old ones"
+                    );
+                }
+            }
+        }
+        registry.partners_refreshed(refreshed);
         // A kick calls now, ignoring hours and an empty queue: it's also how to
         // collect mail waiting at the partner.
         let kick = tokio::select! {
@@ -113,10 +134,19 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
 }
 
 /// Updates each partner's queue depth in the registry, for `status`, and
-/// drops partners the rules no longer name (F63).
-async fn publish(store: &StoreHandle, partners: &[Partner], registry: &crate::registry::Registry) {
+/// drops partners the rules no longer name (F63). `Err` if the counts
+/// couldn't be read: status then keeps the old ones, marked stale (F105).
+async fn publish(
+    store: &StoreHandle,
+    partners: &[Partner],
+    registry: &crate::registry::Registry,
+) -> Result<(), String> {
     registry.reconcile_partners(partners);
-    let Ok(Ok(counts)) = store.call(|s| s.forward_counts()).await else { return };
+    let counts = match store.call(|s| s.forward_counts()).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => return Err(format!("reading queue counts: {e}")),
+        Err(_) => return Err("the store isn't running".into()),
+    };
     for p in partners {
         let call = p.call.to_uppercase();
         let queued = counts.iter().find(|(c, _)| *c == call).map_or(0, |(_, n)| *n);
@@ -126,6 +156,7 @@ async fn publish(store: &StoreHandle, partners: &[Partner], registry: &crate::re
             info.connect = connect.clone();
         });
     }
+    Ok(())
 }
 
 /// One forwarding session with `p`, by NET/ROM or telnet.

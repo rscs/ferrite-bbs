@@ -64,6 +64,12 @@ pub struct StatusReport {
     /// Forwarding partners.
     #[serde(default)]
     pub partners: Vec<PartnerInfo>,
+    /// When the partners' queue counts were last read.
+    #[serde(default)]
+    pub partners_refreshed_at: Option<jiff::Timestamp>,
+    /// Why the last read failed, if it did: the counts shown are older.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partners_error: Option<String>,
     /// Connections in progress.
     pub sessions: Vec<SessionInfo>,
 }
@@ -136,6 +142,9 @@ pub struct Registry {
     routes: RwLock<Option<ferrite_core::Live<ferrite_routing::Routes>>>,
     /// The store, whose worker must be running to be ready (F85).
     store: RwLock<Option<ferrite_store::StoreHandle>>,
+    /// The last partner count refresh: when it last worked, and the error
+    /// if the latest failed (F105).
+    partners_refresh: RwLock<(Option<jiff::Timestamp>, Option<String>)>,
     listeners: RwLock<Vec<ListenerInfo>>,
     sessions: RwLock<std::collections::BTreeMap<u64, SessionInfo>>,
     next_session: std::sync::atomic::AtomicU64,
@@ -157,6 +166,7 @@ impl Registry {
             started_all: std::sync::atomic::AtomicBool::new(false),
             routes: RwLock::new(None),
             store: RwLock::new(None),
+            partners_refresh: RwLock::new((None, None)),
             listeners: RwLock::new(Vec::new()),
             sessions: RwLock::new(std::collections::BTreeMap::new()),
             next_session: std::sync::atomic::AtomicU64::new(1),
@@ -248,6 +258,15 @@ impl Registry {
                 connect: p.connect.clone().unwrap_or_default(),
                 ..Default::default()
             });
+        }
+    }
+
+    /// Records how the latest partner count refresh went.
+    pub fn partners_refreshed(&self, result: Result<(), String>) {
+        let mut r = self.partners_refresh.write().unwrap_or_else(|e| e.into_inner());
+        match result {
+            Ok(()) => *r = (Some(jiff::Timestamp::now()), None),
+            Err(e) => r.1 = Some(e),
         }
     }
 
@@ -347,6 +366,17 @@ impl Registry {
                 .values()
                 .cloned()
                 .collect(),
+            partners_refreshed_at: self
+                .partners_refresh
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .0,
+            partners_error: self
+                .partners_refresh
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .1
+                .clone(),
             sessions: self
                 .sessions
                 .read()

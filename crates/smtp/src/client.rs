@@ -63,8 +63,15 @@ pub enum Attempt {
 
 impl Client {
     /// Runs one pass over the queue: every message whose retry time has come.
-    /// Returns how many were attempted.
+    /// Returns how many were attempted (0 if the queue couldn't be read; see
+    /// [`poll`](Self::poll) to tell the two apart).
     pub async fn run_once(&self) -> usize {
+        self.poll().await.unwrap_or(0)
+    }
+
+    /// One pass, saying whether it could read the queue at all: `Ok(0)` is an
+    /// empty queue, `Err` a store that didn't answer (F105).
+    pub async fn poll(&self) -> Result<usize, String> {
         let now = jiff::Timestamp::now().as_second();
         // First, try again to record outcomes that didn't stick, with the
         // retry time each had (F08b).
@@ -80,7 +87,8 @@ impl Client {
         // (F97).
         let keys = match self.store.call(move |s| s.queue_keys(SMTP_QUEUE, Some(now), 100)).await {
             Ok(Ok(k)) => k,
-            _ => return 0,
+            Ok(Err(e)) => return Err(format!("reading the queue: {e}")),
+            Err(_) => return Err("the store isn't running".into()),
         };
         let mut attempted = 0;
         for key in keys {
@@ -93,7 +101,7 @@ impl Client {
                     tracing::warn!(error = %e, "smtp: couldn't claim a delivery; not sent");
                     continue;
                 }
-                Err(_) => return attempted,
+                Err(_) => return Err("the store stopped during a pass".into()),
             };
             // One delivery per recipient: `""` is the message's own To. The
             // claim made it durably in flight (`offered`): if the outcome
@@ -134,25 +142,26 @@ impl Client {
                 self.lock_unrecorded().insert(key, (state, next));
             }
         }
-        attempted
+        Ok(attempted)
     }
 
     fn lock_unrecorded(&self) -> std::sync::MutexGuard<'_, Unrecorded> {
         self.unrecorded.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Deliveries whose outcome is unknown: left `offered` by a stop or a
-    /// database failure mid-delivery. They aren't retried on their own, since
-    /// the far end may have them; a sysop requeues each with
-    /// `ferrite-bbs forward requeue ID` if it should go again.
-    pub async fn uncertain(&self) -> Vec<i64> {
-        match self.store.call(|s| s.forward_in_state(SMTP_QUEUE, "offered")).await {
-            Ok(Ok(ids)) => ids,
-            _ => Vec::new(),
+    /// Deliveries whose outcome is unknown, as (message id, address): left
+    /// `offered` by a stop or a database failure mid-delivery. They aren't
+    /// retried on their own, since the far end may have them; a sysop
+    /// requeues each with `ferrite-bbs forward requeue ID --to ADDRESS` if it
+    /// should go again (F102). `Err` if the store couldn't say (F105).
+    pub async fn uncertain(&self) -> Result<Vec<(i64, String)>, String> {
+        match self.store.call(|s| s.forward_uncertain(SMTP_QUEUE)).await {
+            Ok(Ok(found)) => Ok(found),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("the store isn't running".into()),
         }
     }
 
-    /// Records a delivery outcome. False if the store didn't take it.
     /// Records an attempt's outcome, only over the claim it came from. If the
     /// delivery was changed meanwhile (a sysop requeued it, say), that change
     /// stands and the outcome is dropped with a warning (F98).
@@ -184,15 +193,44 @@ impl Client {
 
     /// Runs passes every `every` until `stop` turns true.
     pub async fn run(self, every: Duration, mut stop: tokio::sync::watch::Receiver<bool>) {
-        for id in self.uncertain().await {
-            tracing::error!(
-                message = id,
-                "smtp: delivery outcome unknown (stopped mid-delivery?); not resent. \
-                 To send it again: ferrite-bbs forward requeue {id}"
-            );
+        match self.uncertain().await {
+            Ok(found) => {
+                for (id, to) in found {
+                    tracing::error!(
+                        message = id,
+                        %to,
+                        "smtp: delivery outcome unknown (stopped mid-delivery?); not resent. \
+                         To send it again: ferrite-bbs forward requeue {id} --to {to}"
+                    );
+                }
+            }
+            Err(e) => tracing::error!(
+                error = %e,
+                "smtp: couldn't check for deliveries whose outcome is unknown"
+            ),
         }
+        let mut trouble = ferrite_core::trouble::Trouble::new(Duration::from_secs(600));
         loop {
-            self.run_once().await;
+            let now = std::time::Instant::now();
+            match self.poll().await {
+                Ok(_) => {
+                    if let ferrite_core::trouble::Say::Recovered { after } = trouble.ok(now) {
+                        tracing::info!(after = ?after, "smtp: the outbound queue can be read again");
+                    }
+                }
+                Err(e) => {
+                    if let ferrite_core::trouble::Say::Failing { since, repeats } =
+                        trouble.failed(now)
+                    {
+                        tracing::warn!(
+                            error = %e,
+                            failing_for = ?since,
+                            repeats,
+                            "smtp: outbound mail isn't being sent: the queue can't be read"
+                        );
+                    }
+                }
+            }
             tokio::select! {
                 () = tokio::time::sleep(every) => {}
                 _ = stop.wait_for(|s| *s) => return,

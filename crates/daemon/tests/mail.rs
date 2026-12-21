@@ -391,7 +391,7 @@ async fn an_unrecorded_delivery_survives_a_restart() {
 
     // Restart: a fresh client.
     let after = client();
-    assert_eq!(after.uncertain().await, [id]);
+    assert_eq!(after.uncertain().await.unwrap(), [(id, "pat@elsewhere.example.org".to_string())]);
     assert_eq!(after.run_once().await, 0, "not sent again");
     assert_eq!(delivered().await, 1);
 

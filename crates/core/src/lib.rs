@@ -8,6 +8,7 @@ pub mod base64;
 pub mod callsign;
 pub mod live;
 pub mod message;
+pub mod trouble;
 
 pub use address::{Address, AddressError, Classified, Classifier, Rule};
 pub use callsign::{Callsign, CallsignError};

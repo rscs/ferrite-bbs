@@ -15,7 +15,9 @@ mod mailbox;
 mod schema;
 
 pub use handle::{StoreGone, StoreHandle};
-pub use mailbox::{AreaPage, AreaSummary, ListEntry, QueueKey, QueuedMessage, Refiled, User};
+pub use mailbox::{
+    AreaPage, AreaSummary, ListEntry, QueueKey, QueuedMessage, Refiled, Requeue, Requeued, User,
+};
 
 use std::path::Path;
 
