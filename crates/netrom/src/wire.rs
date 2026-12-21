@@ -36,6 +36,20 @@ fn addr(b: &[u8]) -> Option<Address> {
     Address::decode(b).ok().map(|(a, _, _)| a)
 }
 
+/// A NODES poll: signature 0xFE and the sender's alias, with no entries. It
+/// asks neighbors to send their NODES broadcast now. Observed from a JNOS
+/// neighbor at startup and every 12 minutes; JNOS answers within 60 ms.
+pub fn nodes_poll(b: &[u8]) -> Option<String> {
+    (b.len() >= 7 && b[0] == 0xfe).then(|| alias_from(&b[1..7]))
+}
+
+/// Encodes a NODES poll from the node with `alias`.
+pub fn encode_nodes_poll(alias: &str) -> Vec<u8> {
+    let mut out = vec![0xfe];
+    out.extend_from_slice(&alias_bytes(alias));
+    out
+}
+
 impl Nodes {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = vec![0xff];
@@ -216,6 +230,11 @@ mod tests {
         assert_eq!(b.len(), 7 + 2 * 21);
         assert_eq!(Nodes::decode(&b).unwrap(), n);
         assert_eq!(Nodes::decode(&[0x00; 7]), None, "no 0xFF signature");
+        let poll = encode_nodes_poll("qnode");
+        assert_eq!(poll, b"\xfeQNODE ");
+        assert_eq!(nodes_poll(&poll).as_deref(), Some("QNODE"));
+        assert_eq!(Nodes::decode(&poll), None, "a poll isn't a broadcast");
+        assert_eq!(nodes_poll(&n.encode()), None);
     }
 
     #[test]

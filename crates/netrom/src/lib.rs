@@ -5,4 +5,4 @@ pub mod node;
 pub mod wire;
 
 pub use node::{Circuit, Destination, Node, Out, Params, Route};
-pub use wire::{Nodes, NodesEntry, Opcode, Packet};
+pub use wire::{Nodes, NodesEntry, Opcode, Packet, encode_nodes_poll, nodes_poll};

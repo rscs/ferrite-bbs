@@ -61,7 +61,11 @@ fn real_capture_decodes_and_reencodes_exactly() {
         let is_nodes = frame.dest.call() == "NODES"
             && frame.pid == Some(PID_NETROM)
             && matches!(frame.control, Control::U { kind: Unnumbered::Ui, .. });
-        if is_nodes {
+        if is_nodes && let Some(alias) = ferrite_netrom::nodes_poll(&frame.info) {
+            assert_eq!(frame.info.len(), 7, "record {i}: a poll is the signature and alias only");
+            assert_eq!(ferrite_netrom::encode_nodes_poll(&alias), frame.info, "record {i}: poll");
+            *kinds.entry(format!("NODES polls from {}", frame.source)).or_default() += 1;
+        } else if is_nodes {
             let n = Nodes::decode(&frame.info)
                 .unwrap_or_else(|| panic!("record {i}: NODES didn't parse"));
             // Semantically lossless always. Byte-exact only when the sender

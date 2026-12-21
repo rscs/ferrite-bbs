@@ -151,6 +151,8 @@ struct Driver {
     fwd: Arc<Forwarder>,
     registry: Arc<crate::registry::Registry>,
     port_names: Vec<String>,
+    /// When a NODES poll was last answered, to answer at most once a minute.
+    poll_answered: Option<tokio::time::Instant>,
 }
 
 /// Starts the node if `[netrom] call` and at least one `[[axip]]` port are set.
@@ -194,6 +196,7 @@ pub async fn start(
         fwd,
         registry: registry.clone(),
         port_names: Vec::new(),
+        poll_answered: None,
     };
     for p in ports {
         let Some(neighbor) = Address::parse(&p.neighbor) else {
@@ -379,6 +382,11 @@ impl Driver {
             self.node.add_neighbor(&n, &alias);
         }
         self.publish();
+        self.send_nodes().await;
+    }
+
+    /// Sends the NODES broadcast to every neighbor, without aging the table.
+    async fn send_nodes(&mut self) {
         for info in self.node.nodes_broadcast() {
             let frame = Frame {
                 dest: Address::parse("NODES").expect("literal"),
@@ -400,6 +408,20 @@ impl Driver {
             && f.pid == Some(PID_NETROM)
             && matches!(f.control, Control::U { kind: Unnumbered::Ui, .. })
         {
+            if let Some(alias) = ferrite_netrom::nodes_poll(&f.info) {
+                // A neighbor asks for our routes now (JNOS does this). Answer
+                // only neighbors we're configured for, and at most once a
+                // minute, so a misbehaving peer can't make us flood the link.
+                let known = self.neighbors.iter().any(|(n, _)| *n == f.source);
+                let recent =
+                    self.poll_answered.is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+                tracing::debug!(from = %f.source, %alias, known, recent, "netrom: NODES poll");
+                if known && !recent {
+                    self.poll_answered = Some(tokio::time::Instant::now());
+                    self.send_nodes().await;
+                }
+                return;
+            }
             if let Some(nodes) = Nodes::decode(&f.info) {
                 tracing::debug!(from = %f.source, entries = nodes.entries.len(), "netrom: NODES received");
                 self.port_of.entry(f.source.clone()).or_insert(port);
