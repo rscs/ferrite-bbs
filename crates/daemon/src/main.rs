@@ -474,25 +474,82 @@ fn route(config_path: &std::path::Path, command: RouteCommand) -> anyhow::Result
     Ok(ExitCode::SUCCESS)
 }
 
+/// Imports a JNOS directory: a dry run by default, or into a new database
+/// at `db`. That's built beside it under a temporary name and appears at
+/// `db` only once the import has passed its check, never over an existing
+/// file. A failed run leaves nothing behind, so it can simply be run again
+/// (F46).
 fn import_jnos(dir: PathBuf, db: Option<PathBuf>, unread: bool) -> anyhow::Result<ExitCode> {
-    let scratch;
-    let path = match &db {
-        Some(p) if p.exists() => anyhow::bail!("{} already exists; choose a new file", p.display()),
-        Some(p) => p.clone(),
-        None => {
-            scratch = tempfile::tempdir()?;
-            scratch.path().join("dry-run.db")
+    let opts = ferrite_import::Options { mark_all_read: !unread, ..Default::default() };
+    let Some(dest) = db else {
+        let scratch = tempfile::tempdir()?;
+        let mut store = ferrite_store::Store::open(&scratch.path().join("dry-run.db"))?;
+        let report = ferrite_import::import_jnos(&dir, &mut store, &opts)?;
+        print!("{report}");
+        println!("\ndry run: nothing kept");
+        return Ok(if report.verify_failures.is_empty() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    };
+    if dest.exists() {
+        anyhow::bail!("{} already exists; choose a new file", dest.display());
+    }
+    let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let partial = dest.with_file_name(format!(".{name}.partial-{}", std::process::id()));
+    remove_database(&partial);
+    let built = (|| -> anyhow::Result<_> {
+        let mut store = ferrite_store::Store::open(&partial)?;
+        let report = ferrite_import::import_jnos(&dir, &mut store, &opts)?;
+        // Closing checkpoints the log into the file, which is then complete.
+        drop(store);
+        Ok(report)
+    })();
+    let report = match built {
+        Ok(r) => r,
+        Err(e) => {
+            remove_database(&partial);
+            return Err(e);
         }
     };
-    let mut store = ferrite_store::Store::open(&path)?;
-    let opts = ferrite_import::Options { mark_all_read: !unread, ..Default::default() };
-    let report = ferrite_import::import_jnos(&dir, &mut store, &opts)?;
     print!("{report}");
-    match &db {
-        Some(p) => println!("\nwritten to {}", p.display()),
-        None => println!("\ndry run: nothing kept"),
+    if !report.verify_failures.is_empty() {
+        remove_database(&partial);
+        println!("\nnot written: the check failed, so {} wasn't created", dest.display());
+        return Ok(ExitCode::FAILURE);
     }
-    Ok(if report.verify_failures.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    let sidecar = sidecar(&partial, "-wal");
+    if std::fs::metadata(&sidecar).is_ok_and(|m| m.len() > 0) {
+        remove_database(&partial);
+        anyhow::bail!(
+            "{}: the database log wasn't checkpointed; nothing written",
+            sidecar.display()
+        );
+    }
+    // A hard link makes the finished file appear at once, and fails rather
+    // than replace anything that has appeared there meanwhile.
+    let published = std::fs::hard_link(&partial, &dest);
+    remove_database(&partial);
+    if let Err(e) = published {
+        anyhow::bail!("{}: {e}; nothing written", dest.display());
+    }
+    println!("\nwritten to {}", dest.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `path` with `suffix` added to its file name, e.g. the `-wal` beside a database.
+fn sidecar(path: &std::path::Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// Removes a database file and its SQLite sidecars, if they exist.
+fn remove_database(path: &std::path::Path) {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let _ = std::fs::remove_file(sidecar(path, suffix));
+    }
 }
 
 fn print_status(r: &StatusReport) {

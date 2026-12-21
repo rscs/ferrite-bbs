@@ -1,10 +1,12 @@
 //! Importer for a JNOS installation: message areas, BID history, users, and
 //! White Pages.
 //!
+//! The store must be new: an import doesn't merge into one that has data.
 //! Everything is imported in one transaction, so a failed import leaves the store
 //! unchanged. The report lists what was imported, what was skipped and why, and
 //! the result of a byte-for-byte check: every area file is rebuilt from the store
-//! and compared with the original.
+//! and compared with the original. Bytes the importer couldn't place in a
+//! message fail the check.
 //!
 //! The importer only reads the JNOS directory. A dry run imports into a scratch
 //! database.
@@ -18,7 +20,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use ferrite_core::{Bid, Callsign};
-use ferrite_store::{AreaCount, AreaKind, Hold, NewMessage, Store, StoreError, UserRecord};
+use ferrite_store::{AreaCount, AreaKind, Hold, NewMessage, Store, StoreError, Table, UserRecord};
 
 pub use headers::{Headers, parse_date};
 
@@ -33,12 +35,17 @@ pub enum ImportError {
     Store(#[from] StoreError),
     #[error("{}: no mail directory found (looked for mail/ and spool/mail/)", .0.display())]
     NoMailDir(PathBuf),
+    /// The importer fills a new store; merging into one in use isn't
+    /// supported (F44, F45).
+    #[error("the database already has data; import into a new one")]
+    NotEmpty,
 }
 
 #[derive(Debug, Clone)]
 pub struct Options {
     /// Mark every imported message read for every imported user. JNOS's
-    /// `users.dat` has no per-area read pointers to import.
+    /// `users.dat` has no per-area read pointers to import. (The store is
+    /// new, so that's all there is.)
     pub mark_all_read: bool,
     /// Import `ftpusers` passwords, hashed with Argon2id.
     pub import_passwords: bool,
@@ -68,6 +75,8 @@ pub struct Report {
     /// Messages whose BID was already taken by different bytes. They're imported
     /// without a BID so nothing is lost; see `warnings`.
     pub bid_conflicts: usize,
+    /// Messages with no date at all (no Date, Received, or separator date):
+    /// kept out of bulletin expiry.
     pub undated: usize,
     pub history_entries: usize,
     pub users: usize,
@@ -92,11 +101,19 @@ pub struct Report {
 
 /// Imports the JNOS installation at `dir` into `store`.
 pub fn import_jnos(dir: &Path, store: &mut Store, opts: &Options) -> Result<Report, ImportError> {
+    if [Table::Messages, Table::Users, Table::Areas]
+        .into_iter()
+        .map(|t| store.count(t))
+        .sum::<Result<i64, _>>()?
+        > 0
+    {
+        return Err(ImportError::NotEmpty);
+    }
     let mut report = Report { source: dir.to_path_buf(), ..Default::default() };
     let mail_dir = find(dir, "mail").ok_or_else(|| ImportError::NoMailDir(dir.into()))?;
 
     let listed = match find(dir, "areas") {
-        Some(p) => files::parse_areas(&read_text(&p)?),
+        Some(p) => files::parse_areas(&read_noting(&p, "areas", &mut report)?),
         None => {
             report.warnings.push("no areas file; every area is imported as unlisted".into());
             Vec::new()
@@ -126,11 +143,14 @@ pub fn import_jnos(dir: &Path, store: &mut Store, opts: &Options) -> Result<Repo
     for p in &area_files {
         file_bytes.push((stem(p), std::fs::read(p).map_err(|e| io(p, e))?));
     }
-    let history = find(dir, "history").map(|p| read_text(&p)).transpose()?;
-    let users = find(dir, "users.dat").map(|p| read_text(&p)).transpose()?;
-    let ftpusers = find(dir, "ftpusers").map(|p| read_text(&p)).transpose()?;
-    let wp_users = find(dir, "wp/wpages").map(|p| read_text(&p)).transpose()?;
-    let wp_bbs = find(dir, "wp/wpagebbs").map(|p| read_text(&p)).transpose()?;
+    let mut text = |name: &str| -> Result<Option<String>, ImportError> {
+        find(dir, name).map(|p| read_noting(&p, name, &mut report)).transpose()
+    };
+    let history = text("history")?;
+    let users = text("users.dat")?;
+    let ftpusers = text("ftpusers")?;
+    let wp_users = text("wp/wpages")?;
+    let wp_bbs = text("wp/wpagebbs")?;
 
     store.transaction(|tx| {
         for a in &listed {
@@ -151,9 +171,16 @@ pub fn import_jnos(dir: &Path, store: &mut Store, opts: &Options) -> Result<Repo
                     splits.preamble.len()
                 ));
             }
+            for at in &splits.look_alikes {
+                report.warnings.push(format!(
+                    "mail/{area}.txt: offset {at}: a line like a message separator, but no \
+                     header follows; kept inside the message before it (check it)"
+                ));
+            }
             let mut bids_in_this_area = HashSet::new();
-            for m in &splits.messages {
-                import_message(tx, &mut report, area, area_id, m, &mut bids_in_this_area)?;
+            for (n, m) in splits.messages.iter().enumerate() {
+                let at = Record { area, number: n + 1 };
+                import_message(tx, &mut report, at, area_id, m, &mut bids_in_this_area)?;
             }
         }
 
@@ -263,15 +290,22 @@ pub fn import_jnos(dir: &Path, store: &mut Store, opts: &Options) -> Result<Repo
 
     note_unimported(dir, &mut report);
 
-    // Rebuild every area file from the store and compare.
+    // Rebuild every area file from the store and compare. Bytes before the
+    // first message are mail that wasn't imported, unless they're only blank
+    // lines: a file with nothing the importer recognized doesn't pass (F42).
     for (area, bytes) in &file_bytes {
-        let preamble = mbox::split(bytes).preamble.len();
+        let preamble = mbox::split(bytes).preamble;
         let mut rebuilt = Vec::with_capacity(bytes.len());
         for m in store.area_messages_raw(area)? {
             rebuilt.extend_from_slice(m.envelope.as_deref().unwrap_or_default());
             rebuilt.extend_from_slice(&m.raw);
         }
-        if rebuilt == bytes[preamble..] {
+        let skipped = preamble.iter().any(|b| !b.is_ascii_whitespace());
+        if skipped {
+            report
+                .verify_failures
+                .push(format!("mail/{area}.txt ({} bytes not in any message)", preamble.len()));
+        } else if rebuilt == bytes[preamble.len()..] {
             report.verified_files += 1;
         } else {
             report.verify_failures.push(format!("mail/{area}.txt"));
@@ -282,19 +316,39 @@ pub fn import_jnos(dir: &Path, store: &mut Store, opts: &Options) -> Result<Repo
     Ok(report)
 }
 
+/// Which message of which area file, for warnings.
+#[derive(Clone, Copy)]
+struct Record<'a> {
+    area: &'a str,
+    number: usize,
+}
+
+impl fmt::Display for Record<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "mail/{}.txt, message {}", self.area, self.number)
+    }
+}
+
 fn import_message(
     tx: &ferrite_store::Tx<'_>,
     report: &mut Report,
-    area: &str,
+    at: Record<'_>,
     area_id: i64,
     m: &mbox::Split<'_>,
     bids_in_this_area: &mut HashSet<String>,
 ) -> Result<(), StoreError> {
+    let area = at.area;
     let h = Headers::parse(m.raw);
-    let kind =
+    let mut kind =
         h.get("X-BBS-Msg-Type").and_then(|t| t.chars().next()).map(|c| c.to_ascii_uppercase());
     *report.by_type.entry(kind.map_or("none".into(), String::from)).or_default() += 1;
     report.messages += 1;
+    // A type the store doesn't know is kept as no type, not a failed import
+    // (F46).
+    if let Some(k) = kind.filter(|k| !matches!(k, 'P' | 'B' | 'T')) {
+        report.warnings.push(format!("{at}: unknown type {k:?}; imported without a type"));
+        kind = None;
+    }
 
     let hold = h.get("X-BBS-Hold").map(|v| match v.to_ascii_lowercase().as_str() {
         "age" => Hold::Age,
@@ -318,14 +372,17 @@ fn import_message(
 
     let date_sent_raw = h.get("Date").map(String::from);
     let date_sent = date_sent_raw.as_deref().and_then(parse_date).map(|t| t.as_second());
-    if date_sent.is_none() {
-        report.undated += 1;
-    }
+    // When it arrived: the Received trace, else the separator's date, which
+    // JNOS wrote when it stored the message (F47).
     let received_at = h
         .get("Received")
         .and_then(|r| r.rsplit_once(';'))
         .and_then(|(_, d)| parse_date(d))
-        .map(|t| t.as_second());
+        .map(|t| t.as_second())
+        .or_else(|| mbox::envelope_time(m.envelope));
+    if date_sent.is_none() && received_at.is_none() {
+        report.undated += 1;
+    }
 
     // The same message in two area files is one message in two areas. Anything
     // else that reuses a BID is kept, without the BID, and reported.
@@ -438,9 +495,33 @@ fn find(dir: &Path, name: &str) -> Option<PathBuf> {
     [dir.join(name), dir.join("spool").join(name)].into_iter().find(|p| p.exists())
 }
 
-fn read_text(path: &Path) -> Result<String, ImportError> {
+/// A text file, each line decoded on its own: UTF-8, or Latin-1 for a line
+/// that isn't, so one legacy line can't change how the others read (F48).
+/// Also the numbers of the lines read as Latin-1.
+fn read_lines(path: &Path) -> Result<(String, Vec<usize>), ImportError> {
     let bytes = std::fs::read(path).map_err(|e| io(path, e))?;
-    Ok(headers::decode(&bytes))
+    let mut text = String::with_capacity(bytes.len());
+    let mut latin1 = Vec::new();
+    for (n, line) in bytes.split_inclusive(|&b| b == b'\n').enumerate() {
+        if std::str::from_utf8(line).is_err() {
+            latin1.push(n + 1);
+        }
+        text.push_str(&headers::decode(line));
+    }
+    Ok((text, latin1))
+}
+
+fn read_text(path: &Path) -> Result<String, ImportError> {
+    Ok(read_lines(path)?.0)
+}
+
+/// [`read_text`], noting in the report which lines were read as Latin-1.
+fn read_noting(path: &Path, name: &str, report: &mut Report) -> Result<String, ImportError> {
+    let (text, latin1) = read_lines(path)?;
+    for n in latin1 {
+        report.warnings.push(format!("{name}:{n}: not UTF-8; read as Latin-1"));
+    }
+    Ok(text)
 }
 
 fn io(path: &Path, source: std::io::Error) -> ImportError {
@@ -477,7 +558,7 @@ impl fmt::Display for Report {
         writeln!(f, "BIDs          {} with, {} without", self.with_bid, self.without_bid)?;
         writeln!(f, "cross-posted  {}", self.cross_posted)?;
         writeln!(f, "BID conflicts {}", self.bid_conflicts)?;
-        writeln!(f, "undated       {}", self.undated)?;
+        writeln!(f, "undated       {} (never expired automatically)", self.undated)?;
         writeln!(f, "BID history   {} entries", self.history_entries)?;
         writeln!(f, "users         {}", self.users)?;
         writeln!(f, "accounts      {} ({} with passwords, hashed)", self.accounts, self.passwords)?;

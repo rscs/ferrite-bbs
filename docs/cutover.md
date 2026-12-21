@@ -108,9 +108,17 @@ ferrite-bbs import-jnos ~/jnos --config /etc/ferrite-bbs/ferrite.toml --db /tmp/
 ferrite-bbs route simulate --config /etc/ferrite-bbs/ferrite.toml --corpus /tmp/rehearsal.db
 ```
 
-The import checks every area file byte for byte. The replay shows any message
-the new rules would file somewhere other than where JNOS put it. Fix the rules
-and replay again until there are no differences you can't explain.
+The import checks every area file byte for byte. Any bytes it couldn't place in
+a message fail the check. With `--db`, the database appears only if the check
+passed, and never over an existing file. After a failure nothing is left
+behind, so fix the cause and run it again. A byte check can't tell where one
+message ends and the next begins, so also read the warnings. A line that looks
+like a message separator but has no header after it is reported with its file
+offset. Compare the per-area counts with what JNOS shows. The replay shows any
+message the new rules would file somewhere other than where JNOS put it. Fix
+the rules and replay again until there are no differences you can't explain.
+Keep the original JNOS spool and a separate backup of the database until well
+after the cutover.
 
 ## 5. A test server first (optional)
 

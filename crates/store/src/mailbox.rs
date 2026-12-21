@@ -695,12 +695,14 @@ impl Tx<'_> {
     /// Kills bulletins sent (or, failing that, received) before `cutoff` (epoch
     /// seconds), in every area. Held messages are left for the sysop. Returns how
     /// many area entries were killed.
+    /// A bulletin of unknown age (no date sent, no arrival time) is never
+    /// expired: its age can't be known (F47).
     pub fn expire_bulletins(&self, cutoff: i64) -> Result<usize> {
         Ok(self.tx.execute(
             "UPDATE message_areas SET killed_at = CAST(strftime('%s', 'now') AS INTEGER)
              WHERE killed_at IS NULL AND hold_reason IS NULL
                AND message_id IN (SELECT id FROM messages WHERE kind = 'B'
-                                  AND COALESCE(date_sent, received_at, 0) < ?1)",
+                                  AND COALESCE(date_sent, received_at) < ?1)",
             [cutoff],
         )?)
     }

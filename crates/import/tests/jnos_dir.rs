@@ -153,3 +153,159 @@ fn finds_files_under_spool_too() {
     assert_eq!(report.messages, 1);
     assert!(report.files_not_listed.is_empty());
 }
+
+/// F42: a file with mail the importer couldn't read fails the check, even
+/// with nothing to compare; an empty file still passes.
+#[test]
+fn unread_bytes_fail_the_check() {
+    let d = tempfile::tempdir().unwrap();
+    write(d.path(), "mail/tech.txt", b"Subject: recovered mail\r\n\r\nbody\r\n");
+    write(d.path(), "mail/empty.txt", b"");
+    write(d.path(), "mail/blank.txt", b"\r\n");
+    let mut s = Store::open_in_memory().unwrap();
+    let r = import_jnos(d.path(), &mut s, &Options::default()).unwrap();
+    assert_eq!(r.messages, 0);
+    assert_eq!(r.verify_failures, ["mail/tech.txt (33 bytes not in any message)"], "{r}");
+    assert_eq!(r.verified_files, 2, "the empty and blank files: {r}");
+    assert!(r.to_string().contains("DIFFERENT"), "{r}");
+}
+
+/// F43: a quoted separator followed by prose doesn't split a bulletin in
+/// two; the look-alike is reported with its offset.
+#[test]
+fn a_quoted_separator_stays_in_its_message() {
+    let d = tempfile::tempdir().unwrap();
+    let text = message(
+        "901_Q2XYZ",
+        "tech@ww",
+        "B",
+        None,
+        "Log excerpt:\r\n\r\nFrom archive Sat Dec 19 14:52:01 2026\r\nplain text, no headers",
+    );
+    write(d.path(), "mail/tech.txt", text.as_bytes());
+    let mut s = Store::open_in_memory().unwrap();
+    let r = import_jnos(d.path(), &mut s, &Options::default()).unwrap();
+    assert_eq!(r.messages, 1, "{r}");
+    assert_eq!(r.verified_files, 1);
+    let at = text.find("From archive").unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains(&format!("offset {at}"))), "{r}");
+}
+
+/// F44, F45: the importer fills a new store only. Into one with data it
+/// refuses before writing: a retry can't duplicate mail, and an existing
+/// user's unread mail stays unread.
+#[test]
+fn a_store_with_data_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    write(
+        d.path(),
+        "mail/tech.txt",
+        b"From pat Sat Dec 19 14:51:19 2026\r\nSubject: hello\r\n\r\none\r\n\r\n",
+    );
+    write(d.path(), "users.dat", b"q3def 1797775430 M20 -nPat -h -e CN\n");
+    let mut s = Store::open_in_memory().unwrap();
+    let r = import_jnos(d.path(), &mut s, &Options::default()).unwrap();
+    assert_eq!(r.verified_files, 1);
+    let again = import_jnos(d.path(), &mut s, &Options::default());
+    assert!(matches!(again, Err(ferrite_import::ImportError::NotEmpty)), "{again:?}");
+    assert_eq!(s.count(Table::Messages).unwrap(), 1, "no duplicate");
+
+    let mut s = Store::open_in_memory().unwrap();
+    let (user, other) = s
+        .transaction(|tx| {
+            let user = tx.upsert_user(&ferrite_store::UserRecord {
+                login: "Q3DEF".into(),
+                ..Default::default()
+            })?;
+            let a = tx.ensure_area("other", None, ferrite_store::AreaKind::Public, true)?;
+            let m = tx.insert_message(&ferrite_store::NewMessage {
+                origin: "test".into(),
+                raw: b"Subject: older\r\n\r\nexisting\r\n".to_vec(),
+                ..Default::default()
+            })?;
+            tx.add_to_area(m, a, None)?;
+            Ok((user, a))
+        })
+        .unwrap();
+    assert!(import_jnos(d.path(), &mut s, &Options::default()).is_err());
+    assert!(!s.list_area(other, user).unwrap()[0].read, "still unread");
+    assert_eq!(s.count(Table::Messages).unwrap(), 1, "nothing imported");
+}
+
+/// F46: an unknown message type is imported without a type, not a failed
+/// import, and the record is named.
+#[test]
+fn an_unknown_type_is_kept_and_named() {
+    let d = tempfile::tempdir().unwrap();
+    write(
+        d.path(),
+        "mail/tech.txt",
+        b"From pat Sat Dec 19 14:51:19 2026\r\nX-BBS-Msg-Type: X\r\n\r\nbody\r\n",
+    );
+    let mut s = Store::open_in_memory().unwrap();
+    let r = import_jnos(d.path(), &mut s, &Options::default()).unwrap();
+    assert_eq!((r.messages, r.verified_files), (1, 1), "{r}");
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w == "mail/tech.txt, message 1: unknown type 'X'; imported without a type"),
+        "{r}"
+    );
+}
+
+/// F47: a bulletin with no Date or Received is as old as its separator says;
+/// one with no date at all is never expired automatically.
+#[test]
+fn undated_bulletins_and_expiry() {
+    let d = tempfile::tempdir().unwrap();
+    write(
+        d.path(),
+        "mail/tech.txt",
+        b"From pat Sat Dec 19 14:51:19 2026\r\nX-BBS-Msg-Type: B\r\nSubject: hello\r\n\r\none\r\n\r\n",
+    );
+    write(
+        d.path(),
+        "mail/misc.txt",
+        b"From pat Sat Dec 19 14:51:19 2026\r\nX-BBS-Msg-Type: B\r\nSubject: kept\r\n\r\ntwo\r\n",
+    );
+    let mut s = Store::open_in_memory().unwrap();
+    let r = import_jnos(d.path(), &mut s, &Options::default()).unwrap();
+    assert_eq!((r.messages, r.undated), (2, 0), "{r}");
+    // Long before December 2026: nothing that recent goes.
+    assert_eq!(s.transaction(|tx| tx.expire_bulletins(1_000_000_000)).unwrap(), 0);
+    // After it: they go.
+    assert_eq!(s.transaction(|tx| tx.expire_bulletins(1_900_000_000)).unwrap(), 2);
+
+    // With no date anywhere, a bulletin never expires.
+    let mut s = Store::open_in_memory().unwrap();
+    s.transaction(|tx| {
+        let a = tx.ensure_area("tech", None, ferrite_store::AreaKind::Public, true)?;
+        let m = tx.insert_message(&ferrite_store::NewMessage {
+            kind: Some('B'),
+            origin: "test".into(),
+            raw: b"Subject: ageless\r\n\r\nx\r\n".to_vec(),
+            ..Default::default()
+        })?;
+        tx.add_to_area(m, a, None)
+    })
+    .unwrap();
+    assert_eq!(s.transaction(|tx| tx.expire_bulletins(i64::MAX)).unwrap(), 0);
+}
+
+/// F48: each line of users.dat is decoded on its own, so a Latin-1 line
+/// can't garble a UTF-8 one; the Latin-1 line is reported.
+#[test]
+fn names_decode_line_by_line() {
+    let d = tempfile::tempdir().unwrap();
+    write(d.path(), "mail/tech.txt", b"");
+    write(
+        d.path(),
+        "users.dat",
+        b"q3def 1797775430 M20 -nJos\xc3\xa9 -h -e CN\nq4ghi 1797775430 M20 -nRen\xe9 -h -e CN\n",
+    );
+    let mut s = Store::open_in_memory().unwrap();
+    let r = import_jnos(d.path(), &mut s, &Options::default()).unwrap();
+    assert_eq!(s.user_by_login("Q3DEF").unwrap().unwrap().name.as_deref(), Some("José"));
+    assert_eq!(s.user_by_login("Q4GHI").unwrap().unwrap().name.as_deref(), Some("René"));
+    assert!(r.warnings.iter().any(|w| w == "users.dat:2: not UTF-8; read as Latin-1"), "{r}");
+}
