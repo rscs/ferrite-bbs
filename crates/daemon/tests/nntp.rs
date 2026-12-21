@@ -165,3 +165,34 @@ async fn read_and_post() {
     assert!(c.cmd("Newsgroups: tech,other\r\nSubject: x\r\n\r\nx\r\n.").await.starts_with("441"));
     assert!(c.cmd("QUIT").await.starts_with("205"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn review_exact_message_id() {
+    let (addr, _) = server().await;
+    let mut c = Client(BufReader::new(TcpStream::connect(addr).await.unwrap()));
+    assert!(c.line().await.starts_with("200 "));
+    c.cmd("AUTHINFO USER q3def").await;
+    assert!(c.cmd("AUTHINFO PASS news-pass").await.starts_with("281"));
+    let response = c.cmd("STAT <14_Q2XYZ@elsewhere.example>").await;
+    assert!(response.starts_with("430 "), "{response}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn review_current_after_removal() {
+    let (addr, store) = server().await;
+    let mut c = Client(BufReader::new(TcpStream::connect(addr).await.unwrap()));
+    assert!(c.line().await.starts_with("200 "));
+    c.cmd("AUTHINFO USER q3def").await;
+    assert!(c.cmd("AUTHINFO PASS news-pass").await.starts_with("281"));
+    assert!(c.cmd("GROUP tech").await.starts_with("211 "));
+    store
+        .call(|s| {
+            let area = s.area_id("tech")?.unwrap();
+            s.transaction(|tx| tx.kill(area, 2))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let response = c.cmd("NEXT").await;
+    assert!(response.starts_with("421 "), "{response}");
+}

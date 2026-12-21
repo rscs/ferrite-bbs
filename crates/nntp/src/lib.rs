@@ -428,22 +428,36 @@ impl Session {
                 let Some(cur) = sel.current else {
                     return reply(io, "420 no current article".into()).await;
                 };
-                let next = if cmd == "NEXT" {
-                    cur.checked_add(1).filter(|&n| n < sel.articles.len())
+                // The next (or previous) article that still exists: one may
+                // have gone since GROUP. The current one moves only on
+                // success (F24).
+                let (area, forward) = (sel.group.area_id, cmd == "NEXT");
+                let order: Vec<(usize, i64)> = if forward {
+                    sel.articles.iter().enumerate().skip(cur + 1).map(|(i, a)| (i, a.uid)).collect()
                 } else {
-                    cur.checked_sub(1)
+                    sel.articles
+                        .iter()
+                        .enumerate()
+                        .take(cur)
+                        .rev()
+                        .map(|(i, a)| (i, a.uid))
+                        .collect()
                 };
-                let Some(n) = next else {
-                    let code = if cmd == "NEXT" {
-                        "421 no next article"
-                    } else {
-                        "422 no previous article"
-                    };
+                let mut found = None;
+                for (n, uid) in order {
+                    if let Some(id) = self.live_message_id(area, uid).await? {
+                        found = Some((n, uid, id));
+                        break;
+                    }
+                }
+                let Some((n, uid, id)) = found else {
+                    let code =
+                        if forward { "421 no next article" } else { "422 no previous article" };
                     return reply(io, code.into()).await;
                 };
-                sel.current = Some(n);
-                let (area, uid) = (sel.group.area_id, sel.articles[n].uid);
-                let id = self.message_id(area, uid).await?;
+                if let Some(sel) = self.selected.as_mut() {
+                    sel.current = Some(n);
+                }
                 reply(io, format!("223 {uid} {id}")).await?;
             }
             "ARTICLE" | "HEAD" | "BODY" | "STAT" => {
@@ -627,9 +641,14 @@ impl Session {
     }
 
     async fn message_id(&self, area: i64, uid: i64) -> io::Result<String> {
+        Ok(self.live_message_id(area, uid).await?.unwrap_or_default())
+    }
+
+    /// An article's Message-ID, or `None` if it no longer exists.
+    async fn live_message_id(&self, area: i64, uid: i64) -> io::Result<Option<String>> {
         let host = self.server.hostname.clone();
         let got = self.store(move |s| s.read_message(area, uid, 0)).await?;
-        Ok(got.map(|(e, r)| message_id(&r.raw, e.message_id, &host)).unwrap_or_default())
+        Ok(got.map(|(e, r)| message_id(&r.raw, e.message_id, &host)))
     }
 
     /// The article an ARTICLE/HEAD/BODY/STAT names: (area, uid, number in
@@ -693,13 +712,9 @@ impl Session {
                     if e.held.is_some() && !sees_held {
                         continue;
                     }
-                    // Cheap checks first: our own form, then the BID.
-                    let ours = format!("<{}@{host}>", e.message_id);
-                    let bid_match =
-                        e.bid.as_deref().is_some_and(|b| id.starts_with(&format!("<{b}@")));
-                    if ours == id || bid_match {
-                        return Ok(Some((area, e.uid)));
-                    }
+                    // The whole identifier the article shows, nothing less: a
+                    // BID prefix or our generated form doesn't match an
+                    // article whose header says otherwise (F23).
                     if let Some((_, r)) = s.read_message(area, e.uid, 0)?
                         && message_id(&r.raw, e.message_id, &host) == id
                     {
