@@ -35,7 +35,7 @@ Cargo workspace; crates live in `crates/`:
 
 Layers, each depending only on the ones above it:
 1. `core`, `store`, `tls`, `ax25`
-2. `config` (needs only `core`), `routing`, `convers`, `import`, `axip`, `netrom`
+2. `config` (needs only `core` and `ax25`, to check calls as the node reads them), `routing`, `convers`, `import`, `axip`, `netrom`
 3. `mailbox`, and services that need only config (`aprs`)
 4. front ends: `telnet`, `ssh`, `smtp`, `pop3`, `imap`, `nntp`, `web`, `irc`, `fwd`
 5. `daemon`, the only crate that knows them all

@@ -726,6 +726,7 @@ dependencies = [
 name = "ferrite-config"
 version = "0.1.0"
 dependencies = [
+ "ferrite-ax25",
  "ferrite-core",
  "serde",
  "tempfile",

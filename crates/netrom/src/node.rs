@@ -125,6 +125,20 @@ struct Circ {
     peer_choked: bool,
 }
 
+/// A circuit the peer disconnected lately: kept a while so a repeated
+/// disconnect request, after our acknowledgement was lost, is answered with
+/// the peer's own circuit numbers, not ours (F69).
+#[derive(Debug)]
+struct Gone {
+    remote: Address,
+    index: u8,
+    id: u8,
+    their_index: u8,
+    their_id: u8,
+    neighbor: Address,
+    until: Instant,
+}
+
 #[derive(Debug)]
 pub struct Node {
     pub call: Address,
@@ -133,6 +147,7 @@ pub struct Node {
     table: BTreeMap<Address, Destination>,
     circuits: HashMap<u8, Circ>,
     next_id: u8,
+    gone: Vec<Gone>,
 }
 
 impl Node {
@@ -144,6 +159,7 @@ impl Node {
             table: BTreeMap::new(),
             circuits: HashMap::new(),
             next_id: 1,
+            gone: Vec::new(),
         }
     }
 
@@ -197,10 +213,18 @@ impl Node {
             }
             let q = ((u32::from(e.quality) * pq + 128) / 256) as u8;
             if q < minq {
+                // Advertised, but too poor to use: this neighbor's route to
+                // it goes now, rather than staying best until it ages out
+                // (F71). A destination the broadcast leaves out keeps its
+                // route until then.
+                if let Some(d) = self.table.get_mut(&e.dest) {
+                    d.routes.retain(|r| r.neighbor != *neighbor);
+                }
                 continue;
             }
             self.update(e.dest.clone(), &e.alias, neighbor.clone(), q, obs);
         }
+        self.table.retain(|_, d| !d.routes.is_empty());
     }
 
     /// Ages every route by one broadcast interval, dropping those not heard.
@@ -345,9 +369,11 @@ impl Node {
             return vec![];
         }
         if c.peer_choked {
-            // Waiting for the peer to unchoke. A closing circuit keeps a timer
-            // so it can't wait forever: its retries end it.
-            if c.state == CState::Closing {
+            // Waiting for the peer to unchoke. With data waiting (or a close),
+            // a timer runs, so a lost unchoke can't stall it forever: when it
+            // fires, one frame goes as a probe, and the usual retries end the
+            // circuit if the peer never takes any (F26, F70).
+            if c.state == CState::Closing || !c.pending.is_empty() {
                 c.deadline.get_or_insert(now + timeout);
             }
             return vec![];
@@ -503,11 +529,9 @@ impl Node {
             }
             Opcode::Info | Opcode::InfoAck => {
                 let timeout = self.params.timeout;
-                let Some(c) = self
-                    .circuits
-                    .get_mut(&p.index)
-                    .filter(|c| c.id == p.id && c.state != CState::Connecting)
-                else {
+                let Some(c) = self.circuits.get_mut(&p.index).filter(|c| {
+                    c.id == p.id && c.remote == p.origin && c.state != CState::Connecting
+                }) else {
                     return out;
                 };
                 // Acknowledge what the peer has received.
@@ -561,7 +585,11 @@ impl Node {
                 out.extend(self.pump(p.index, now));
             }
             Opcode::DisconnectRequest => {
-                if let Some(c) = self.circuits.get(&p.index).filter(|c| c.id == p.id) {
+                self.gone.retain(|g| g.until > now);
+                let linger = self.params.timeout * (self.params.retries + 1);
+                if let Some(c) =
+                    self.circuits.get(&p.index).filter(|c| c.id == p.id && c.remote == p.origin)
+                {
                     let ack = self.packet(
                         &c.remote,
                         Hdr(c.their_index, c.their_id, 0, 0),
@@ -570,8 +598,32 @@ impl Node {
                         vec![],
                     );
                     out.push(Out::Send { neighbor: c.neighbor.clone(), packet: ack });
+                    self.gone.push(Gone {
+                        remote: c.remote.clone(),
+                        index: p.index,
+                        id: p.id,
+                        their_index: c.their_index,
+                        their_id: c.their_id,
+                        neighbor: c.neighbor.clone(),
+                        until: now + linger,
+                    });
                     self.circuits.remove(&p.index);
                     out.push(Out::Closed { circuit: p.index, reason: "disconnected by peer" });
+                } else if let Some(g) = self
+                    .gone
+                    .iter()
+                    .find(|g| g.remote == p.origin && g.index == p.index && g.id == p.id)
+                {
+                    // A repeat: our acknowledgement was lost. Answer with the
+                    // peer's numbers, as the first time.
+                    let ack = self.packet(
+                        &g.remote,
+                        Hdr(g.their_index, g.their_id, 0, 0),
+                        Opcode::DisconnectAck,
+                        0,
+                        vec![],
+                    );
+                    out.push(Out::Send { neighbor: g.neighbor.clone(), packet: ack });
                 } else {
                     // Unknown circuit: ack anyway so the peer can let go.
                     let ack = self.packet(
@@ -585,7 +637,12 @@ impl Node {
                 }
             }
             Opcode::DisconnectAck => {
-                if self.circuits.get(&p.index).is_some_and(|c| c.id == p.id) {
+                // Only for a circuit we're disconnecting, from its remote: an
+                // acknowledgement with stray numbers mustn't close another
+                // circuit (F69).
+                if self.circuits.get(&p.index).is_some_and(|c| {
+                    c.id == p.id && c.remote == p.origin && c.state == CState::Disconnecting
+                }) {
                     self.circuits.remove(&p.index);
                     out.push(Out::Closed { circuit: p.index, reason: "disconnected" });
                 }
@@ -602,6 +659,7 @@ impl Node {
     /// Runs timers: retransmits, or gives up after `retries`.
     pub fn tick(&mut self, now: Instant) -> Vec<Out> {
         let mut out = Vec::new();
+        let mut probe = Vec::new();
         let due: Vec<u8> = self
             .circuits
             .iter()
@@ -630,6 +688,16 @@ impl Node {
                 c.vr,
             );
             let unacked: Vec<(u8, Vec<u8>)> = c.unacked.iter().cloned().collect();
+            // Choked with data waiting and nothing out: the unchoke may have
+            // been lost, so try one frame (F70).
+            if matches!(state, CState::Connected | CState::Closing)
+                && c.peer_choked
+                && c.unacked.is_empty()
+                && !c.pending.is_empty()
+            {
+                c.peer_choked = false;
+                probe.push(index);
+            }
             match state {
                 CState::Connecting => {
                     let payload = wire::connect_request_payload(window, &user, &self.call);
@@ -672,7 +740,26 @@ impl Node {
                 }
             }
         }
+        for index in probe {
+            out.extend(self.pump_one(index, now));
+        }
         out
+    }
+
+    /// Sends one waiting frame on a circuit, whatever its window: the probe
+    /// after a choke that lasted a timeout.
+    fn pump_one(&mut self, circuit: Circuit, now: Instant) -> Vec<Out> {
+        let timeout = self.params.timeout;
+        let Some(c) = self.circuits.get_mut(&circuit) else { return vec![] };
+        let Some(data) = c.pending.pop_front() else { return vec![] };
+        let (vs, vr) = (c.vs, c.vr);
+        c.unacked.push_back((vs, data.clone()));
+        c.vs = c.vs.wrapping_add(1);
+        c.deadline = Some(now + timeout);
+        let (remote, ti, tid, neighbor) =
+            (c.remote.clone(), c.their_index, c.their_id, c.neighbor.clone());
+        let p = self.packet(&remote, Hdr(ti, tid, vs, vr), Opcode::Info, 0, data);
+        vec![Out::Send { neighbor, packet: p }]
     }
 }
 
@@ -962,6 +1049,165 @@ mod tests {
             run(&mut x, &mut y, reverse, false, t, &mut |_| false);
         }
         assert!(!x.tick(now + Duration::from_secs(31)).is_empty(), "retransmitted on time");
+    }
+
+    /// Connects `x` to `to` (`y` answers), returning x's circuit number.
+    fn open(x: &mut Node, y: &mut Node, user: &str, now: Instant) -> Circuit {
+        let (c, outs) = x.connect(&a(user), &y.call.clone(), now).unwrap();
+        run(x, y, outs, true, now, &mut |_| false);
+        assert!(x.circuits[&c].state == CState::Connected);
+        c
+    }
+
+    /// The packet in `outs` (the first Send).
+    fn first_packet(outs: &[Out]) -> Packet {
+        outs.iter()
+            .find_map(
+                |o| {
+                    if let Out::Send { packet, .. } = o { Packet::decode(packet) } else { None }
+                },
+            )
+            .unwrap()
+    }
+
+    /// F69: a lost disconnect acknowledgement and the retry. Y answers the
+    /// repeat with X's numbers, X closes the right circuit, and another
+    /// circuit with the same numbers at Y (to Z) is untouched.
+    #[test]
+    fn a_retried_disconnect_closes_only_its_circuit() {
+        let now = Instant::now();
+        let mut x = Node::new(a("Q1ABC-7"), "A", Params::default());
+        let mut y = Node::new(a("Q2XYZ-7"), "B", Params::default());
+        let mut z = Node::new(a("Q5JKL-7"), "C", Params::default());
+        let (xc, yc) = (x.call.clone(), y.call.clone());
+        x.add_neighbor(&yc, "B");
+        y.add_neighbor(&xc, "A");
+        x.add_neighbor(&z.call, "C");
+        z.add_neighbor(&x.call, "A");
+        let to_z = open(&mut x, &mut z, "Q3DEF", now);
+        let to_y = open(&mut x, &mut y, "Q4GHI", now);
+        assert_ne!(to_z, to_y);
+        let disc = x.close(to_y, now);
+        let first = y.receive(&x.call, &first_packet(&disc).encode(), now);
+        assert!(first.iter().any(|o| matches!(o, Out::Closed { .. })));
+        // That acknowledgement is lost; X tries again.
+        let retry = x.tick(x.next_deadline().unwrap());
+        let again = y.receive(&x.call, &first_packet(&retry).encode(), now);
+        let ack = first_packet(&again);
+        assert_eq!((ack.index, ack.id), (to_y, x.circuits[&to_y].id), "X's numbers, not Y's");
+        let got = x.receive(&y.call, &ack.encode(), now);
+        assert!(
+            got.iter().any(|o| matches!(o, Out::Closed { circuit, .. } if *circuit == to_y)),
+            "{got:?}"
+        );
+        assert!(x.circuits.contains_key(&to_z), "the circuit to Z is still open");
+        // And it still carries data.
+        let outs = x.send(to_z, b"still here", now);
+        let (_, got, _) = run(&mut x, &mut z, outs, true, now, &mut |_| false);
+        assert_eq!(got, b"still here");
+    }
+
+    /// F69: a disconnect acknowledgement from the wrong node, or for a
+    /// circuit that isn't disconnecting, changes nothing.
+    #[test]
+    fn a_stray_disconnect_ack_is_ignored() {
+        let now = Instant::now();
+        let (mut x, mut y) = pair();
+        let c = open(&mut x, &mut y, "Q3DEF", now);
+        let id = x.circuits[&c].id;
+        let xcall = x.call.clone();
+        let stray = |origin: &str| Packet {
+            origin: a(origin),
+            dest: xcall.clone(),
+            ttl: 7,
+            index: c,
+            id,
+            tx: 0,
+            rx: 0,
+            opcode: Opcode::DisconnectAck,
+            flags: 0,
+            payload: vec![],
+        };
+        assert!(
+            x.receive(&y.call, &stray("Q2XYZ-7").encode(), now).is_empty(),
+            "not disconnecting"
+        );
+        x.close(c, now);
+        assert!(x.receive(&y.call, &stray("Q5JKL-7").encode(), now).is_empty(), "not its remote");
+        assert!(x.circuits.contains_key(&c));
+    }
+
+    /// F70: choked with data waiting, a circuit keeps a timer. When it fires
+    /// one frame goes as a probe; if the peer takes it, the rest follows; if
+    /// the peer never answers, the retries end the circuit.
+    #[test]
+    fn a_lost_unchoke_doesnt_stall_forever() {
+        let now = Instant::now();
+        let (mut x, mut y) = pair();
+        let c = open(&mut x, &mut y, "Q3DEF", now);
+        let sent = x.send(c, b"first", now);
+        let info = first_packet(&sent);
+        let mut ack = first_packet(&y.receive(&x.call, &info.encode(), now));
+        ack.flags |= CHOKE;
+        x.receive(&y.call, &ack.encode(), now);
+        assert!(x.send(c, b"more", now).is_empty(), "choked: nothing sent");
+        let due = x.next_deadline().expect("a timer while data waits");
+        let probe = x.tick(due);
+        assert_eq!(first_packet(&probe).payload, b"more", "one frame as a probe");
+        let (_, got, _) = run(&mut x, &mut y, probe, true, due, &mut |_| false);
+        assert_eq!(got, b"more", "the peer took it");
+        assert_eq!(x.backlog(c), 0);
+
+        // Choked again, and the peer is gone for good.
+        let sent = x.send(c, b"x", due);
+        let mut ack = first_packet(&y.receive(&x.call, &first_packet(&sent).encode(), due));
+        ack.flags |= CHOKE;
+        x.receive(&y.call, &ack.encode(), due);
+        x.send(c, b"never", due);
+        let mut t = due;
+        let mut closed = false;
+        for _ in 0..20 {
+            let Some(d) = x.next_deadline() else { break };
+            t = d.max(t);
+            if x.tick(t).iter().any(|o| matches!(o, Out::Closed { reason: "timed out", .. })) {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed, "the retries end it");
+    }
+
+    /// F71: a neighbor's advertisement below the minimum quality drops its
+    /// route, and the backup becomes the route and the one advertised.
+    #[test]
+    fn a_route_below_minimum_quality_gives_way() {
+        let mut x = Node::new(a("Q1ABC-7"), "A", Params::default());
+        let (d, primary, backup) = (a("Q3DEF-7"), a("Q2XYZ-7"), a("Q4GHI-7"));
+        let advertise = |x: &mut Node, via: &Address, quality: u8| {
+            x.receive_nodes(
+                via,
+                &Nodes {
+                    alias: "VIA".into(),
+                    entries: vec![NodesEntry {
+                        dest: d.clone(),
+                        alias: "DEST".into(),
+                        neighbor: d.clone(),
+                        quality,
+                    }],
+                },
+            )
+        };
+        advertise(&mut x, &primary, 255);
+        advertise(&mut x, &backup, 240);
+        assert_eq!(x.route_to(&d), Some(primary.clone()));
+        advertise(&mut x, &primary, 100);
+        assert_eq!(x.route_to(&d), Some(backup.clone()));
+        let ours = Nodes::decode(&x.nodes_broadcast()[0]).unwrap();
+        let entry = ours.entries.iter().find(|e| e.dest == d).unwrap();
+        assert_eq!(entry.neighbor, backup, "the backup is advertised");
+        // A broadcast that leaves the destination out doesn't drop the route.
+        x.receive_nodes(&backup, &Nodes { alias: "VIA".into(), entries: vec![] });
+        assert_eq!(x.route_to(&d), Some(backup));
     }
 
     #[test]

@@ -459,3 +459,32 @@ async fn shutdown_doesnt_wait_forever_for_a_session() {
     assert!(took >= Duration::from_millis(900), "it waited for the session: {took:?}");
     assert!(took < Duration::from_secs(5), "but not for ever: {took:?}");
 }
+
+/// F74: two ports to one neighbor are refused, with both named.
+#[test]
+fn one_port_per_neighbor() {
+    let (ok, text) = preflight(
+        "[netrom]\ncall = 'Q1ABC-7'\n\
+         [[axip]]\nname = 'a'\nkind = 'udp'\nbind = '127.0.0.1:0'\npeer = '127.0.0.1:11001'\nneighbor = 'Q2XYZ-7'\n\
+         [[axip]]\nname = 'b'\nkind = 'udp'\nbind = '127.0.0.1:0'\npeer = '127.0.0.1:11002'\nneighbor = 'q2xyz-7'",
+    );
+    assert!(!ok, "{text}");
+    assert!(text.contains("b and a both reach neighbor Q2XYZ-7"), "{text}");
+}
+
+/// F75: a node or neighbor call startup couldn't read is refused, by name.
+#[test]
+fn node_calls_are_checked() {
+    let (ok, text) = preflight(
+        "[netrom]\ncall = 'INVALIDNODE-7'\n[[axip]]\nname = 'a'\nkind = 'udp'\npeer = '127.0.0.1:11001'\nneighbor = 'Q2XYZ-7'",
+    );
+    assert!(!ok && text.contains("netrom.call"), "{text}");
+    let (ok, text) = preflight(
+        "[netrom]\ncall = 'Q1ABC-7'\n[[axip]]\nname = 'a'\nkind = 'udp'\npeer = '127.0.0.1:11001'\nneighbor = 'Q2XYZ-99'",
+    );
+    assert!(!ok && text.contains("[[axip]] a: neighbor"), "{text}");
+    let (ok, text) = preflight(
+        "[netrom]\ncall = 'Q1ABC-7'\n[[axip]]\nname = 'a'\nkind = 'udp'\npeer = '127.0.0.1:11001'\nneighbor = 'QNODE'",
+    );
+    assert!(ok, "a letters-only neighbor is fine: {text}");
+}

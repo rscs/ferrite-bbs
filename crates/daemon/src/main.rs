@@ -660,17 +660,7 @@ fn print_status(r: &StatusReport) {
         };
         println!("  {:<8} {:<5} {:<40} {state}", l.name, l.transport, l.address);
     }
-    if r.links.is_empty() {
-        println!("links      none");
-    } else {
-        println!("links");
-        for l in &r.links {
-            println!(
-                "  {:<10} {:<10} {:<20} backlog {:>6}  circuits {}",
-                l.port, l.neighbor, l.state, l.backlog, l.circuits
-            );
-        }
-    }
+    print!("{}", links_text(&r.links));
     if r.partners.is_empty() {
         println!("partners   none");
     } else {
@@ -693,6 +683,23 @@ fn print_status(r: &StatusReport) {
     }
 }
 
+/// The links part of `status`: each link's state and backlog, and the NET/ROM
+/// circuit count once, since it's the node's, not a link's (F77).
+fn links_text(links: &[ferrite_daemon::registry::LinkInfo]) -> String {
+    if links.is_empty() {
+        return "links      none\n".into();
+    }
+    let circuits = links.first().map_or(0, |l| l.circuits);
+    let mut out = format!("links      (NET/ROM circuits open on the node: {circuits})\n");
+    for l in links {
+        out.push_str(&format!(
+            "  {:<10} {:<10} {:<20} backlog {:>6}\n",
+            l.port, l.neighbor, l.state, l.backlog
+        ));
+    }
+    out
+}
+
 fn uptime(secs: u64) -> String {
     let (d, h, m, s) = (secs / 86_400, secs / 3600 % 24, secs / 60 % 60, secs % 60);
     match (d, h, m) {
@@ -700,5 +707,24 @@ fn uptime(secs: u64) -> String {
         (0, 0, _) => format!("{m}m {s}s"),
         (0, _, _) => format!("{h}h {m}m"),
         _ => format!("{d}d {h}h"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn links_show_the_circuit_count_once() {
+        let link = |port: &str, n: &str| ferrite_daemon::registry::LinkInfo {
+            port: port.into(),
+            neighbor: n.into(),
+            state: "connected".into(),
+            backlog: 0,
+            circuits: 1,
+        };
+        let text = super::links_text(&[link("a", "Q2XYZ-7"), link("b", "Q4GHI-7")]);
+        assert_eq!(text.matches("circuits").count(), 1, "{text}");
+        assert!(text.contains("circuits open on the node: 1"), "{text}");
+        assert_eq!(text.lines().count(), 3);
+        assert_eq!(super::links_text(&[]), "links      none\n");
     }
 }

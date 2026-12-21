@@ -991,6 +991,34 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
     {
         return Err(invalid("convers.link is host:port, e.g. \"hub.example.org:3600\""));
     }
+    // Node and neighbor calls, read as startup reads them: a call it can't
+    // parse is an error here, not a node that silently doesn't start (F75).
+    if let Some(call) = &config.netrom.call
+        && ferrite_ax25::Address::parse(call).is_none()
+    {
+        return Err(invalid(&format!(
+            "netrom.call {call:?} isn't an AX.25 call: up to six letters and digits, \
+             then -SSID 0 to 15 (e.g. \"Q1ABC-7\")"
+        )));
+    }
+    let mut neighbors: Vec<(ferrite_ax25::Address, &str)> = Vec::new();
+    for port in &config.axip {
+        let Some(n) = ferrite_ax25::Address::parse(&port.neighbor) else {
+            return Err(invalid(&format!(
+                "[[axip]] {}: neighbor {:?} isn't an AX.25 call",
+                port.name, port.neighbor
+            )));
+        };
+        // One port per neighbor: links and transmission are kept by neighbor
+        // (F74).
+        if let Some((_, other)) = neighbors.iter().find(|(m, _)| *m == n) {
+            return Err(invalid(&format!(
+                "[[axip]] {} and {other} both reach neighbor {n}; one port per neighbor",
+                port.name
+            )));
+        }
+        neighbors.push((n, &port.name));
+    }
     // A NET/ROM packet (a 20-byte header and up to 236 bytes of data) must fit
     // in one AX.25 frame: a smaller paclen would split it, and the far end
     // decodes each piece as a packet of its own (F25).

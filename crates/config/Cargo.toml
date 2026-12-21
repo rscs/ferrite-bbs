@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 ferrite-core.workspace = true
+ferrite-ax25.workspace = true
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
 toml = "1.2.3"

@@ -28,12 +28,17 @@ enum Cmd {
         dest: Address,
         reply: oneshot::Sender<Result<CircuitTerminal, String>>,
     },
+    /// From a terminal: `epoch` says which use of the circuit slot it belongs
+    /// to, so a late command from an ended session can't reach a new circuit
+    /// that has the same number (F76).
     Send {
         circuit: u8,
+        epoch: u64,
         data: Vec<u8>,
     },
     Close {
         circuit: u8,
+        epoch: u64,
     },
 }
 
@@ -66,9 +71,14 @@ impl NodeHandle {
 #[derive(Debug)]
 pub struct CircuitTerminal {
     circuit: u8,
+    /// Which use of the circuit slot this is.
+    epoch: u64,
     rx: mpsc::UnboundedReceiver<Vec<u8>>,
     cmd: mpsc::Sender<Cmd>,
     buf: Vec<u8>,
+    /// The last line ended in a CR at the end of what had arrived: an LF
+    /// that starts the next packet belongs to it (F72).
+    after_cr: bool,
     peer: String,
     /// Bytes received for all circuits and not yet read: shared with the
     /// driver, which sets the links busy when it grows too large.
@@ -86,7 +96,7 @@ impl CircuitTerminal {
 impl CircuitTerminal {
     async fn send(&self, data: Vec<u8>) -> io::Result<()> {
         self.cmd
-            .send(Cmd::Send { circuit: self.circuit, data })
+            .send(Cmd::Send { circuit: self.circuit, epoch: self.epoch, data })
             .await
             .map_err(|_| io::Error::other("node stopped"))
     }
@@ -97,7 +107,21 @@ impl Drop for CircuitTerminal {
         while let Ok(data) = self.rx.try_recv() {
             self.queued.fetch_sub(data.len(), Ordering::Relaxed);
         }
-        let _ = self.cmd.try_send(Cmd::Close { circuit: self.circuit });
+        // The close goes behind this terminal's last writes, even when the
+        // queue is full: it waits its turn rather than being dropped (F73).
+        // (The driver also closes a circuit whose terminal has gone.)
+        let close = Cmd::Close { circuit: self.circuit, epoch: self.epoch };
+        match self.cmd.try_send(close) {
+            Err(mpsc::error::TrySendError::Full(close)) => {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    let cmd = self.cmd.clone();
+                    rt.spawn(async move {
+                        let _ = cmd.send(close).await;
+                    });
+                }
+            }
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
     }
 }
 
@@ -111,11 +135,24 @@ impl Terminal for CircuitTerminal {
 
     async fn read_line_bytes(&mut self) -> io::Result<Option<Vec<u8>>> {
         loop {
+            // The LF of a CR LF split across packets ends nothing.
+            if self.after_cr && !self.buf.is_empty() {
+                self.after_cr = false;
+                if self.buf[0] == b'\n' {
+                    self.buf.remove(0);
+                }
+            }
             if let Some(i) = self.buf.iter().position(|&b| b == b'\r' || b == b'\n') {
                 let line = self.buf[..i].to_vec();
                 let mut end = i + 1;
-                if self.buf[i] == b'\r' && self.buf.get(end) == Some(&b'\n') {
-                    end += 1;
+                if self.buf[i] == b'\r' {
+                    match self.buf.get(end) {
+                        Some(b'\n') => end += 1,
+                        // A CR that ends what has arrived: answer now (a bare
+                        // CR ends a line), and drop an LF if one comes next.
+                        None => self.after_cr = true,
+                        Some(_) => {}
+                    }
                 }
                 self.buf.drain(..end);
                 return Ok(Some(line));
@@ -156,6 +193,8 @@ impl Terminal for CircuitTerminal {
     }
 
     async fn read_bytes(&mut self, n: usize) -> io::Result<Option<Vec<u8>>> {
+        // Binary data is taken exactly, an LF after the last line included.
+        self.after_cr = false;
         while self.buf.len() < n {
             match self.recv().await {
                 Some(data) => self.buf.extend(data),
@@ -182,7 +221,10 @@ struct Driver {
     port_of: HashMap<Address, usize>,
     links: HashMap<Address, Link>,
     link_params: HashMap<Address, LinkParams>,
-    circuits: HashMap<u8, mpsc::UnboundedSender<Vec<u8>>>,
+    /// Each circuit with a terminal: where its data goes, and the generation
+    /// of that terminal (F76).
+    circuits: HashMap<u8, (mpsc::UnboundedSender<Vec<u8>>, u64)>,
+    next_epoch: u64,
     connecting: HashMap<u8, (oneshot::Sender<Result<CircuitTerminal, String>>, CircuitTerminal)>,
     cmd_tx: mpsc::Sender<Cmd>,
     mailbox: Arc<Context>,
@@ -238,6 +280,7 @@ pub async fn start(
         links: HashMap::new(),
         link_params: HashMap::new(),
         circuits: HashMap::new(),
+        next_epoch: 1,
         connecting: HashMap::new(),
         cmd_tx: cmd_tx.clone(),
         mailbox,
@@ -347,6 +390,7 @@ impl Driver {
     ) {
         let mut broadcast = tokio::time::interval(every);
         loop {
+            self.close_abandoned().await;
             self.check_busy().await;
             self.publish_links();
             let deadline = self
@@ -567,11 +611,15 @@ impl Driver {
                     }
                 }
                 Out::Data { circuit, data } => {
-                    if let Some(tx) = self.circuits.get(&circuit) {
+                    if let Some((tx, _)) = self.circuits.get(&circuit) {
                         let n = data.len();
                         self.queued.fetch_add(n, Ordering::Relaxed);
                         if tx.send(data).is_err() {
+                            // Its session has gone: close it (once).
                             self.queued.fetch_sub(n, Ordering::Relaxed);
+                            self.circuits.remove(&circuit);
+                            let outs = self.node.close(circuit, now);
+                            Box::pin(self.on_node(outs)).await;
                         }
                     }
                 }
@@ -588,14 +636,38 @@ impl Driver {
 
     fn terminal(&mut self, circuit: u8, peer: String) -> CircuitTerminal {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.circuits.insert(circuit, tx);
+        let epoch = self.next_epoch;
+        self.next_epoch += 1;
+        self.circuits.insert(circuit, (tx, epoch));
         CircuitTerminal {
             circuit,
+            epoch,
             rx,
             cmd: self.cmd_tx.clone(),
             buf: Vec::new(),
+            after_cr: false,
             peer,
             queued: self.queued.clone(),
+        }
+    }
+
+    /// Whether `epoch` is the terminal now on `circuit`.
+    fn current(&self, circuit: u8, epoch: u64) -> bool {
+        self.circuits.get(&circuit).is_some_and(|(_, g)| *g == epoch)
+    }
+
+    /// Closes circuits whose terminal has gone without saying so (F73).
+    async fn close_abandoned(&mut self) {
+        let gone: Vec<u8> = self
+            .circuits
+            .iter()
+            .filter(|(c, (tx, _))| tx.is_closed() && !self.connecting.contains_key(c))
+            .map(|(c, _)| *c)
+            .collect();
+        for circuit in gone {
+            self.circuits.remove(&circuit);
+            let outs = self.node.close(circuit, Instant::now());
+            self.on_node(outs).await;
         }
     }
 
@@ -629,16 +701,179 @@ impl Driver {
                     let _ = reply.send(Err(e.to_string()));
                 }
             },
-            Cmd::Send { circuit, data } => {
+            Cmd::Send { circuit, epoch, data } => {
+                if !self.current(circuit, epoch) {
+                    tracing::debug!(circuit, "netrom: data from an ended session; dropped");
+                    return;
+                }
                 let outs = self.node.send(circuit, &data, now);
                 self.on_node(outs).await;
             }
-            Cmd::Close { circuit } => {
-                if self.circuits.contains_key(&circuit) {
+            Cmd::Close { circuit, epoch } => {
+                // Once, and only by the terminal that has the circuit now.
+                if self.current(circuit, epoch) {
+                    self.circuits.remove(&circuit);
                     let outs = self.node.close(circuit, now);
                     self.on_node(outs).await;
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A terminal for circuit 7 (generation 1) with `parts` already
+    /// received, and the command queue (of `slots`) it writes to.
+    fn terminal(parts: &[&[u8]], slots: usize) -> (CircuitTerminal, mpsc::Receiver<Cmd>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (cmd, commands) = mpsc::channel(slots);
+        let mut n = 0;
+        for part in parts {
+            n += part.len();
+            tx.send(part.to_vec()).unwrap();
+        }
+        let t = CircuitTerminal {
+            circuit: 7,
+            epoch: 1,
+            rx,
+            cmd,
+            buf: Vec::new(),
+            after_cr: false,
+            peer: "test".into(),
+            queued: Arc::new(AtomicUsize::new(n)),
+        };
+        (t, commands)
+    }
+
+    async fn lines(parts: &[&[u8]]) -> Vec<String> {
+        let (mut t, _rx) = terminal(parts, 4);
+        let mut out = Vec::new();
+        while let Some(l) = t.read_line().await.unwrap() {
+            out.push(l);
+        }
+        out
+    }
+
+    /// F72: the same input split at every point reads as the same lines; a
+    /// bare CR still ends a line at once.
+    #[tokio::test]
+    async fn line_endings_across_packets() {
+        let input = b"one\r\ntwo\rthree\nfour\r\n";
+        let whole = lines(&[input]).await;
+        assert_eq!(whole, ["one", "two", "three", "four"]);
+        for i in 1..input.len() {
+            let (a, b) = input.split_at(i);
+            assert_eq!(lines(&[a, b]).await, whole, "split at {i}");
+        }
+        assert_eq!(lines(&[b"one\r", b"\ntwo\r"]).await, ["one", "two"]);
+        assert_eq!(lines(&[b"one\r", b"\r"]).await, ["one", ""], "CR CR is an empty line");
+    }
+
+    /// A line read, then binary: an LF after the CR is data, kept.
+    #[tokio::test]
+    async fn binary_after_a_line_keeps_every_byte() {
+        let (mut t, _rx) = terminal(&[b"SID\r", b"\n\x01\x02"], 4);
+        assert_eq!(t.read_line().await.unwrap().as_deref(), Some("SID"));
+        assert_eq!(t.read_bytes(3).await.unwrap().unwrap(), b"\n\x01\x02");
+    }
+
+    /// F73: with the command queue full, dropping the terminal still closes
+    /// its circuit, after its last write.
+    #[tokio::test]
+    async fn the_close_survives_a_full_queue() {
+        let (mut t, mut rx) = terminal(&[], 1);
+        t.write_bytes(b"last").await.unwrap();
+        drop(t);
+        assert!(matches!(rx.recv().await, Some(Cmd::Send { circuit: 7, .. })));
+        let close = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+        assert!(matches!(close, Ok(Some(Cmd::Close { circuit: 7, epoch: 1 }))), "close lost");
+    }
+
+    /// A driver with no ports, and the command queue its terminals write to.
+    fn driver() -> (Driver, mpsc::Receiver<Cmd>) {
+        let store =
+            ferrite_store::StoreHandle::spawn(ferrite_store::Store::open_in_memory().unwrap());
+        let station =
+            ferrite_routing::Station { callsign: "Q1ABC".parse().unwrap(), hosts: vec![] };
+        let routes = ferrite_routing::Routes::default();
+        let mailbox = Arc::new(Context::new(
+            store.clone(),
+            Arc::new(routes.clone()),
+            station.clone(),
+            None,
+            Default::default(),
+        ));
+        let fwd = Arc::new(Forwarder {
+            store,
+            routes: ferrite_core::Live::new(routes),
+            station,
+            hierarchy: "Q1ABC".into(),
+            hold_older_than: ferrite_core::Live::new(None),
+        });
+        let config: ferrite_config::Config =
+            toml::from_str("[station]\ncallsign = 'Q1ABC'").unwrap();
+        let registry = Arc::new(crate::registry::Registry::new("test".into(), &config));
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let d = Driver {
+            node: Node::new(Address::parse("Q1ABC-7").unwrap(), "QNODE", NodeParams::default()),
+            neighbors: Vec::new(),
+            ports: Vec::new(),
+            port_of: HashMap::new(),
+            links: HashMap::new(),
+            link_params: HashMap::new(),
+            circuits: HashMap::new(),
+            next_epoch: 1,
+            connecting: HashMap::new(),
+            cmd_tx,
+            mailbox,
+            fwd,
+            registry,
+            port_names: Vec::new(),
+            poll_answered: None,
+            queued: Arc::new(AtomicUsize::new(0)),
+            busy: false,
+        };
+        (d, cmd_rx)
+    }
+
+    /// F76: a session that outlives its circuit (closed by the peer) can't
+    /// write to or close the next circuit given the same number.
+    #[tokio::test]
+    async fn an_old_terminal_cant_touch_a_reused_circuit() {
+        let (mut d, mut cmds) = driver();
+        let mut first = d.terminal(5, "first".into());
+        // The peer closes circuit 5; the first session hasn't noticed yet.
+        d.on_node(vec![Out::Closed { circuit: 5, reason: "disconnected by peer" }]).await;
+        let second = d.terminal(5, "second".into());
+        assert_ne!(first.epoch, second.epoch);
+        // The first session writes, then ends.
+        first.write_bytes(b"late").await.unwrap();
+        drop(first);
+        for _ in 0..2 {
+            let cmd = cmds.recv().await.unwrap();
+            d.on_cmd(cmd).await;
+        }
+        assert!(d.current(5, second.epoch), "the second still has circuit 5");
+        // The second's own close does close it.
+        drop(second);
+        let cmd = cmds.recv().await.unwrap();
+        d.on_cmd(cmd).await;
+        assert!(!d.circuits.contains_key(&5));
+    }
+
+    /// F73: a circuit whose terminal went away is closed by the driver, once,
+    /// even if no close command arrived.
+    #[tokio::test]
+    async fn a_vanished_terminal_is_closed() {
+        let (mut d, _cmds) = driver();
+        let mut t = d.terminal(9, "gone".into());
+        // Its session is gone, and its Close never arrived.
+        t.rx.close();
+        std::mem::forget(t);
+        d.close_abandoned().await;
+        assert!(!d.circuits.contains_key(&9));
     }
 }
