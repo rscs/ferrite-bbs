@@ -38,6 +38,8 @@ pub struct Context {
     /// one). Shown by the `NODES` command.
     pub nodes: Mutex<Vec<NodeInfo>>,
     pub idle_timeout: Duration,
+    /// Convers chat, for `CONV`.
+    pub chat: Option<Arc<ferrite_convers::Hub>>,
     next_id: AtomicU64,
 }
 
@@ -58,8 +60,15 @@ impl Context {
             online: Mutex::new(BTreeMap::new()),
             nodes: Mutex::new(Vec::new()),
             idle_timeout: Duration::from_secs(30 * 60),
+            chat: None,
             next_id: AtomicU64::new(1),
         }
+    }
+
+    /// Turns on `CONV`.
+    pub fn with_chat(mut self, hub: Arc<ferrite_convers::Hub>) -> Self {
+        self.chat = Some(hub);
+        self
     }
 
     fn own(&self) -> String {
@@ -392,6 +401,12 @@ impl<'a> Session<'a> {
                 t.write_text(&format!("{text}\n")).await?;
             }
             "NODES" => self.nodes(t, rest).await?,
+            "CONV" | "CHAT" if self.cx.chat.is_some() => {
+                let hub = self.cx.chat.clone().expect("checked");
+                if let Some(ended) = crate::chat::run(t, self.cx, &hub, &self.user, rest).await? {
+                    return Ok(Flow::End(ended));
+                }
+            }
             "U" => {
                 let online: Vec<String> = lock(&self.cx.online).values().cloned().collect();
                 t.write_text(&format!("Online: {}\n", online.join(", "))).await?;
@@ -424,6 +439,12 @@ impl<'a> Session<'a> {
              I  U  B         info, who's online, bye\n\
              PASSWD          change your password\n",
         );
+        if self.cx.chat.is_some() {
+            h.push_str(
+                "CONV [n]        convers chat (in channel n)
+",
+            );
+        }
         for g in &self.cx.config.gateway {
             let _ = writeln!(h, "{:<15} {}", g.name, g.description.as_deref().unwrap_or(&g.target));
         }

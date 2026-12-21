@@ -734,6 +734,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrite-convers"
+version = "0.1.0"
+dependencies = [
+ "ferrite-core",
+ "jiff",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ferrite-core"
 version = "0.1.0"
 dependencies = [
@@ -750,10 +760,12 @@ dependencies = [
  "ferrite-ax25",
  "ferrite-axip",
  "ferrite-config",
+ "ferrite-convers",
  "ferrite-core",
  "ferrite-fwd",
  "ferrite-imap",
  "ferrite-import",
+ "ferrite-irc",
  "ferrite-mailbox",
  "ferrite-netrom",
  "ferrite-nntp",
@@ -819,10 +831,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrite-irc"
+version = "0.1.0"
+dependencies = [
+ "ferrite-convers",
+ "ferrite-core",
+ "ferrite-mailbox",
+ "ferrite-store",
+ "jiff",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ferrite-mailbox"
 version = "0.1.0"
 dependencies = [
  "ferrite-config",
+ "ferrite-convers",
  "ferrite-core",
  "ferrite-routing",
  "ferrite-store",

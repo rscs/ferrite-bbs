@@ -14,13 +14,15 @@ Cargo workspace; crates live in `crates/`:
 | `config` | `ferrite-config` | TOML schema, strict parsing with file:line:column errors, secrets file. |
 | `store` | `ferrite-store` | SQLite schema and migrations. Messages are stored byte for byte; per-area UIDs, holds, and kills; read marks; BID history; White Pages. Synchronous API. |
 | `routing` | `ferrite-routing` | Routing engine (classify, then per-class rule sections; aliases; partner queues; forward sets; trace), `routes.toml` schema, JNOS `rewrite`/`alias`/`forward.bbs` translator. |
-| `mailbox` | `ferrite-mailbox` | BBS session (login, MBL/JNOS-style commands, sysop commands, gateways) over a transport-neutral `Terminal`; `deliver::post`, the one path for posting (route, file, forward queue, BID). |
+| `mailbox` | `ferrite-mailbox` | BBS session (login, MBL/JNOS-style commands, sysop commands, gateways, `CONV` chat) over a transport-neutral `Terminal`; `deliver::post`, the one path for posting (route, file, forward queue, BID). |
 | `telnet` | `ferrite-telnet` | RFC 854 transport implementing `Terminal`. |
 | `ssh` | `ferrite-ssh` | SSH server (russh with ring): the mailbox by BBS password or Ed25519 key (`user key add`), pty line editing; host key made on first start. |
 | `smtp` | `ferrite-smtp` | SMTP server (local delivery, `%` source routes, relay list, per-RCPT routing) and the client that drains the `SMTP` forward queue (MX via hickory-resolver, or a smarthost). |
 | `imap` | `ferrite-imap` | IMAP4rev1: INBOX is the personal mailbox, areas are folders; `\Seen` is BBS read state, EXPUNGE kills; IDLE, STARTTLS. |
 | `tls` | `ferrite-tls` | rustls (ring) with certificate files reloaded on change; the type-erased stream used for STARTTLS. |
 | `nntp` | `ferrite-nntp` | NNTP reader: public areas as newsgroups, AUTHINFO, OVER/HDR, POST files a bulletin through routing; STARTTLS. |
+| `convers` | `ferrite-convers` | Convers chat: the hub every front end shares (channels 0 to 32767, topics, who may send), the host protocol, and the host link to a convers hub with reconnects. |
+| `irc` | `ferrite-irc` | IRC server for the hub: `#9090` is convers channel 9090; BBS logins by SASL PLAIN or `PASS`; IRCv3 `sasl`, `server-time`, `echo-message`, `multi-prefix`. |
 | `pop3` | `ferrite-pop3` | POP3 for a user's personal mailbox; deletions kill in the BBS. |
 | `aprs` | `ferrite-aprs` | APRS-IS client: login with filter, position (with ambiguity) and status beacons, rotated packet log, reconnect backoff. |
 | `web` | `ferrite-web` | axum web UI: login (BBS accounts, cookie sessions), areas (filter, pages, mark read), search, read (reply, kill, prev/next), send, settings (registration, password, SSH keys), sysop hold queue, users and roles, forward queue, `/health`, Atom feeds (`/feed/{area}`, Basic auth too); HTTPS. |
@@ -30,8 +32,6 @@ Cargo workspace; crates live in `crates/`:
 | `fwd` | `ferrite-fwd` | BBS forwarding over any `Terminal`: SID, MBL/RLI ASCII both directions, R: lines, BID/loop/age checks. FBB B1/B2 not yet (unverifiable without captures). |
 | `import` | `ferrite-import` | JNOS importer (areas, history, users.dat, WP) with a byte-for-byte check of every area file. |
 | `daemon` | `ferrite-daemon` | Binary `ferrite-bbs`: `run`, `check-config`, `status`, `import-jnos`, `translate-jnos`, `convert-jnos-config`, `route simulate`, `user` (and `user key`), `forward kick`, `nodes broadcast`; the telnet listener; logging; admin socket or pipe; listener registry. |
-
-Convers is the only planned crate not yet started.
 
 `packaging/` holds the example config and the systemd unit. The production target is
 Fedora x86-64 under systemd, running as an unprivileged user with
@@ -103,9 +103,12 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
   also a daily bulletin expiry. Tested between two daemons. **Unverified
   against stock JNOS**, which needs the live-link capture or the reference
   peer; FBB B1/B2 waits for the same.
-- **M7: APRS-IS done.** Convers is deferred entirely: the Hub_NA host link is
-  blocked on a capture, and local chat needs concurrent terminal I/O (a
-  cancel-safe telnet reader) that's not worth it yet.
+- **M7: done.** APRS-IS, and convers: `CONV` at the BBS prompt, IRC, and the
+  host link, all on one hub. The host protocol is written from a capture of
+  JNOS's link to Hub_NA (see `crates/convers/SOURCES.md` for what's
+  unverified). With a link configured, only callsign accounts send.
+  `Terminal::read_line` must be cancel-safe, so chat can wait on input and
+  traffic at once.
 - **M8 (web UI and finger): done.** `[web]` and `[finger]` listeners; finger
   lives in the daemon (`finger.rs`).
 - **M9 (native stack): done.** AX.25 links, AXIP/AXUDP ports, and the
@@ -121,9 +124,10 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
   - the `NODES` command
   - a private capture test, `netrom/tests/private_capture.rs`. NODES and
     route quality are verified against the live JNOS link.
-- **What's left needs the user:** captures (AXIP with NODES, SMTP, convers),
+- **What's left needs the user:** captures (AXIP with NODES, SMTP),
   the JNOS reference peer, then the Stage A and Stage B cutovers. Also
-  convers, FBB B1/B2 with LZHUF, and the license. See the hand-off in the
+  FBB B1/B2 with LZHUF, and the license. The convers link needs a first
+  run against Hub_NA. See the hand-off in the
   author's plan.
 
 ## To-do
@@ -132,6 +136,4 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
   mailboxes and areas notify them. Webhook URL in the secrets file.
 - NTS traffic desk: outstanding traffic by ZIP and age, and marking it handled.
 - `.rpm` package and a cutover runbook.
-- Convers: local chat (needs a cancel-safe telnet reader), and the Hub_NA host link (needs a
-  capture).
 - FBB B1/B2 compressed forwarding (needs a capture to verify).

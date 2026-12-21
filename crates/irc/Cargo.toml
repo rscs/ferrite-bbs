@@ -1,0 +1,18 @@
+[package]
+name = "ferrite-irc"
+description = "IRC server: convers chat for IRC clients"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ferrite-convers.workspace = true
+ferrite-core.workspace = true
+ferrite-mailbox.workspace = true
+ferrite-store.workspace = true
+jiff = "1.1.1"
+tokio = { version = "1.55.0", features = ["io-util", "net", "time", "sync", "macros", "rt"] }
+tracing = "0.1.45"

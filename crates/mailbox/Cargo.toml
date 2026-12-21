@@ -13,6 +13,7 @@ ferrite-core.workspace = true
 ferrite-config.workspace = true
 ferrite-store.workspace = true
 ferrite-routing.workspace = true
+ferrite-convers.workspace = true
 tokio = { version = "1.55.0", features = ["io-util", "net", "time", "sync", "macros", "rt"] }
 thiserror = "2.0.21"
 tracing = "0.1.45"

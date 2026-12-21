@@ -14,6 +14,8 @@ use tokio::sync::mpsc;
 pub struct SshTerminal {
     rx: mpsc::Receiver<Vec<u8>>,
     pending: VecDeque<u8>,
+    /// The line being edited.
+    line: Vec<u8>,
     handle: Handle,
     channel: ChannelId,
     pty: bool,
@@ -51,6 +53,7 @@ impl SshTerminal {
         Self {
             rx,
             pending: VecDeque::new(),
+            line: Vec::new(),
             handle,
             channel,
             pty,
@@ -185,7 +188,8 @@ impl Terminal for SshTerminal {
     }
 
     async fn read_line_bytes(&mut self) -> io::Result<Option<Vec<u8>>> {
-        let mut line = Vec::new();
+        // The line so far lives in `self`, so dropping this future loses
+        // nothing (at worst some echo).
         loop {
             let mut echo = Vec::new();
             let mut step = Step::Continue;
@@ -194,7 +198,7 @@ impl Terminal for SshTerminal {
                 let show = self.echoing();
                 step = edit(
                     b,
-                    &mut line,
+                    &mut self.line,
                     &mut echo,
                     show,
                     self.pty,
@@ -204,14 +208,17 @@ impl Terminal for SshTerminal {
             }
             self.send(echo).await?;
             match step {
-                Step::Done => return Ok(Some(line)),
+                Step::Done => return Ok(Some(std::mem::take(&mut self.line))),
                 Step::End => return Ok(None),
                 Step::Continue => {}
             }
             match self.rx.recv().await {
                 Some(data) => self.pending.extend(data),
                 // The client closed its side: a partial line still counts.
-                None => return Ok((!line.is_empty()).then_some(line)),
+                None => {
+                    let line = std::mem::take(&mut self.line);
+                    return Ok((!line.is_empty()).then_some(line));
+                }
             }
         }
     }

@@ -90,6 +90,20 @@ guest_login = true
 # listen = ["0.0.0.0:2222"]
 # host_key = "data/ssh_host_ed25519_key"
 
+[convers]
+# Convers chat: CONV at the BBS prompt, and IRC below. With `link`, the
+# channels are shared with a convers network, and only callsign accounts can
+# send to it (others can read).
+# host = "q1abc"
+# link = "hub.example.org:3600"
+# default_channel = 0
+
+[irc]
+# IRC for chat clients. #9090 is convers channel 9090. Log in with a BBS
+# account: SASL PLAIN, or a server password of login:password.
+# listen = ["0.0.0.0:6667"]
+# listen_tls = ["0.0.0.0:6697"]
+
 [nntp]
 # NNTP for newsreaders: the public areas as newsgroups. Log in with a BBS
 # account; posting files a bulletin (add a Distribution header, e.g. "ww", for

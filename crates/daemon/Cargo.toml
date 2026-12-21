@@ -41,6 +41,8 @@ ferrite-tls = { version = "0.1.0", path = "../tls" }
 ferrite-imap = { version = "0.1.0", path = "../imap" }
 ferrite-nntp = { version = "0.1.0", path = "../nntp" }
 ferrite-ssh = { version = "0.1.0", path = "../ssh" }
+ferrite-convers.workspace = true
+ferrite-irc.workspace = true
 
 [dev-dependencies]
 rcgen = "0.14.12"

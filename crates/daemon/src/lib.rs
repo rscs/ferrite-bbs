@@ -61,13 +61,34 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         callsign: config.station.callsign.clone(),
         hosts: config.station.hostname.iter().map(|h| h.to_lowercase()).collect(),
     };
-    let mailbox = Arc::new(ferrite_mailbox::Context::new(
-        store,
-        Arc::new(routes),
-        station,
-        config.station.hierarchy.clone(),
-        config.mailbox.clone(),
-    ));
+    // Convers chat: one hub for CONV, IRC, and the host link.
+    let chat = ferrite_convers::Hub::new(ferrite_convers::Options {
+        host: config
+            .convers
+            .host
+            .clone()
+            .unwrap_or_else(|| config.station.callsign.base().to_ascii_lowercase()),
+        linked: config.convers.link.is_some(),
+        default_channel: config.convers.default_channel,
+        max_channels: 20,
+    });
+    if let Some(addr) = &config.convers.link {
+        tokio::spawn(ferrite_convers::link::run(
+            chat.clone(),
+            ferrite_convers::link::Settings::new(addr.clone()),
+            stop_rx.clone(),
+        ));
+    }
+    let mailbox = Arc::new(
+        ferrite_mailbox::Context::new(
+            store,
+            Arc::new(routes),
+            station,
+            config.station.hierarchy.clone(),
+            config.mailbox.clone(),
+        )
+        .with_chat(chat.clone()),
+    );
 
     let forwarder = Arc::new(ferrite_fwd::Forwarder {
         store: mailbox.store.clone(),
@@ -403,6 +424,54 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
                             }
                         }
                         Err(e) => tracing::debug!(%peer, error = %e, "nntps: TLS handshake failed"),
+                    }
+                }
+            },
+        ));
+    }
+
+    let irc = Arc::new(ferrite_irc::Server {
+        hub: chat.clone(),
+        store: mailbox.store.clone(),
+        hostname: hostname.clone(),
+    });
+    for addr in &config.irc.listen {
+        let server = irc.clone();
+        tokio::spawn(listen::serve(
+            "irc",
+            *addr,
+            permit_for(&config.irc.permit),
+            registry.clone(),
+            stop_rx.clone(),
+            move |stream, peer| {
+                let server = server.clone();
+                async move {
+                    if let Err(e) = server.session(stream, peer).await {
+                        tracing::debug!(%peer, error = %e, "irc session ended with an error");
+                    }
+                }
+            },
+        ));
+    }
+    for addr in &config.irc.listen_tls {
+        let (server, tls) =
+            (irc.clone(), tls.clone().expect("config load checks listen_tls has [tls]"));
+        tokio::spawn(listen::serve(
+            "ircs",
+            *addr,
+            permit_for(&config.irc.permit),
+            registry.clone(),
+            stop_rx.clone(),
+            move |stream, peer| {
+                let (server, tls) = (server.clone(), tls.clone());
+                async move {
+                    match tls.accept(stream).await {
+                        Ok(s) => {
+                            if let Err(e) = server.session(s, peer).await {
+                                tracing::debug!(%peer, error = %e, "ircs session ended with an error");
+                            }
+                        }
+                        Err(e) => tracing::debug!(%peer, error = %e, "ircs: TLS handshake failed"),
                     }
                 }
             },

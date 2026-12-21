@@ -9,6 +9,10 @@ use std::io;
 pub trait Terminal: Send {
     /// The next line from the user without its line ending, or `None` when the
     /// connection has closed. Bytes that aren't UTF-8 are decoded as Latin-1.
+    ///
+    /// Must be cancel-safe (as must `read_line_bytes`): chat waits for a line
+    /// and for chat traffic at once, and drops the read when traffic comes
+    /// first. A partial line has to survive that.
     fn read_line(&mut self) -> impl Future<Output = io::Result<Option<String>>> + Send;
 
     /// The next line as the bytes received, without its line ending. Message

@@ -54,6 +54,12 @@ pub struct Config {
     pub nntp: Listener,
     #[serde(default)]
     pub ssh: Ssh,
+    /// IRC: `listen` (6667) and `listen_tls` (6697). Channels are convers
+    /// channels.
+    #[serde(default)]
+    pub irc: Listener,
+    #[serde(default)]
+    pub convers: Convers,
     #[serde(default)]
     pub finger: Listener,
     #[serde(default)]
@@ -504,6 +510,23 @@ pub struct Pop3 {
     pub permit: Option<Vec<Cidr>>,
 }
 
+/// Convers chat: `CONV` at the BBS prompt, IRC, and the host link.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Convers {
+    /// This station's name on the convers network. Default: the callsign
+    /// in lower case, without SSID.
+    #[serde(default)]
+    pub host: Option<String>,
+    /// The convers hub to link to, `host:port`. Without it, chat is local
+    /// to this station. With it, only callsign accounts can send.
+    #[serde(default)]
+    pub link: Option<String>,
+    /// The channel `CONV` joins when none is given.
+    #[serde(default)]
+    pub default_channel: u16,
+}
+
 /// The BBS over SSH.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -812,9 +835,25 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
     let wants_tls = !config.smtp.listen_tls.is_empty()
         || !config.web.listen_tls.is_empty()
         || !config.imap.listen_tls.is_empty()
-        || !config.nntp.listen_tls.is_empty();
+        || !config.nntp.listen_tls.is_empty()
+        || !config.irc.listen_tls.is_empty();
     if config.tls.is_none() && wants_tls {
         return Err(invalid("listen_tls is set, but there's no [tls] cert and key"));
+    }
+    if config.convers.default_channel > 32767 {
+        return Err(invalid("convers.default_channel is a channel number, 0 to 32767"));
+    }
+    if let Some(h) = &config.convers.host
+        && (h.is_empty()
+            || h.len() > 30
+            || !h.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+    {
+        return Err(invalid("convers.host is one word: letters, digits, - and _"));
+    }
+    if let Some(l) = &config.convers.link
+        && !l.rsplit_once(':').is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok())
+    {
+        return Err(invalid("convers.link is host:port, e.g. \"hub.example.org:3600\""));
     }
 
     let mut warnings = Vec::new();

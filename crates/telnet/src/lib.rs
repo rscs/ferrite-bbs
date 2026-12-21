@@ -41,6 +41,8 @@ pub struct TelnetTerminal<S> {
     peer: String,
     state: State,
     after_cr: bool,
+    /// The line being received.
+    line: Vec<u8>,
     /// Options we have agreed to perform.
     will_echo: bool,
     will_sga: bool,
@@ -53,6 +55,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TelnetTerminal<S> {
             peer: peer.into(),
             state: State::Data,
             after_cr: false,
+            line: Vec::new(),
             will_echo: false,
             will_sga: false,
         }
@@ -167,68 +170,60 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
     }
 
     async fn read_line_bytes(&mut self) -> io::Result<Option<Vec<u8>>> {
-        let mut line: Vec<u8> = Vec::new();
+        // One byte at a time, consumed before anything is awaited, and the
+        // line so far kept in `self`: dropping this future loses nothing.
         loop {
             let buf = self.stream.fill_buf().await?;
-            if buf.is_empty() {
+            let Some(&b) = buf.first() else {
                 // Connection closed. A partial last line still counts.
+                let line = std::mem::take(&mut self.line);
                 return Ok((!line.is_empty()).then_some(line));
-            }
-            let buf = buf.to_vec();
-            let mut used = 0;
+            };
+            self.stream.consume(1);
             let mut done = false;
-            for &b in &buf {
-                used += 1;
-                match self.state {
-                    State::Data => match b {
-                        IAC => self.state = State::Iac,
-                        b'\r' => {
-                            self.after_cr = true;
+            match self.state {
+                State::Data => match b {
+                    IAC => self.state = State::Iac,
+                    b'\r' => {
+                        self.after_cr = true;
+                        done = true;
+                    }
+                    b'\n' | 0 if self.after_cr => self.after_cr = false,
+                    b'\n' => done = true,
+                    8 | 127 => {
+                        self.after_cr = false;
+                        self.line.pop();
+                    }
+                    _ => {
+                        self.after_cr = false;
+                        self.line.push(b);
+                        if self.line.len() >= MAX_LINE {
                             done = true;
                         }
-                        b'\n' | 0 if self.after_cr => self.after_cr = false,
-                        b'\n' => done = true,
-                        8 | 127 => {
-                            self.after_cr = false;
-                            line.pop();
-                        }
-                        _ => {
-                            self.after_cr = false;
-                            line.push(b);
-                            if line.len() >= MAX_LINE {
-                                done = true;
-                            }
-                        }
-                    },
-                    State::Iac => {
-                        self.state = State::Data;
-                        match b {
-                            IAC => line.push(IAC),
-                            WILL | WONT | DO | DONT => self.state = State::Option(b),
-                            SB => self.state = State::Sub,
-                            _ => {} // NOP, AYT, and the rest: ignored
-                        }
                     }
-                    State::Option(verb) => {
-                        self.state = State::Data;
-                        // Answering only writes; `buf` is a copy, so reading
-                        // carries on where it was.
-                        self.negotiate(verb, b).await?;
+                },
+                State::Iac => {
+                    self.state = State::Data;
+                    match b {
+                        IAC => self.line.push(IAC),
+                        WILL | WONT | DO | DONT => self.state = State::Option(b),
+                        SB => self.state = State::Sub,
+                        _ => {} // NOP, AYT, and the rest: ignored
                     }
-                    State::Sub => {
-                        if b == IAC {
-                            self.state = State::SubIac;
-                        }
-                    }
-                    State::SubIac => self.state = if b == SE { State::Data } else { State::Sub },
                 }
-                if done {
-                    break;
+                State::Option(verb) => {
+                    self.state = State::Data;
+                    self.negotiate(verb, b).await?;
                 }
+                State::Sub => {
+                    if b == IAC {
+                        self.state = State::SubIac;
+                    }
+                }
+                State::SubIac => self.state = if b == SE { State::Data } else { State::Sub },
             }
-            self.stream.consume(used);
             if done {
-                return Ok(Some(line));
+                return Ok(Some(std::mem::take(&mut self.line)));
             }
         }
     }
@@ -300,6 +295,18 @@ mod tests {
         let mut replies = Vec::new();
         cr.read_to_end(&mut replies).await.unwrap();
         (lines, replies)
+    }
+
+    #[tokio::test]
+    async fn a_dropped_read_keeps_the_partial_line() {
+        let (client, server) = duplex(4096);
+        let mut t = TelnetTerminal::new(server, "test");
+        let (_cr, mut cw) = tokio::io::split(client);
+        cw.write_all(b"hel").await.unwrap();
+        let r = tokio::time::timeout(std::time::Duration::from_millis(50), t.read_line()).await;
+        assert!(r.is_err(), "no full line yet");
+        cw.write_all(b"lo\r\n").await.unwrap();
+        assert_eq!(t.read_line().await.unwrap().as_deref(), Some("hello"));
     }
 
     #[tokio::test]
