@@ -17,7 +17,7 @@ pub(crate) async fn users(State(web): State<Web>, headers: HeaderMap) -> Respons
     let Some(me) = web.session(&headers).await.filter(|m| m.sysop) else {
         return Redirect::to("/").into_response();
     };
-    let users = match web.store(|s| s.users()).await {
+    let users = match web.read_store(|s| s.users()).await {
         Ok(u) => u,
         Err(r) => return r,
     };
@@ -105,7 +105,7 @@ pub(crate) async fn queue(State(web): State<Web>, headers: HeaderMap) -> Respons
         return Redirect::to("/").into_response();
     };
     let (counts, held, unresolved) = match web
-        .store(|s| {
+        .read_store(|s| {
             Ok((
                 s.forward_counts()?,
                 s.held_messages()?.len(),

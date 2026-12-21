@@ -91,7 +91,7 @@ impl Client {
         }
         // What's due, as keys; each message is read only when it's tried
         // (F97).
-        let keys = match self.store.call(move |s| s.queue_keys(SMTP_QUEUE, Some(now), 100)).await {
+        let keys = match self.store.read(move |s| s.queue_keys(SMTP_QUEUE, Some(now), 100)).await {
             Ok(Ok(k)) => k,
             Ok(Err(e)) => return Err(format!("reading the queue: {e}")),
             Err(_) => return Err("the store isn't running".into()),
@@ -174,7 +174,7 @@ impl Client {
     /// requeues each with `ferrite-bbs forward requeue ID --to ADDRESS` if it
     /// should go again (F102). `Err` if the store couldn't say (F105).
     pub async fn uncertain(&self) -> Result<Vec<(i64, String)>, String> {
-        match self.store.call(|s| s.forward_uncertain(SMTP_QUEUE)).await {
+        match self.store.read(|s| s.forward_uncertain(SMTP_QUEUE)).await {
             Ok(Ok(found)) => Ok(found),
             Ok(Err(e)) => Err(e.to_string()),
             Err(_) => Err("the store isn't running".into()),
@@ -188,7 +188,7 @@ impl Client {
     ///
     /// [`uncertain`]: Self::uncertain
     pub async fn unresolved(&self) -> Result<Vec<ferrite_store::Unresolved>, String> {
-        match self.store.call(|s| s.forward_unresolved(SMTP_QUEUE)).await {
+        match self.store.read(|s| s.forward_unresolved(SMTP_QUEUE)).await {
             Ok(Ok(found)) => Ok(found),
             Ok(Err(e)) => Err(e.to_string()),
             Err(_) => Err("the store isn't running".into()),

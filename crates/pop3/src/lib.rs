@@ -259,7 +259,7 @@ impl Server {
                         (mb.area_id.unwrap_or(0), mb.messages[i].uid, mb.user_id);
                     let got = self
                         .store
-                        .call(move |s| s.read_message(area, uid, user_id))
+                        .read(move |s| s.read_message(area, uid, user_id))
                         .await
                         .map_err(io::Error::other)?;
                     let Ok(Some((_, raw))) = got else {
@@ -342,7 +342,7 @@ impl Server {
         let l = login.clone();
         let found = self
             .store
-            .call(move |s| s.user_by_login(&l))
+            .read(move |s| s.user_by_login(&l))
             .await
             .map_err(io::Error::other)?
             .map_err(io::Error::other)?;

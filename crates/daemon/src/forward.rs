@@ -20,7 +20,7 @@ use tokio::sync::watch;
 pub async fn answer<T: Terminal>(t: &mut T, fwd: &Forwarder, login: &str, sid: &str) {
     let l = login.to_string();
     let is_bbs = matches!(
-        fwd.store.call(move |s| s.user_by_login(&l)).await,
+        fwd.store.read(move |s| s.user_by_login(&l)).await,
         Ok(Ok(Some(u))) if u.has_role("bbs")
     );
     if !is_bbs {
@@ -144,7 +144,7 @@ async fn publish(
     registry: &crate::registry::Registry,
 ) -> Result<(), String> {
     registry.reconcile_partners(partners);
-    let counts = match store.call(|s| s.forward_counts()).await {
+    let counts = match store.read(|s| s.forward_counts()).await {
         Ok(Ok(c)) => c,
         Ok(Err(e)) => return Err(format!("reading queue counts: {e}")),
         Err(_) => return Err("the store isn't running".into()),
@@ -196,7 +196,7 @@ async fn due(store: &StoreHandle, p: &Partner) -> Result<(), String> {
         }
     }
     let call = p.call.to_uppercase();
-    match store.call(move |s| s.has_queued(&call)).await {
+    match store.read(move |s| s.has_queued(&call)).await {
         Ok(Ok(true)) => Ok(()),
         Ok(Ok(false)) => Err("nothing queued".into()),
         _ => Err("store unavailable".into()),

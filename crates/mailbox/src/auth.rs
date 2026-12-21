@@ -11,7 +11,7 @@ use ferrite_store::{StoreHandle, User};
 /// disabled. A failure waits a second, to slow guessing.
 pub async fn verify(store: &StoreHandle, login: &str, password: &str) -> Option<User> {
     let login = login.split('@').next().unwrap_or(login).trim().to_uppercase();
-    let user = store.call(move |s| s.user_by_login(&login)).await.ok()?.ok()?;
+    let user = store.read(move |s| s.user_by_login(&login)).await.ok()?.ok()?;
     let ok = match user
         .as_ref()
         .filter(|u| !u.has_role("disabled"))

@@ -40,7 +40,7 @@ async fn answer(cx: &Context, query: &str) -> String {
     }
     let login = q.split_whitespace().next().unwrap_or_default().to_uppercase();
     let l = login.clone();
-    match cx.store.call(move |s| s.user_by_login(&l)).await {
+    match cx.store.read(move |s| s.user_by_login(&l)).await {
         Ok(Ok(Some(u))) => {
             let last = u
                 .last_login_at

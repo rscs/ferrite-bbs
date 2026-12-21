@@ -240,7 +240,7 @@ impl Forwarder {
         let p = partner.to_string();
         let keys = self
             .store
-            .call(move |s| s.queue_keys(&p, None, 500))
+            .read(move |s| s.queue_keys(&p, None, 500))
             .await
             .map_err(io::Error::other)?
             .map_err(io::Error::other)?;
@@ -248,7 +248,7 @@ impl Forwarder {
         for key in keys {
             let Some(m) = self
                 .store
-                .call(move |s| s.queued_one(&key))
+                .read(move |s| s.queued_one(&key))
                 .await
                 .map_err(io::Error::other)?
                 .map_err(io::Error::other)?
@@ -417,7 +417,7 @@ impl Forwarder {
             partner.to_string(),
         );
         self.store
-            .call(move |s| -> ferrite_store::Result<Option<String>> {
+            .read(move |s| -> ferrite_store::Result<Option<String>> {
                 if let Some(b) = &bid
                     && s.bid_seen(&b.to_ascii_uppercase())?
                 {

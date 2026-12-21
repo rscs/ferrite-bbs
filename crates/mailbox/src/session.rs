@@ -213,7 +213,7 @@ async fn login<T: Terminal>(
             name.parse::<Callsign>().map(|c| c.without_ssid().to_string()).unwrap_or(name.clone());
         let user = {
             let l = login.clone();
-            cx.store.call(move |s| s.user_by_login(&l)).await.map_err(gone)?.map_err(store_err)?
+            cx.store.read(move |s| s.user_by_login(&l)).await.map_err(gone)?.map_err(store_err)?
         };
         if user.is_none() && cx.config.get().guest_login && name.parse::<Callsign>().is_ok() {
             if let Some(u) = find_or_guest(cx, &login, &name).await? {
@@ -324,6 +324,15 @@ impl<'a> Session<'a> {
         f: impl FnOnce(&mut ferrite_store::Store) -> ferrite_store::Result<R> + Send + 'static,
     ) -> io::Result<R> {
         self.cx.store.call(f).await.map_err(gone)?.map_err(store_err)
+    }
+
+    /// [`store`](Self::store) for a read, skipped if the session goes away
+    /// before it starts (F123).
+    async fn read_store<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&ferrite_store::Store) -> ferrite_store::Result<R> + Send + 'static,
+    ) -> io::Result<R> {
+        self.cx.store.read(f).await.map_err(gone)?.map_err(store_err)
     }
 
     async fn run<T: Terminal>(mut self, t: &mut T) -> io::Result<Ended> {
@@ -537,12 +546,12 @@ impl<'a> Session<'a> {
             return Ok(self.area_id);
         }
         let n = self.area.clone();
-        self.store(move |s| s.area_id(&n)).await
+        self.read_store(move |s| s.area_id(&n)).await
     }
 
     async fn select_area(&mut self, name: &str) -> io::Result<bool> {
         let n = name.to_ascii_lowercase();
-        let id = self.store(move |s| s.area_id(&n)).await?;
+        let id = self.read_store(move |s| s.area_id(&n)).await?;
         self.area = name.to_ascii_lowercase();
         self.area_id = id;
         Ok(id.is_some())
@@ -550,7 +559,7 @@ impl<'a> Session<'a> {
 
     async fn area_cmd<T: Terminal>(&mut self, t: &mut T, rest: &str) -> io::Result<()> {
         let uid = self.user.id;
-        let areas = self.store(move |s| s.areas(uid)).await?;
+        let areas = self.read_store(move |s| s.areas(uid)).await?;
         if rest.is_empty() {
             let mut out = String::from("Area         Msgs   New  Description\n");
             for a in areas.iter().filter(|a| self.can_read_area(&a.name, a.kind)) {
@@ -585,7 +594,7 @@ impl<'a> Session<'a> {
     async fn current_list(&self) -> io::Result<Vec<ListEntry>> {
         let Some(area) = self.area().await? else { return Ok(Vec::new()) };
         let uid = self.user.id;
-        let mut list = self.store(move |s| s.list_area(area, uid)).await?;
+        let mut list = self.read_store(move |s| s.list_area(area, uid)).await?;
         if !self.user.is_sysop() {
             list.retain(|e| e.held.is_none());
         }
@@ -594,7 +603,7 @@ impl<'a> Session<'a> {
 
     async fn unread_in_mailbox(&self) -> io::Result<i64> {
         let (uid, login) = (self.user.id, self.user.login.to_ascii_lowercase());
-        let areas = self.store(move |s| s.areas(uid)).await?;
+        let areas = self.read_store(move |s| s.areas(uid)).await?;
         Ok(areas.iter().find(|a| a.name == login).map_or(0, |a| a.unread))
     }
 
@@ -655,7 +664,7 @@ impl<'a> Session<'a> {
             return t.write_text(&format!("No message {n}.\n")).await;
         };
         let uid = self.user.id;
-        let got = self.store(move |s| s.read_message(area, n, uid)).await?;
+        let got = self.read_store(move |s| s.read_message(area, n, uid)).await?;
         let Some((entry, raw)) = got.filter(|(e, _)| e.held.is_none() || self.user.is_sysop())
         else {
             return t.write_text(&format!("No message {n}.\n")).await;
@@ -822,7 +831,7 @@ impl<'a> Session<'a> {
             return t.write_text(&format!("No message {n}.\n")).await;
         };
         let uid = self.user.id;
-        let Some((e, _)) = self.store(move |s| s.read_message(area, n, uid)).await? else {
+        let Some((e, _)) = self.read_store(move |s| s.read_message(area, n, uid)).await? else {
             return t.write_text(&format!("No message {n}.\n")).await;
         };
         let to = e.from_addr.clone().unwrap_or_default();
@@ -1143,7 +1152,7 @@ impl<'a> Session<'a> {
     }
 
     async fn users<T: Terminal>(&self, t: &mut T) -> io::Result<()> {
-        let users = self.store(|s| s.users()).await?;
+        let users = self.read_store(|s| s.users()).await?;
         let mut out = String::from("Login      Roles                 Name / home BBS\n");
         for u in users {
             let _ = writeln!(

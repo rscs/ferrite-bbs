@@ -402,7 +402,8 @@ pub async fn run_until(
                 "sessions": s.sessions.len(),
             })
         })
-        .with_permit(web_permit);
+        .with_permit(web_permit)
+        .with_places(registry.admission("web"), registry.handshakes());
         let registry = registry.clone();
         let record = {
             let (registry, https) = (registry.clone(), tls.is_some());
@@ -747,7 +748,7 @@ pub async fn run_until(
     }
     drain_work(&registry, &mut workers, drain).await;
     // What the store was given before this finishes first; then it closes.
-    if tokio::time::timeout(drain, store.call(|_| ())).await.is_err() {
+    if tokio::time::timeout(drain, store.read(|_| ())).await.is_err() {
         tracing::warn!("the store didn't finish in time");
     }
     store.shutdown();

@@ -223,6 +223,15 @@ impl Session {
         self.server.mailbox.store.call(f).await.map_err(io::Error::other)?.map_err(io::Error::other)
     }
 
+    /// [`store`](Self::store) for a read, skipped if the session goes away
+    /// before it starts (F123).
+    async fn read_store<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Store) -> ferrite_store::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        self.server.mailbox.store.read(f).await.map_err(io::Error::other)?.map_err(io::Error::other)
+    }
+
     /// Runs one command. False ends the session.
     async fn command(&mut self, io: &mut Io, line: &str) -> io::Result<bool> {
         let mut words = line.split_whitespace();
@@ -468,7 +477,7 @@ impl Session {
                 };
                 let (user_id, sees_held) = (user.id, access::sees_held(user));
                 let got = self
-                    .store(move |s| {
+                    .read_store(move |s| {
                         Ok(s.read_message(area, uid, user_id)?
                             .filter(|(e, _)| e.held.is_none() || sees_held))
                     })
@@ -600,7 +609,7 @@ impl Session {
     /// Every group the user may read.
     async fn groups(&self, user: &User) -> io::Result<Vec<Group>> {
         let uid = user.id;
-        let areas = self.store(move |s| s.areas(uid)).await?;
+        let areas = self.read_store(move |s| s.areas(uid)).await?;
         let sysop = user.is_sysop();
         Ok(areas
             .into_iter()
@@ -628,7 +637,7 @@ impl Session {
 
     async fn articles(&self, user: &User, area_id: i64) -> io::Result<Vec<ListEntry>> {
         let uid = user.id;
-        let mut list = self.store(move |s| s.list_area(area_id, uid)).await?;
+        let mut list = self.read_store(move |s| s.list_area(area_id, uid)).await?;
         if !access::sees_held(user) {
             list.retain(|e| e.held.is_none());
         }
@@ -647,7 +656,7 @@ impl Session {
     /// An article's Message-ID, or `None` if it no longer exists.
     async fn live_message_id(&self, area: i64, uid: i64) -> io::Result<Option<String>> {
         let host = self.server.hostname.clone();
-        let got = self.store(move |s| s.read_message(area, uid, 0)).await?;
+        let got = self.read_store(move |s| s.read_message(area, uid, 0)).await?;
         Ok(got.map(|(e, r)| message_id(&r.raw, e.message_id, &host)))
     }
 
@@ -706,7 +715,7 @@ impl Session {
         let areas: Vec<i64> = groups.iter().map(|g| g.area_id).collect();
         let (id, host, sees_held) =
             (id.to_string(), self.server.hostname.clone(), access::sees_held(user));
-        self.store(move |s| {
+        self.read_store(move |s| {
             for area in areas {
                 for e in s.list_area(area, 0)? {
                     if e.held.is_some() && !sees_held {
@@ -784,7 +793,7 @@ impl Session {
         };
         let host = self.server.hostname.clone();
         let got = self
-            .store(move |s| {
+            .read_store(move |s| {
                 let mut out = Vec::new();
                 for (area, uid, number) in wanted {
                     if let Some((e, r)) = s.read_message(area, uid, 0)? {

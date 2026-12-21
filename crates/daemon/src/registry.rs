@@ -4,7 +4,7 @@
 //! `status` and (later) `/health` read from it, so nothing is listening without
 //! being visible (review lesson: listeners were invisible in JNOS).
 
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use ferrite_config::Config;
@@ -80,6 +80,25 @@ pub struct StatusReport {
     pub partners_error: Option<String>,
     /// Connections in progress.
     pub sessions: Vec<SessionInfo>,
+    /// Places for connections: the overall limit first, then each service's,
+    /// then HTTPS handshakes; with what's in use and what was turned away
+    /// (F124).
+    #[serde(default)]
+    pub capacity: Vec<ferrite_core::admission::AdmissionStats>,
+    /// The store worker's queue (F123).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<StoreQueue>,
+}
+
+/// The store worker's queue, for `status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreQueue {
+    pub capacity: usize,
+    pub queued: usize,
+    pub running_ms: Option<u64>,
+    pub max_wait_ms: u64,
+    pub skipped: u64,
+    pub refused: u64,
 }
 
 /// An AX.25 link to a neighbor.
@@ -162,6 +181,15 @@ pub struct Registry {
     partners: RwLock<std::collections::BTreeMap<String, PartnerInfo>>,
     controls: std::sync::Mutex<Controls>,
     isolated: bool,
+    /// Every listener's connections together (F124).
+    connections: Arc<ferrite_core::admission::Admission>,
+    /// Each service's places, made on first use, inside `connections`.
+    services: std::sync::Mutex<
+        std::collections::BTreeMap<String, Arc<ferrite_core::admission::Admission>>,
+    >,
+    per_service: usize,
+    /// HTTPS handshakes in progress.
+    handshakes: Arc<ferrite_core::admission::Admission>,
 }
 
 impl Registry {
@@ -186,7 +214,33 @@ impl Registry {
             partners: RwLock::new(std::collections::BTreeMap::new()),
             controls: std::sync::Mutex::new(Controls::default()),
             isolated: config.station.isolated,
+            connections: ferrite_core::admission::Admission::new(
+                "connections",
+                config.limits.connections,
+            ),
+            services: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            per_service: config.limits.per_service,
+            handshakes: ferrite_core::admission::Admission::new(
+                "https handshakes",
+                config.limits.handshakes,
+            ),
         }
+    }
+
+    /// The places for `service`'s connections (every address it listens
+    /// on), inside the overall limit.
+    pub fn admission(&self, service: &str) -> Arc<ferrite_core::admission::Admission> {
+        self.services
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(service.to_string())
+            .or_insert_with(|| self.connections.child(service, self.per_service))
+            .clone()
+    }
+
+    /// The places for HTTPS handshakes in progress.
+    pub fn handshakes(&self) -> Arc<ferrite_core::admission::Admission> {
+        self.handshakes.clone()
     }
 
     /// Records a listener's state, replacing any earlier entry with the same name
@@ -365,6 +419,22 @@ impl Registry {
 
     pub fn status(&self) -> StatusReport {
         let listeners = self.listeners.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut capacity = vec![self.connections.stats()];
+        capacity.extend(
+            self.services.lock().unwrap_or_else(|e| e.into_inner()).values().map(|a| a.stats()),
+        );
+        capacity.push(self.handshakes.stats());
+        let store = self.store.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|h| {
+            let s = h.stats();
+            StoreQueue {
+                capacity: s.capacity,
+                queued: s.queued,
+                running_ms: s.running_ms,
+                max_wait_ms: s.max_wait_ms,
+                skipped: s.skipped,
+                refused: s.refused,
+            }
+        });
         StatusReport {
             version: env!("CARGO_PKG_VERSION").to_string(),
             pid: std::process::id(),
@@ -405,6 +475,8 @@ impl Registry {
                 .values()
                 .cloned()
                 .collect(),
+            capacity,
+            store,
         }
     }
 }
@@ -445,7 +517,7 @@ mod tests {
         // A slow job: the check doesn't wait for it.
         let slow = store.clone();
         let busy = rt.spawn(async move {
-            slow.call(|_| std::thread::sleep(std::time::Duration::from_millis(500))).await
+            slow.read(|_| std::thread::sleep(std::time::Duration::from_millis(500))).await
         });
         let t = Instant::now();
         assert!(r.ready());

@@ -386,7 +386,7 @@ impl Forwarder {
         let (p, from) = (partner.to_string(), *after);
         let batch = self
             .store
-            .call(move |s| s.forward_queue_after(&p, from, BATCH as i64))
+            .read(move |s| s.forward_queue_after(&p, from, BATCH as i64))
             .await
             .map_err(io::Error::other)?
             .map_err(io::Error::other)?;

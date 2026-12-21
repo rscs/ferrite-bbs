@@ -52,7 +52,17 @@ pub struct Web {
     permit: ferrite_core::Live<Vec<Cidr>>,
     sessions: Arc<Mutex<HashMap<String, Login>>>,
     health: Arc<dyn Fn() -> serde_json::Value + Send + Sync>,
+    /// Places for connections, and for HTTPS handshakes in progress (F124).
+    connections: Arc<Admission>,
+    handshakes: Arc<Admission>,
 }
+
+use ferrite_core::admission::{Admission, Ticket};
+
+/// Connections served at once, without [`Web::with_places`].
+pub const DEFAULT_CONNECTIONS: usize = 128;
+/// HTTPS handshakes in progress at once, without [`Web::with_places`].
+pub const DEFAULT_HANDSHAKES: usize = 32;
 
 impl std::fmt::Debug for Web {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -72,7 +82,19 @@ impl Web {
             permit: ferrite_core::Live::new(permit),
             sessions: Arc::default(),
             health: Arc::new(health),
+            connections: Admission::new("web", DEFAULT_CONNECTIONS),
+            handshakes: Admission::new("https handshakes", DEFAULT_HANDSHAKES),
         }
+    }
+
+    /// Counts connections in `connections` and HTTPS handshakes in
+    /// `handshakes` (the daemon's, so `status` shows them). A connection
+    /// with no place is closed as soon as it's accepted; one held until it
+    /// closes, however it ends.
+    pub fn with_places(mut self, connections: Arc<Admission>, handshakes: Arc<Admission>) -> Self {
+        self.connections = connections;
+        self.handshakes = handshakes;
+        self
     }
 
     /// Uses `permit` as the access list, shared with whoever updates it
@@ -120,9 +142,13 @@ impl Web {
         listener: tokio::net::TcpListener,
         stop: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
-        axum::serve(listener, self.router().into_make_service_with_connect_info::<Peer>())
-            .with_graceful_shutdown(stop)
-            .await
+        let places = self.connections.clone();
+        axum::serve(
+            PlainListener { inner: listener, places },
+            self.router().into_make_service_with_connect_info::<Peer>(),
+        )
+        .with_graceful_shutdown(stop)
+        .await
     }
 
     /// The session a request belongs to, with the account as the database
@@ -138,7 +164,7 @@ impl Web {
             sessions.get(&token).cloned()?
         };
         let login = cached.login.clone();
-        let user = match self.mailbox.store.call(move |s| s.user_by_login(&login)).await {
+        let user = match self.mailbox.store.read(move |s| s.user_by_login(&login)).await {
             Ok(Ok(u)) => u,
             // The store didn't answer: no session, rather than stale rights.
             _ => return None,
@@ -181,6 +207,18 @@ impl Web {
         }
     }
 
+    /// [`store`](Self::store) for a read, skipped if the request goes away
+    /// before it starts (F123).
+    async fn read_store<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&ferrite_store::Store) -> ferrite_store::Result<R> + Send + 'static,
+    ) -> Result<R, Response> {
+        match self.mailbox.store.read(f).await {
+            Ok(Ok(r)) => Ok(r),
+            _ => Err((StatusCode::INTERNAL_SERVER_ERROR, "store error").into_response()),
+        }
+    }
+
     /// Serves HTTPS on `listener` with the station certificate.
     pub async fn serve_tls(
         self,
@@ -199,6 +237,7 @@ impl Web {
     ) -> std::io::Result<()> {
         let local = listener.local_addr()?;
         let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let (places, handshaking) = (self.connections.clone(), self.handshakes.clone());
         // The accept loop is part of this future, not a detached task, and
         // owns the listener and the handshakes: when this future is dropped,
         // the port is free at once and handshakes in progress stop (F100).
@@ -210,11 +249,25 @@ impl Web {
                 tokio::select! {
                     accepted = listener.accept() => match accepted {
                         Ok((sock, peer)) => {
+                            // A connection's place, and a handshake's, before
+                            // any work (F124). The handshake's is given back
+                            // when it ends; the connection's travels with it
+                            // to the server and lasts as long as it does.
+                            let Some(place) = places.try_admit() else {
+                                tracing::debug!(%peer, "https: refused, too many connections");
+                                continue;
+                            };
+                            let Some(shaking) = handshaking.try_admit() else {
+                                tracing::debug!(%peer, "https: refused, too many handshakes");
+                                continue;
+                            };
                             let (tls, tx) = (tls.clone(), tx.clone());
                             handshakes.spawn(async move {
-                                match tls.accept(sock).await {
+                                let accepted = tls.accept(sock).await;
+                                drop(shaking);
+                                match accepted {
                                     Ok(s) => {
-                                        let _ = tx.send((s, peer)).await;
+                                        let _ = tx.send((Ticketed { io: s, _place: place }, peer)).await;
                                     }
                                     Err(e) => tracing::debug!(%peer, error = %e, "https: TLS handshake failed"),
                                 }
@@ -261,15 +314,111 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsL
     }
 }
 
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, PlainListener>>
+    for Peer
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, PlainListener>) -> Self {
+        Peer(*stream.remote_addr())
+    }
+}
+
+/// A connection with its place: given back when the connection is dropped.
+#[derive(Debug)]
+pub struct Ticketed<Io> {
+    io: Io,
+    _place: Ticket,
+}
+
+impl<Io: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Ticketed<Io> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<Io: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Ticketed<Io> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+}
+
+/// Plain HTTP connections, each with a place; one with none is closed at
+/// once (F124).
+#[derive(Debug)]
+pub struct PlainListener {
+    inner: tokio::net::TcpListener,
+    places: Arc<Admission>,
+}
+
+impl axum::serve::Listener for PlainListener {
+    type Io = Ticketed<tokio::net::TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.inner.accept().await {
+                Ok((io, peer)) => match self.places.try_admit() {
+                    Some(place) => {
+                        let _ = io.set_nodelay(true);
+                        return (Ticketed { io, _place: place }, peer);
+                    }
+                    None => tracing::debug!(%peer, "http: refused, too many connections"),
+                },
+                Err(e) => {
+                    tracing::warn!(error = %e, "http: accept failed");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
 /// TLS connections whose handshake has finished.
 #[derive(Debug)]
 pub struct TlsListener {
-    rx: tokio::sync::mpsc::Receiver<(ferrite_tls::BoxIo, SocketAddr)>,
+    rx: tokio::sync::mpsc::Receiver<(Ticketed<ferrite_tls::BoxIo>, SocketAddr)>,
     local: SocketAddr,
 }
 
 impl axum::serve::Listener for TlsListener {
-    type Io = ferrite_tls::BoxIo;
+    type Io = Ticketed<ferrite_tls::BoxIo>;
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
@@ -396,7 +545,7 @@ fn login_page(web: &Web, message: &str) -> Response {
 async fn home(State(web): State<Web>, headers: HeaderMap) -> Response {
     let Some(me) = web.session(&headers).await else { return login_page(&web, "") };
     let uid = me.user_id;
-    let areas = match web.store(move |s| s.areas(uid)).await {
+    let areas = match web.read_store(move |s| s.areas(uid)).await {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -434,7 +583,7 @@ struct LoginForm {
 async fn login(State(web): State<Web>, Form(f): Form<LoginForm>) -> Response {
     let login = f.login.trim().to_uppercase();
     let l = login.clone();
-    let user = match web.store(move |s| s.user_by_login(&l)).await {
+    let user = match web.read_store(move |s| s.user_by_login(&l)).await {
         Ok(u) => u,
         Err(r) => return r,
     };
@@ -538,7 +687,7 @@ async fn feed(State(web): State<Web>, headers: HeaderMap, Path(name): Path<Strin
     };
     let sysop = me.sysop;
     let entries = match web
-        .store(move |s| {
+        .read_store(move |s| {
             // The newest entries only, from the database (F96).
             let newest = s.list_area_page(id, 0, sysop, None, 0, FEED_ENTRIES as i64)?.entries;
             let mut out = Vec::with_capacity(newest.len());
@@ -621,7 +770,7 @@ async fn readable(web: &Web, me: &Login, name: &str) -> Result<Option<i64>, Resp
     let n = name.to_ascii_lowercase();
     let mine = n == me.login.to_ascii_lowercase();
     let found = web
-        .store(move |s| -> ferrite_store::Result<Option<(i64, AreaKind)>> {
+        .read_store(move |s| -> ferrite_store::Result<Option<(i64, AreaKind)>> {
             let Some(id) = s.area_id(&n)? else { return Ok(None) };
             let kind =
                 s.areas(0)?.into_iter().find(|a| a.id == id).map_or(AreaKind::Public, |a| a.kind);
@@ -694,7 +843,7 @@ async fn area(
     let wanted = q.page.unwrap_or(1).max(1);
     let f = filter.map(String::from);
     let listing = web
-        .store(move |s| {
+        .read_store(move |s| {
             let page = |n: usize| {
                 s.list_area_page(id, uid, sysop, f.as_deref(), ((n - 1) * PAGE) as i64, PAGE as i64)
             };
@@ -808,7 +957,7 @@ async fn search(
     let t = text.clone();
     // The newest matches only, chosen and counted in the database (F96).
     let found = web
-        .store(move |s| {
+        .read_store(move |s| {
             let areas = s.areas(uid)?;
             let visible: Vec<i64> = areas
                 .iter()
@@ -880,7 +1029,7 @@ async fn read(
     };
     let (uid, sysop) = (me.user_id, me.sysop);
     let got = match web
-        .store(move |s| {
+        .read_store(move |s| {
             let m = s.read_message(id, n, uid)?;
             // Neighbors, for previous and next links.
             let list: Vec<i64> = s
@@ -968,7 +1117,7 @@ async fn kill(
         Err(r) => return r,
     };
     let uid = me.user_id;
-    let found = match web.store(move |s| s.read_message(id, n, uid)).await {
+    let found = match web.read_store(move |s| s.read_message(id, n, uid)).await {
         Ok(f) => f,
         Err(r) => return r,
     };
@@ -1097,7 +1246,7 @@ async fn held(State(web): State<Web>, headers: HeaderMap) -> Response {
     let Some(me) = web.session(&headers).await.filter(|m| m.sysop) else {
         return Redirect::to("/").into_response();
     };
-    let list = match web.store(|s| s.held_messages()).await {
+    let list = match web.read_store(|s| s.held_messages()).await {
         Ok(l) => l,
         Err(r) => return r,
     };

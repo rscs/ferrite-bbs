@@ -96,7 +96,7 @@ impl Server {
         let outcome = self
             .mailbox
             .store
-            .call(move |store| {
+            .read(move |store| {
                 let dir = ferrite_mailbox::deliver::directory(store)?;
                 let router = Router::new((*routes).clone(), station, dir);
                 Ok::<_, ferrite_store::StoreError>(

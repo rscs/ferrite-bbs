@@ -106,14 +106,14 @@ impl Conn {
     async fn user(&self, login: &str) -> Option<User> {
         let login = login.trim().to_uppercase();
         let u =
-            self.server.mailbox.store.call(move |s| s.user_by_login(&login)).await.ok()?.ok()?;
+            self.server.mailbox.store.read(move |s| s.user_by_login(&login)).await.ok()?.ok()?;
         u.filter(|u| !u.has_role("disabled"))
     }
 
     async fn has_key(&self, user: &User, key: &PublicKey) -> bool {
         let Ok(wanted) = ferrite_mailbox::auth::stored_ssh_key(key) else { return false };
         let id = user.id;
-        match self.server.mailbox.store.call(move |s| s.ssh_keys(id)).await {
+        match self.server.mailbox.store.read(move |s| s.ssh_keys(id)).await {
             Ok(Ok(keys)) => keys.contains(&wanted),
             _ => false,
         }

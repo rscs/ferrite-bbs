@@ -40,7 +40,7 @@ pub(crate) async fn settings(
     let Some(me) = web.session(&headers).await else { return Redirect::to("/").into_response() };
     let login = me.login.clone();
     let (user, keys) = match web
-        .store(move |s| {
+        .read_store(move |s| {
             let u = s.user_by_login(&login)?;
             let keys = match &u {
                 Some(u) => s.ssh_keys(u.id)?,

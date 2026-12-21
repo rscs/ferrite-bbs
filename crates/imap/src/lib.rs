@@ -246,6 +246,15 @@ impl Session {
         self.server.store.call(f).await.map_err(io::Error::other)?.map_err(io::Error::other)
     }
 
+    /// [`store`](Self::store) for a read, skipped if this session goes away
+    /// before it starts (F123).
+    async fn read_store<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&ferrite_store::Store) -> ferrite_store::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        self.server.store.read(f).await.map_err(io::Error::other)?.map_err(io::Error::other)
+    }
+
     async fn command(&mut self, io: &mut Io, line: &[u8]) -> io::Result<Flow> {
         let text = String::from_utf8_lossy(line);
         let tag = text.split(' ').next().unwrap_or_default();
@@ -711,7 +720,7 @@ impl Session {
     /// Every folder the user may open.
     async fn folders(&self, user: &User) -> io::Result<Vec<Folder>> {
         let uid = user.id;
-        let areas = self.store(move |s| s.areas(uid)).await?;
+        let areas = self.read_store(move |s| s.areas(uid)).await?;
         let own = user.login.to_ascii_lowercase();
         let sysop = user.is_sysop();
         let mut out = Vec::new();
@@ -746,7 +755,7 @@ impl Session {
             });
         }
         let (sent_next, drafts_next) =
-            self.store(|s| Ok((s.sent_next_uid()?, s.drafts_next_uid()?))).await?;
+            self.read_store(|s| Ok((s.sent_next_uid()?, s.drafts_next_uid()?))).await?;
         for (name, kind) in SPECIAL {
             out.push(Folder {
                 name: name.into(),
@@ -775,9 +784,9 @@ impl Session {
     async fn list(&self, user: &User, folder: &Folder) -> io::Result<Vec<Msg>> {
         let (uid, login, area_id) = (user.id, user.login.clone(), folder.area_id);
         let mut list = match folder.kind {
-            Kind::Area => self.store(move |s| s.list_area(area_id, uid)).await?,
-            Kind::Sent => self.store(move |s| s.sent_by(uid, &login)).await?,
-            Kind::Drafts => self.store(move |s| s.drafts(uid)).await?,
+            Kind::Area => self.read_store(move |s| s.list_area(area_id, uid)).await?,
+            Kind::Sent => self.read_store(move |s| s.sent_by(uid, &login)).await?,
+            Kind::Drafts => self.read_store(move |s| s.drafts(uid)).await?,
             Kind::Trash => Vec::new(),
         };
         if !access::sees_held(user) {
@@ -1117,11 +1126,11 @@ impl Session {
         let (area, user_id) = (folder.area_id, user.id);
         match folder.kind {
             Kind::Area => Ok(self
-                .store(move |s| s.read_message(area, uid, user_id))
+                .read_store(move |s| s.read_message(area, uid, user_id))
                 .await?
                 .map(|(_, r)| r.raw)),
-            Kind::Sent => self.store(move |s| s.message_raw(uid)).await,
-            Kind::Drafts => self.store(move |s| s.draft_raw(user_id, uid)).await,
+            Kind::Sent => self.read_store(move |s| s.message_raw(uid)).await,
+            Kind::Drafts => self.read_store(move |s| s.draft_raw(user_id, uid)).await,
             Kind::Trash => Ok(None),
         }
     }
@@ -1285,7 +1294,7 @@ impl Session {
                 let login = user.login.clone();
                 if let Some(mid) = header_field(raw, "message-id") {
                     let (l, user_id) = (login.clone(), user.id);
-                    if self.store(move |s| s.sent_has_message_id(user_id, &l, &mid)).await? {
+                    if self.read_store(move |s| s.sent_has_message_id(user_id, &l, &mid)).await? {
                         tracing::debug!(user = %login, "imap: APPEND to Sent is a copy of a sent message");
                         return Ok(format!("{tag} OK APPEND completed\r\n"));
                     }

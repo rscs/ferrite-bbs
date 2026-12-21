@@ -205,3 +205,11 @@ guest_login = true
 # files. Point these at certbot's output; they're reloaded when they change.
 # cert = "/etc/letsencrypt/live/q1abc.example.org/fullchain.pem"
 # key = "/etc/letsencrypt/live/q1abc.example.org/privkey.pem"
+
+[limits]
+# Network connections served at once. One beyond a limit is closed as soon as
+# it's accepted, and `status` counts it. The admin socket isn't counted.
+# Changes take effect at the next restart.
+# connections = 512      # every listener together
+# per_service = 128      # one service (telnet, smtp, imaps, web, ...), all its addresses
+# handshakes = 32        # HTTPS handshakes in progress

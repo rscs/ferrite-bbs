@@ -66,6 +66,10 @@ async fn run<F, Fut>(
     tracing::info!(service = name, %addr, "listening");
     record(ListenerState::Listening);
     let handle = Arc::new(handle);
+    // This service's places, shared by its addresses, inside the overall
+    // limit (F124). Refusals are logged once in a while, not each time.
+    let places = registry.admission(name);
+    let mut full = ferrite_core::trouble::Trouble::new(std::time::Duration::from_secs(600));
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
@@ -74,9 +78,27 @@ async fn run<F, Fut>(
                         tracing::info!(service = name, %peer, "connection refused by access list");
                         continue;
                     }
+                    // A place before any work: held by the task, and given
+                    // back however it ends.
+                    let now = std::time::Instant::now();
+                    let Some(ticket) = places.try_admit() else {
+                        if let ferrite_core::trouble::Say::Failing { repeats, .. } = full.failed(now) {
+                            tracing::warn!(
+                                service = name,
+                                %peer,
+                                refused = repeats,
+                                "connection refused: too many at once ([limits])"
+                            );
+                        }
+                        continue;
+                    };
+                    if let ferrite_core::trouble::Say::Recovered { after } = full.ok(now) {
+                        tracing::info!(service = name, after = ?after, "accepting connections again");
+                    }
                     let _ = stream.set_nodelay(true);
                     let (handle, registry) = (handle.clone(), registry.clone());
                     tokio::spawn(async move {
+                        let _ticket = ticket;
                         let _guard = registry.session(name, &peer.to_string());
                         handle(stream, peer).await;
                     });

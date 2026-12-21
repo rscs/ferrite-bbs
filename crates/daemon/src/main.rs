@@ -920,6 +920,37 @@ fn print_status(r: &StatusReport) {
             println!("  {:<8} {:<40} since {}", x.service, x.peer, x.since);
         }
     }
+    print!("{}", capacity_text(&r.capacity, r.store.as_ref()));
+}
+
+/// The capacity part of `status`: places in use per limit, what was turned
+/// away, and the store worker's queue (F123, F124).
+fn capacity_text(
+    places: &[ferrite_core::admission::AdmissionStats],
+    store: Option<&ferrite_daemon::registry::StoreQueue>,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    if !places.is_empty() {
+        out.push_str("capacity\n");
+        for p in places {
+            let refused =
+                if p.refused > 0 { format!(", {} turned away", p.refused) } else { String::new() };
+            let _ = writeln!(out, "  {:<18} {:>4} of {:<4}{refused}", p.name, p.active, p.limit);
+        }
+    }
+    if let Some(q) = store {
+        let running = match q.running_ms {
+            Some(ms) => format!(", a job running for {ms} ms"),
+            None => String::new(),
+        };
+        let _ = writeln!(
+            out,
+            "store      {} queued of {}{running}; longest wait {} ms; {} reads skipped, {} refused",
+            q.queued, q.capacity, q.max_wait_ms, q.skipped, q.refused
+        );
+    }
+    out
 }
 
 /// The links part of `status`: each link's state and backlog, and the NET/ROM

@@ -71,6 +71,48 @@ pub struct Config {
     pub wp: WhitePages,
     #[serde(default)]
     pub tls: Option<TlsFiles>,
+    #[serde(default)]
+    pub limits: Limits,
+}
+
+/// How many network connections are served at once (F124). A connection
+/// beyond a limit is closed as soon as it's accepted. The admin socket isn't
+/// counted, so the operator can always get in.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    /// Every listener's connections together.
+    #[serde(default = "default_connections")]
+    pub connections: usize,
+    /// One service's connections (all its addresses together): telnet,
+    /// SMTP, POP3, IMAP, NNTP, IRC, SSH, finger, the web.
+    #[serde(default = "default_per_service")]
+    pub per_service: usize,
+    /// HTTPS handshakes in progress at once, inside the web's connections.
+    #[serde(default = "default_handshakes")]
+    pub handshakes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            connections: default_connections(),
+            per_service: default_per_service(),
+            handshakes: default_handshakes(),
+        }
+    }
+}
+
+fn default_connections() -> usize {
+    512
+}
+
+fn default_per_service() -> usize {
+    128
+}
+
+fn default_handshakes() -> usize {
+    32
 }
 
 /// The server certificate for every TLS service: PEM files, typically kept up

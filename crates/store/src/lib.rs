@@ -14,7 +14,7 @@ mod handle;
 mod mailbox;
 mod schema;
 
-pub use handle::{StoreGone, StoreHandle};
+pub use handle::{DEFAULT_CAPACITY, StoreBusy, StoreGone, StoreHandle, StoreStats};
 pub use mailbox::{
     AreaPage, AreaSummary, DeliveryRow, ListEntry, QueueKey, QueuedMessage, Refiled, Requeue,
     Requeued, Unresolved, User,
