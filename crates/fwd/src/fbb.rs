@@ -39,7 +39,7 @@ use ferrite_mailbox::Terminal;
 use ferrite_store::QueuedMessage;
 
 use crate::lzhuf;
-use crate::proto::{Forwarder, Proposal, Summary, closed, read};
+use crate::proto::{Forwarder, Proposal, Receipt, Summary, closed, read};
 
 /// Proposals per batch, as FBB allows.
 const BATCH: usize = 5;
@@ -297,8 +297,10 @@ enum Heard {
     Proposals,
     /// FF: the partner has nothing.
     Nothing,
-    /// FQ, a disconnect, or an abort.
-    End,
+    /// FQ: the session is over, normally.
+    Quit,
+    /// `***` from the partner, or the connection dropped.
+    Aborted(String),
 }
 
 impl Forwarder {
@@ -310,55 +312,90 @@ impl Forwarder {
         caller: bool,
         summary: &mut Summary,
     ) -> io::Result<()> {
-        let mut offered: HashSet<i64> = HashSet::new();
+        // The last message id offered: the session pages through the queue.
+        let mut after = 0;
+        // Sent, but not yet confirmed: the partner's next normal turn says it
+        // got them. An abort or a dropped connection leaves them queued, to be
+        // offered again (its BID check stops a duplicate).
+        let mut unconfirmed: Vec<i64> = Vec::new();
         let mut their_ff = false;
         let mut our_turn = caller;
         loop {
             if our_turn {
-                let sent = self.fbb_propose(t, partner, &mut offered, summary).await?;
-                if !sent {
-                    if their_ff {
+                match self.fbb_propose(t, partner, &mut after, summary).await? {
+                    Some(sent) => unconfirmed = sent,
+                    None if their_ff => {
                         t.write_text("FQ\n").await?;
                         return Ok(());
                     }
-                    t.write_text("FF\n").await?;
+                    None => t.write_text("FF\n").await?,
                 }
                 our_turn = false;
             } else {
-                match self.fbb_hear(t, partner, summary).await? {
+                let heard = self.fbb_hear(t, partner, summary).await?;
+                if let Heard::Aborted(why) = heard {
+                    return Err(io::Error::other(format!(
+                        "partner aborted ({why}); {} message(s) stay queued",
+                        unconfirmed.len()
+                    )));
+                }
+                self.confirm(partner, std::mem::take(&mut unconfirmed), summary).await?;
+                match heard {
                     Heard::Proposals => their_ff = false,
                     Heard::Nothing => their_ff = true,
-                    Heard::End => return Ok(()),
+                    Heard::Quit | Heard::Aborted(_) => return Ok(()),
                 }
                 our_turn = true;
             }
         }
     }
 
-    /// Offers the next batch and sends what's accepted. Returns false if there
-    /// was nothing to offer.
+    /// Marks messages the partner has confirmed as sent.
+    async fn confirm(&self, partner: &str, ids: Vec<i64>, summary: &mut Summary) -> io::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let (p, n) = (partner.to_string(), ids.len());
+        self.store
+            .call(move |s| {
+                s.transaction(|tx| {
+                    for id in &ids {
+                        tx.set_forward_state(*id, &p, "sent")?;
+                    }
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)?;
+        summary.sent += n;
+        Ok(())
+    }
+
+    /// Offers the next batch (after message id `after`) and sends what's
+    /// accepted. Returns the ids sent, to be confirmed by the partner's next
+    /// turn; `None` if there was nothing to offer. Rejections and deferrals
+    /// are recorded at once.
     async fn fbb_propose<T: Terminal>(
         &self,
         t: &mut T,
         partner: &str,
-        offered: &mut HashSet<i64>,
+        after: &mut i64,
         summary: &mut Summary,
-    ) -> io::Result<bool> {
-        let p = partner.to_string();
-        let queue = self
+    ) -> io::Result<Option<Vec<i64>>> {
+        let (p, from) = (partner.to_string(), *after);
+        let batch = self
             .store
-            .call(move |s| s.forward_queue(&p, 500))
+            .call(move |s| s.forward_queue_after(&p, from, BATCH as i64))
             .await
             .map_err(io::Error::other)?
             .map_err(io::Error::other)?;
-        let batch: Vec<QueuedMessage> =
-            queue.into_iter().filter(|m| !offered.contains(&m.message_id)).take(BATCH).collect();
         if batch.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let mut lines = String::new();
         for m in &batch {
-            offered.insert(m.message_id);
+            *after = (*after).max(m.message_id);
             lines.push_str(&self.fbb_proposal(m, partner).line());
             lines.push('\n');
         }
@@ -379,6 +416,7 @@ impl Forwarder {
             }
         };
         let mut states = Vec::new();
+        let mut sent = Vec::new();
         for (m, a) in batch.iter().zip(&answers) {
             match a {
                 Answer::Accept => {
@@ -389,8 +427,7 @@ impl Forwarder {
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or("(no subject)");
                     t.write_bytes(&encode_message(subject, &text)).await?;
-                    summary.sent += 1;
-                    states.push((m.message_id, "sent"));
+                    sent.push(m.message_id);
                 }
                 // They have it or won't take it: either way, done with it.
                 Answer::Reject => {
@@ -413,7 +450,7 @@ impl Forwarder {
             .await
             .map_err(io::Error::other)?
             .map_err(io::Error::other)?;
-        Ok(true)
+        Ok(Some(sent))
     }
 
     fn fbb_proposal(&self, m: &QueuedMessage, partner: &str) -> FbbProposal {
@@ -446,7 +483,9 @@ impl Forwarder {
     ) -> io::Result<Heard> {
         let mut props: Vec<FbbProposal> = Vec::new();
         loop {
-            let Some(line) = read(t).await? else { return Ok(Heard::End) };
+            let Some(line) = read(t).await? else {
+                return Ok(Heard::Aborted("disconnected".into()));
+            };
             let line = line.trim();
             let upper = line.to_ascii_uppercase();
             if line.is_empty() {
@@ -458,8 +497,11 @@ impl Forwarder {
             if upper == "FF" && props.is_empty() {
                 return Ok(Heard::Nothing);
             }
-            if upper == "FQ" || upper.starts_with("***") {
-                return Ok(Heard::End);
+            if upper == "FQ" {
+                return Ok(Heard::Quit);
+            }
+            if upper.starts_with("***") {
+                return Ok(Heard::Aborted(line.to_string()));
             }
             if upper.starts_with("FA ") || upper.starts_with("FB ") {
                 match FbbProposal::parse(line) {
@@ -505,8 +547,17 @@ impl Forwarder {
                     return Err(io::Error::other(format!("message {}: {e}", p.bid)));
                 }
             };
-            self.store_received(&p.as_proposal(), m.title.trim(), &m.text, partner, summary)
-                .await?;
+            match self
+                .store_received(&p.as_proposal(), m.title.trim(), &m.text, partner, summary)
+                .await?
+            {
+                Receipt::Stored | Receipt::Duplicate => {}
+                Receipt::Failed(e) => {
+                    // The partner must keep it: say so, and end here.
+                    let _ = t.write_text(&format!("*** not stored: {e}\n")).await;
+                    return Err(io::Error::other(format!("message {} not stored: {e}", p.bid)));
+                }
+            }
         }
         Ok(Heard::Proposals)
     }

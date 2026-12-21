@@ -113,6 +113,17 @@ enum Turn {
     Done,
 }
 
+/// What became of a message received from a partner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Receipt {
+    Stored,
+    /// Already here (its BID was seen): fine, the partner can let go.
+    Duplicate,
+    /// Not stored. The partner must keep it: we say so instead of the success
+    /// prompt, and end the session.
+    Failed(String),
+}
+
 impl Forwarder {
     pub(crate) fn own(&self) -> String {
         self.station.callsign.base().to_string()
@@ -279,7 +290,7 @@ impl Forwarder {
         body.extend_from_slice(body_of(&m.raw));
         for line in body.split(|&b| b == b'\n') {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let mut out = line.to_vec();
+            let mut out = ascii_line(line);
             out.extend_from_slice(b"\r\n");
             t.write_raw(&out).await?;
         }
@@ -337,8 +348,14 @@ impl Forwarder {
                 body.extend_from_slice(&line);
                 body.extend_from_slice(b"\r\n");
             }
-            if self.store_received(&p, subject.trim(), &body, partner, summary).await? {
-                received += 1;
+            match self.store_received(&p, subject.trim(), &body, partner, summary).await? {
+                Receipt::Stored => received += 1,
+                Receipt::Duplicate => {}
+                Receipt::Failed(e) => {
+                    // No prompt: the partner must not take this as delivered.
+                    let _ = t.write_text(&format!("*** not stored: {e}\n")).await;
+                    return Err(io::Error::other(format!("received message not stored: {e}")));
+                }
             }
             t.write_text(">\n").await?;
         }
@@ -348,6 +365,13 @@ impl Forwarder {
     pub(crate) async fn decline(&self, p: &Proposal, partner: &str) -> io::Result<Option<String>> {
         if p.kind == MessageType::Bulletin && p.bid.is_none() {
             return Ok(Some("bulletin without a BID".into()));
+        }
+        // Checked now, so a BID that can't be stored is refused up front
+        // rather than accepted and lost.
+        if let Some(b) = &p.bid
+            && let Err(e) = b.parse::<ferrite_core::Bid>()
+        {
+            return Ok(Some(format!("bad BID: {e}")));
         }
         let (bid, routes, station, to, kind, from, partner) = (
             p.bid.clone(),
@@ -392,7 +416,7 @@ impl Forwarder {
         body: &[u8],
         partner: &str,
         summary: &mut Summary,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Receipt> {
         let trail = rline::parse(body);
         let now = jiff::Timestamp::now().as_second();
         let origin = rline::origin_time(&trail);
@@ -451,15 +475,15 @@ impl Forwarder {
             Ok(posted) => {
                 summary.received += 1;
                 tracing::info!(bid = %posted.bid, to = %p.to, "forwarding: received");
-                Ok(true)
+                Ok(Receipt::Stored)
             }
             Err(PostError::DuplicateBid(b)) => {
                 tracing::info!(bid = %b, "forwarding: duplicate on arrival; dropped");
-                Ok(false)
+                Ok(Receipt::Duplicate)
             }
             Err(e) => {
                 tracing::warn!(error = %e, to = %p.to, "forwarding: received message not stored");
-                Ok(false)
+                Ok(Receipt::Failed(e.to_string()))
             }
         }
     }
@@ -491,6 +515,18 @@ async fn wait_prompt<T: Terminal>(t: &mut T) -> io::Result<()> {
     }
 }
 
+/// A body line made safe to send in an ASCII exchange, where a line `/EX`
+/// or a Ctrl-Z ends the message. A line that is `/EX` (in any case, with any
+/// spacing) goes out with a leading space, so it stays text; Ctrl-Z bytes are
+/// dropped. Everything else goes as it is.
+fn ascii_line(line: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = line.iter().copied().filter(|&b| b != 0x1a).collect();
+    if out.trim_ascii().eq_ignore_ascii_case(b"/EX") {
+        out.insert(0, b' ');
+    }
+    out
+}
+
 pub(crate) fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, "forwarding partner disconnected")
 }
@@ -509,6 +545,16 @@ fn body_of(raw: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn end_markers_in_a_body_stay_text() {
+        assert_eq!(ascii_line(b"/EX"), b" /EX");
+        assert_eq!(ascii_line(b"/ex"), b" /ex");
+        assert_eq!(ascii_line(b"  /Ex  "), b"   /Ex  ");
+        assert_eq!(ascii_line(b"text\x1a"), b"text");
+        assert_eq!(ascii_line(b"\x1amore"), b"more");
+        assert_eq!(ascii_line(b"/EXIT plan"), b"/EXIT plan", "only a line that is /EX");
+    }
 
     #[test]
     fn proposals_round_trip() {

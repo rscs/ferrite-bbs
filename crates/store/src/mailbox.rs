@@ -159,7 +159,19 @@ impl Store {
     /// Messages queued for `partner` that are pending or deferred, oldest
     /// first, at most `limit`.
     pub fn forward_queue(&self, partner: &str, limit: i64) -> Result<Vec<QueuedMessage>> {
-        self.queued(partner, None, limit)
+        self.queued(partner, None, 0, limit)
+    }
+
+    /// Like [`forward_queue`](Self::forward_queue), but only messages after
+    /// `after_id`: a session pages through the queue, so what it offered and
+    /// the partner deferred can't hide what comes next.
+    pub fn forward_queue_after(
+        &self,
+        partner: &str,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<QueuedMessage>> {
+        self.queued(partner, None, after_id, limit)
     }
 
     /// Like [`forward_queue`](Self::forward_queue), but only what's due by
@@ -167,21 +179,28 @@ impl Store {
     /// applies after that, so messages waiting out a backoff can't crowd out
     /// one that's ready. Soonest due first.
     pub fn due_queue(&self, partner: &str, now: i64, limit: i64) -> Result<Vec<QueuedMessage>> {
-        self.queued(partner, Some(now), limit)
+        self.queued(partner, Some(now), 0, limit)
     }
 
-    fn queued(&self, partner: &str, due_by: Option<i64>, limit: i64) -> Result<Vec<QueuedMessage>> {
+    fn queued(
+        &self,
+        partner: &str,
+        due_by: Option<i64>,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<QueuedMessage>> {
         let mut stmt = self.conn.prepare(
             "SELECT q.message_id, q.partner, q.attempts, q.updated_at, m.bid, m.kind,
                     m.to_addr, m.from_addr, m.subject, m.raw, m.received_at
              FROM forward_queue q JOIN messages m ON m.id = q.message_id
              WHERE q.partner = ?1 AND q.state IN ('pending', 'deferred')
                AND (?3 IS NULL OR q.next_attempt_at IS NULL OR q.next_attempt_at <= ?3)
+               AND q.message_id > ?4
              ORDER BY CASE WHEN ?3 IS NULL THEN 0 ELSE COALESCE(q.next_attempt_at, 0) END,
                       q.message_id
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![partner, limit, due_by], |r| {
+        let rows = stmt.query_map(params![partner, limit, due_by, after_id], |r| {
             Ok(QueuedMessage {
                 message_id: r.get(0)?,
                 partner: r.get(1)?,

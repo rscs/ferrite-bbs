@@ -171,3 +171,13 @@ async fn a_message_that_has_been_here_is_held_as_a_loop() {
     // Held, so A doesn't forward it on.
     assert!(a.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn review_ascii_roundtrip() {
+    let a = station("Q1ABC", "Q2XYZ");
+    let b = station("Q2XYZ", "Q1ABC");
+    post(&a, "tech@ww", MessageType::Bulletin, "test", "first\r\n/EX\r\nlast paragraph\r\n").await;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(4), session(&a, &b)).await;
+    let raw = area_bodies(&b, "tech").await;
+    assert!(raw.iter().any(|s| s.contains("last paragraph")), "result={result:?} stored={raw:?}");
+}

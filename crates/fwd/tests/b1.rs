@@ -240,3 +240,63 @@ async fn a_corrupt_block_ends_the_session_without_storing() {
     assert!(reply.unwrap_or_default().starts_with("***"), "the partner is told");
     assert_eq!(b.store.call(|s| s.count(Table::Messages)).await.unwrap().unwrap(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn review_b1_abort_after_accept() {
+    let a = station("Q1ABC", "Q2XYZ");
+    post(&a, "tech@ww", MessageType::Bulletin, "test", b"example\r\n").await;
+    let mut t = support::Script::new(
+        format!("{}\r>\rFS +\r*** block error\r", ferrite_mailbox::SID_B1).as_bytes(),
+    );
+    let r = a.call(&mut t, "Q2XYZ").await;
+    assert!(t.written.contains(&1));
+    let q = a.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap();
+    assert_eq!(q.len(), 1, "after remote abort: {r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn review_deferred_batch() {
+    let a = station("Q1ABC", "Q2XYZ");
+    for _ in 0..501 {
+        post(&a, "tech@ww", MessageType::Bulletin, "test", b"data\r\n").await;
+    }
+    let input =
+        format!("{}\r>\r{}FS +\rFF\r", ferrite_mailbox::SID_B1, "FS =====\rFF\r".repeat(100));
+    let mut t = support::Script::new(input.as_bytes());
+    let summary = a.call(&mut t, "Q2XYZ").await.unwrap();
+    assert_eq!(
+        summary.sent,
+        1,
+        "proposals made: {}",
+        lines(&t.written).iter().filter(|l| l.starts_with("FA ")).count()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn review_failed_post_ack() {
+    let b = station("Q2XYZ", "Q1ABC");
+    let mut t = support::Script::new(
+        b"SB tech @ ww < Q1ABC $1234567890123\rsubject\rbody\r/EX\r*** Done\r",
+    );
+    let result = b.answer(&mut t, "Q1ABC", &ferrite_fwd::sid::ours()).await;
+    let reply = String::from_utf8_lossy(&t.written);
+    assert!(
+        !(reply.contains("OK\r>\r") && area_bodies(&b, "tech").await.is_empty()),
+        "reply={reply:?}, result={result:?}"
+    );
+}
+
+/// F15: the peer accepts two messages and the connection drops right after
+/// the last block goes out. Nothing confirmed their arrival, so both stay
+/// queued, to be offered again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disconnect_after_the_blocks_leaves_them_queued() {
+    let a = station("Q1ABC", "Q2XYZ");
+    post(&a, "tech@ww", MessageType::Bulletin, "one", b"first\r\n").await;
+    post(&a, "tech@ww", MessageType::Bulletin, "two", b"second\r\n").await;
+    let mut t = support::Script::new(format!("{}\r>\rFS ++\r", ferrite_mailbox::SID_B1).as_bytes());
+    let r = a.call(&mut t, "Q2XYZ").await;
+    assert!(r.is_err(), "{r:?}");
+    let q = a.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap();
+    assert_eq!(q.len(), 2);
+}
