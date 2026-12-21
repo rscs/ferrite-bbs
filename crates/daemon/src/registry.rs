@@ -101,6 +101,7 @@ pub struct Registry {
     links: RwLock<Vec<LinkInfo>>,
     partners: RwLock<std::collections::BTreeMap<String, PartnerInfo>>,
     controls: std::sync::Mutex<Controls>,
+    isolated: bool,
 }
 
 impl Registry {
@@ -116,6 +117,7 @@ impl Registry {
             links: RwLock::new(Vec::new()),
             partners: RwLock::new(std::collections::BTreeMap::new()),
             controls: std::sync::Mutex::new(Controls::default()),
+            isolated: config.station.isolated,
         }
     }
 
@@ -165,6 +167,12 @@ impl Registry {
 
     /// Asks the scheduler to forward now: to one partner, or all.
     pub fn kick(&self, partner: Option<String>) -> Result<(), String> {
+        if self.isolated {
+            return Err(
+                "this station is isolated ([station] isolated = true): it doesn't call partners"
+                    .into(),
+            );
+        }
         if let Some(p) = &partner {
             let known = self
                 .partners

@@ -237,6 +237,9 @@ fn check_config(config_path: PathBuf) -> anyhow::Result<ExitCode> {
             }
             println!("{}: OK", config_path.display());
             println!("  station   {}", loaded.config.station.callsign);
+            if loaded.config.station.isolated {
+                println!("  isolated  yes: nothing goes out");
+            }
             println!("  data dir  {}", loaded.config.paths.data_dir.display());
             println!("  admin     {}", loaded.admin_socket().display());
             let routes = &loaded.config.paths.routes_file;
@@ -456,7 +459,12 @@ fn print_status(r: &StatusReport) {
         uptime(r.uptime_seconds),
         r.started_at
     );
-    println!("station    {station}");
+    let isolated = r.config.pointer("/station/isolated").and_then(|v| v.as_bool()) == Some(true);
+    if isolated {
+        println!("station    {station}  ISOLATED: nothing goes out");
+    } else {
+        println!("station    {station}");
+    }
     println!("config     {}", r.config_path);
     if r.listeners.is_empty() {
         println!("listeners  none");

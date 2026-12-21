@@ -56,7 +56,8 @@ ferrite-bbs translate-jnos ~/jnos --config /tmp/ferrite.toml --output /tmp/route
 Both commands report anything they couldn't translate exactly. Read those
 reports, then compare the results with `packaging/ferrite.toml.example`.
 
-**Comment out `[netrom]` and every `[[axip]]` section for now.**
+**Comment out `[netrom]` and every `[[axip]]` section for now** (not
+needed on an isolated test server: see section 5).
 `convert-jnos-config` writes them from JNOS's `attach axip` and `netrom`
 lines, ready to use. Until Stage B, JNOS still owns the link, and two stacks on
 one AXIP link would fight over it.
@@ -109,7 +110,77 @@ The import checks every area file byte for byte. The replay shows any message
 the new rules would file somewhere other than where JNOS put it. Fix the rules
 and replay again until there are no differences you can't explain.
 
-## 5. Stage A: ferrite is the BBS
+## 5. A test server first (optional)
+
+You can run all of this on a separate server first, with a copy of the JNOS
+files, and use it for as long as you like before the cutover. Steps 1 to 4
+are the same there. Then add one line to `ferrite.toml`:
+
+```toml
+[station]
+callsign = "Q1ABC"
+isolated = true
+```
+
+An isolated station sends nothing out. It makes no forwarding calls, sends no
+internet mail, and doesn't connect to APRS-IS, the convers hub, or the AXIP
+link, so it can't be mistaken for your real station. You can leave
+`[netrom]`, `[[axip]]`, `[aprs]` and `[convers] link` exactly as
+`convert-jnos-config` wrote them. `check-config` and `status` both say
+`isolated`, and `forward kick` refuses.
+
+Everything that answers users still works: telnet, SSH, the web, SMTP in,
+POP3, IMAP, NNTP, IRC and local `CONV` chat. Mail that would have gone out
+waits in its queue, so you can see what *would* have been sent. Look at
+`status` (queued per partner) or the web forward queue: that's a good check of
+the routing rules on real traffic.
+
+Import into the test server's database:
+
+```sh
+sudo ferrite-bbs import-jnos ~/jnos --config /etc/ferrite-bbs/ferrite.toml     --db /var/lib/ferrite-bbs/ferrite.db
+sudo chown ferrite:ferrite /var/lib/ferrite-bbs/ferrite.db*
+sudo systemctl enable --now ferrite-bbs
+```
+
+**Treat it as production data.** The copy has your users' mail and their
+passwords (JNOS keeps `ftpusers` in plain text; ferrite stores only the
+hashes, but the copied JNOS directory still has the originals). Open the
+firewall only to your own address, and delete the copied JNOS directory when
+you're done with it.
+
+Isolation doesn't stop people *calling in*. A partner with a `bbs` account
+could still connect and forward, which is why the firewall matters.
+
+Things worth trying:
+- log in over telnet, SSH and the web as yourself and as an ordinary user;
+- read, send, reply and kill; check areas, holds and the sysop pages;
+- send by SMTP from a mail client, then read by POP3 and IMAP, including
+  Sent, Drafts and Trash;
+- post a bulletin and check where it filed and which partner queue it joined;
+- IRC and `CONV` on the same channel;
+- `install.sh` upgrades and `rollback`, with SELinux and firewalld as they
+  are in production.
+
+**Starting over.** To re-import a fresh copy at any point, or to clear the test
+server before using it for the real cutover:
+
+```sh
+sudo systemctl stop ferrite-bbs
+sudo rm -f /var/lib/ferrite-bbs/ferrite.db /var/lib/ferrite-bbs/ferrite.db-wal     /var/lib/ferrite-bbs/ferrite.db-shm
+sudo rm -rf /var/lib/ferrite-bbs/backups/*
+```
+
+Then copy the JNOS files again and import, as above. Keep
+`/var/lib/ferrite-bbs/ssh_host_ed25519_key` if you want SSH clients to keep
+trusting the server; delete it for a new one. Before the real cutover, take
+`isolated = true` out of `ferrite.toml`, and comment out `[netrom]` and
+`[[axip]]` for Stage A. If the test server becomes the production
+server, JNOS reaches it over the network instead of a local tun address: use
+that address in `forward.bbs` and the ferrite telnet listener in Stage A, and
+open the port only to JNOS.
+
+## 6. Stage A: ferrite is the BBS
 
 ferrite listens on an address JNOS can reach. That's the host's end of
 JNOS's tun interface, `192.0.2.5` in these examples. JNOS keeps its own
@@ -162,7 +233,7 @@ address and the AXIP link.
 Mail filed in ferrite since the cutover stays in ferrite: it's still readable
 there, but it isn't moved back into JNOS.
 
-## 6. Stage B: the native stack
+## 7. Stage B: the native stack
 
 Do this only after Stage A has run cleanly, and ideally after a parallel run
 against a test peer. AX.25 timers and NET/ROM details haven't yet been checked
@@ -199,7 +270,7 @@ against JNOS on the air.
 2. Remove the address (`ip addr del 192.0.2.130/32 dev lo`), and start JNOS.
 3. Remove the `[[axip]]` section, and start ferrite again in its Stage A setup.
 
-## 7. Upgrades
+## 8. Upgrades
 
 ```sh
 git pull && cargo build --release --locked
@@ -225,7 +296,7 @@ to start, and the log says it's too new. That's when `--database` is
 needed. It loses any mail that arrived after that backup, so roll back soon
 or not at all.
 
-## 8. Backups
+## 9. Backups
 
 Apart from the upgrade backups, copy the database regularly. The daemon can
 keep running while you do:

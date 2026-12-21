@@ -141,6 +141,11 @@ pub struct Station {
     /// The station's full hierarchical address, e.g. `Q1ABC.#NYC.NY.USA.NOAM`,
     /// used in the From line of mail posted here and in forwarding.
     pub hierarchy: Option<String>,
+    /// A test station: nothing goes out. No forwarding calls, internet mail,
+    /// APRS-IS, convers link, or AXIP/NET/ROM. Queues still fill, so you can
+    /// see what would have been sent. Everything that answers users works.
+    #[serde(default)]
+    pub isolated: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

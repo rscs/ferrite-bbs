@@ -33,6 +33,12 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
     for w in &loaded.warnings {
         tracing::warn!("{w}");
     }
+    let isolated = config.station.isolated;
+    if isolated {
+        tracing::warn!(
+            "isolated: nothing goes out (no forwarding calls, internet mail, APRS-IS,              convers link, or AXIP/NET/ROM); queues still fill"
+        );
+    }
 
     std::fs::create_dir_all(&config.paths.data_dir)
         .with_context(|| format!("creating data directory {}", config.paths.data_dir.display()))?;
@@ -72,7 +78,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         default_channel: config.convers.default_channel,
         max_channels: 20,
     });
-    if let Some(addr) = &config.convers.link {
+    if let Some(addr) = config.convers.link.as_ref().filter(|_| !isolated) {
         tokio::spawn(ferrite_convers::link::run(
             chat.clone(),
             ferrite_convers::link::Settings::new(addr.clone()),
@@ -102,15 +108,19 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         hold_older_than: (config.forward.hold_older_than_days > 0)
             .then(|| std::time::Duration::from_secs(config.forward.hold_older_than_days * 86_400)),
     });
-    let node = node::start(
-        &config.netrom,
-        &config.axip,
-        mailbox.clone(),
-        forwarder.clone(),
-        registry.clone(),
-        stop_rx.clone(),
-    )
-    .await;
+    let node = if isolated {
+        None
+    } else {
+        node::start(
+            &config.netrom,
+            &config.axip,
+            mailbox.clone(),
+            forwarder.clone(),
+            registry.clone(),
+            stop_rx.clone(),
+        )
+        .await
+    };
     let (kick_tx, kick_rx) = tokio::sync::mpsc::channel(4);
     registry.set_kick(kick_tx);
     let sched = forward::Scheduler {
@@ -120,6 +130,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         logins: loaded.secrets.forward.clone(),
         interval: std::time::Duration::from_secs(config.forward.interval_minutes.max(1) * 60),
         registry: registry.clone(),
+        isolated,
     };
     tokio::spawn(forward::scheduler(sched, kick_rx, stop_rx.clone()));
     tokio::spawn(forward::expiry(
@@ -129,7 +140,7 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         stop_rx.clone(),
     ));
 
-    if config.aprs.server.is_some() {
+    if config.aprs.server.is_some() && !isolated {
         let call =
             config.aprs.callsign.clone().unwrap_or_else(|| config.station.callsign.to_string());
         // Like JNOS: without a configured passcode, compute it from the call.
@@ -271,7 +282,9 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         smarthost: config.smtp.smarthost.clone(),
         give_up: std::time::Duration::from_secs(config.smtp.give_up_hours * 3600),
     };
-    tokio::spawn(client.run(std::time::Duration::from_secs(60), stop_rx.clone()));
+    if !isolated {
+        tokio::spawn(client.run(std::time::Duration::from_secs(60), stop_rx.clone()));
+    }
 
     for addr in &config.finger.listen {
         let cx = mailbox.clone();

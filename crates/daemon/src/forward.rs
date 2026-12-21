@@ -48,6 +48,8 @@ pub struct Scheduler {
     pub logins: BTreeMap<String, ForwardLogin>,
     pub interval: Duration,
     pub registry: Arc<crate::registry::Registry>,
+    /// A test station: keep the queues up to date, but never call.
+    pub isolated: bool,
 }
 
 /// Calls each partner on the schedule, or at once when kicked, until `stop`.
@@ -56,7 +58,7 @@ pub async fn scheduler(
     mut kicks: tokio::sync::mpsc::Receiver<Option<String>>,
     mut stop: watch::Receiver<bool>,
 ) {
-    let Scheduler { fwd, node, partners, logins, interval, registry } = sched;
+    let Scheduler { fwd, node, partners, logins, interval, registry, isolated } = sched;
     // A short delay first, so startup finishes before the first call.
     let mut next = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
@@ -72,6 +74,9 @@ pub async fn scheduler(
         let only = kick.flatten().map(|p| p.to_ascii_uppercase());
         if !forced {
             next = tokio::time::Instant::now() + interval;
+        }
+        if isolated {
+            continue;
         }
         for p in &partners {
             if only.as_deref().is_some_and(|o| !p.call.eq_ignore_ascii_case(o)) {
