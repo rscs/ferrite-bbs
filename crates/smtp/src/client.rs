@@ -23,13 +23,15 @@ pub struct Client {
     pub smarthost: Option<String>,
     /// Give up on a message after this long.
     pub give_up: Duration,
-    /// Outcomes that couldn't be recorded in the store (message id, state).
-    /// Such messages aren't tried again while the daemon runs, and recording
-    /// is retried each pass: a message the far end accepted must not go out
-    /// twice because the database had a bad moment. (After a restart it
-    /// could; that's logged as an error when it happens.)
-    pub unrecorded: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<i64, &'static str>>>,
+    /// Outcomes that couldn't be recorded in the store: message id, state,
+    /// and for a deferral when to try again. Recording is retried each pass.
+    /// The message itself stays `offered` in the store meanwhile, so it isn't
+    /// sent again, not even after a restart.
+    pub unrecorded: std::sync::Arc<std::sync::Mutex<Unrecorded>>,
 }
+
+/// Outcomes waiting to be recorded: message id to (state, next attempt).
+pub type Unrecorded = std::collections::BTreeMap<i64, (&'static str, Option<i64>)>;
 
 /// Seconds to wait after the given number of failed attempts.
 pub fn backoff(attempts: i64) -> i64 {
@@ -52,11 +54,12 @@ impl Client {
     /// Returns how many were attempted.
     pub async fn run_once(&self) -> usize {
         let now = jiff::Timestamp::now().as_second();
-        // First, try again to record outcomes that didn't stick.
-        let pending: Vec<(i64, &'static str)> =
+        // First, try again to record outcomes that didn't stick, with the
+        // retry time each had (F08b).
+        let pending: Vec<(i64, (&'static str, Option<i64>))> =
             self.lock_unrecorded().iter().map(|(k, v)| (*k, *v)).collect();
-        for (id, state) in pending {
-            if self.record(id, state, None).await {
+        for (id, (state, next)) in pending {
+            if self.record(id, state, next).await {
                 self.lock_unrecorded().remove(&id);
                 tracing::info!(message = id, state, "smtp: outcome recorded at last");
             }
@@ -68,6 +71,13 @@ impl Client {
         let mut attempted = 0;
         for m in queued {
             if self.lock_unrecorded().contains_key(&m.message_id) {
+                continue;
+            }
+            // Durably "in flight" before connecting: if the outcome can't be
+            // recorded afterwards, or the daemon stops mid-delivery, the
+            // message stays `offered` and isn't sent again on its own
+            // (F08a). If even this can't be written, don't send.
+            if !self.record(m.message_id, "offered", None).await {
                 continue;
             }
             attempted += 1;
@@ -96,19 +106,28 @@ impl Client {
                 if matches!(result, Attempt::Sent) {
                     tracing::error!(
                         message = m.message_id,
-                        "smtp: delivered, but not recorded; it won't be sent again while running"
+                        "smtp: delivered, but not recorded; it stays offered and won't be sent again"
                     );
                 }
-                self.lock_unrecorded().insert(m.message_id, state);
+                self.lock_unrecorded().insert(m.message_id, (state, next));
             }
         }
         attempted
     }
 
-    fn lock_unrecorded(
-        &self,
-    ) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<i64, &'static str>> {
+    fn lock_unrecorded(&self) -> std::sync::MutexGuard<'_, Unrecorded> {
         self.unrecorded.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Deliveries whose outcome is unknown: left `offered` by a stop or a
+    /// database failure mid-delivery. They aren't retried on their own, since
+    /// the far end may have them; a sysop requeues each with
+    /// `ferrite-bbs forward requeue ID` if it should go again.
+    pub async fn uncertain(&self) -> Vec<i64> {
+        match self.store.call(|s| s.forward_in_state(SMTP_QUEUE, "offered")).await {
+            Ok(Ok(ids)) => ids,
+            _ => Vec::new(),
+        }
     }
 
     /// Records a delivery outcome. False if the store didn't take it.
@@ -131,6 +150,13 @@ impl Client {
 
     /// Runs passes every `every` until `stop` turns true.
     pub async fn run(self, every: Duration, mut stop: tokio::sync::watch::Receiver<bool>) {
+        for id in self.uncertain().await {
+            tracing::error!(
+                message = id,
+                "smtp: delivery outcome unknown (stopped mid-delivery?); not resent. \
+                 To send it again: ferrite-bbs forward requeue {id}"
+            );
+        }
         loop {
             self.run_once().await;
             tokio::select! {

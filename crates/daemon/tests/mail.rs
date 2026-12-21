@@ -326,8 +326,101 @@ async fn the_outbound_queue_finds_whats_due_and_never_resends() {
 
     // As if the far end accepted it but the store didn't take "sent".
     let delivered = queue_out(&store, "pat@elsewhere.example.org").await;
-    client.unrecorded.lock().unwrap().insert(delivered, "sent");
+    client.unrecorded.lock().unwrap().insert(delivered, ("sent", None));
     assert_eq!(client.run_once().await, 0, "not sent again");
     assert_eq!(smtp_state(&store, delivered).await, "sent", "recorded at last");
     assert!(client.unrecorded.lock().unwrap().is_empty());
+}
+
+/// An on-disk store (so a second connection can inject faults) with Q3DEF.
+fn disk_store(dir: &tempfile::TempDir) -> (StoreHandle, std::path::PathBuf) {
+    let path = dir.path().join("ferrite.db");
+    let mut store = Store::open(&path).unwrap();
+    store
+        .transaction(|tx| {
+            tx.upsert_user(&UserRecord { login: "Q3DEF".into(), ..Default::default() }).map(|_| ())
+        })
+        .unwrap();
+    (StoreHandle::spawn(store), path)
+}
+
+/// Runs SQL on the database from a second connection, e.g. a trigger that
+/// makes some update fail.
+fn inject(path: &std::path::Path, sql: &str) {
+    ferrite_store::rusqlite::Connection::open(path).unwrap().execute_batch(sql).unwrap();
+}
+
+/// F08a: delivered, but the "sent" can't be recorded. After a restart (a new
+/// client, nothing in memory) it isn't sent again: it's reported as
+/// uncertain until a sysop requeues it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unrecorded_delivery_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, path) = disk_store(&dir);
+    let (far_cx, far_store) =
+        mailbox("Q2XYZ", "elsewhere.example.org", "[local]\nhosts = [\"elsewhere.example.org\"]\n");
+    let far = smtp_server(far_cx, "elsewhere.example.org", &[]).await;
+    let client = || ferrite_smtp::Client {
+        store: store.clone(),
+        hostname: "q1abc.example.org".into(),
+        smarthost: Some(far.to_string()),
+        give_up: Duration::from_secs(86_400),
+        unrecorded: Default::default(),
+    };
+    let delivered =
+        || async { far_store.call(|s| s.count(Table::Messages)).await.unwrap().unwrap() };
+    let id = queue_out(&store, "pat@elsewhere.example.org").await;
+    inject(
+        &path,
+        "CREATE TRIGGER no_sent BEFORE UPDATE OF state ON forward_queue
+         WHEN NEW.state = 'sent' BEGIN SELECT RAISE(FAIL, 'injected'); END;",
+    );
+    assert_eq!(client().run_once().await, 1);
+    assert_eq!(delivered().await, 1);
+    assert_eq!(smtp_state(&store, id).await, "offered", "in flight, durably");
+
+    // Restart: a fresh client.
+    let after = client();
+    assert_eq!(after.uncertain().await, [id]);
+    assert_eq!(after.run_once().await, 0, "not sent again");
+    assert_eq!(delivered().await, 1);
+
+    // The sysop requeues it (the database works again): it goes.
+    inject(&path, "DROP TRIGGER no_sent;");
+    store.call(move |s| s.transaction(|tx| tx.requeue(id, "SMTP"))).await.unwrap().unwrap();
+    assert_eq!(after.run_once().await, 1);
+    assert_eq!(smtp_state(&store, id).await, "sent");
+}
+
+/// F08b: a deferral that couldn't be recorded at first keeps its retry time
+/// when it's recorded later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_deferral_keeps_its_retry_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, path) = disk_store(&dir);
+    // Nobody listens here: every attempt is a temporary failure.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let client = ferrite_smtp::Client {
+        store: store.clone(),
+        hostname: "q1abc.example.org".into(),
+        smarthost: Some(closed.to_string()),
+        give_up: Duration::from_secs(86_400),
+        unrecorded: Default::default(),
+    };
+    let id = queue_out(&store, "pat@elsewhere.example.org").await;
+    inject(
+        &path,
+        "CREATE TRIGGER no_defer BEFORE UPDATE OF state ON forward_queue
+         WHEN NEW.state = 'deferred' BEGIN SELECT RAISE(FAIL, 'injected'); END;",
+    );
+    assert_eq!(client.run_once().await, 1);
+    let (state, next) = client.unrecorded.lock().unwrap()[&id];
+    assert_eq!(state, "deferred");
+    assert!(next.is_some(), "the retry time is kept");
+    inject(&path, "DROP TRIGGER no_defer;");
+    assert_eq!(client.run_once().await, 0, "recorded, and not due yet");
+    assert_eq!(smtp_state(&store, id).await, "deferred");
+    let now = jiff::Timestamp::now().as_second();
+    let due = store.call(move |s| s.due_queue("SMTP", now, 10)).await.unwrap().unwrap();
+    assert!(due.is_empty(), "its retry time came through");
 }

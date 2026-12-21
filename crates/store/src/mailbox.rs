@@ -230,6 +230,17 @@ impl Store {
             .optional()?)
     }
 
+    /// Messages in one state in a partner's queue, by id: e.g. `offered`, an
+    /// SMTP delivery whose outcome was never recorded.
+    pub fn forward_in_state(&self, partner: &str, state: &str) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT message_id FROM forward_queue WHERE partner = ?1 AND state = ?2
+             ORDER BY message_id",
+        )?;
+        let rows = stmt.query_map(params![partner, state], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Messages waiting per partner (pending or deferred).
     pub fn forward_counts(&self) -> Result<Vec<(String, i64)>> {
         let mut stmt = self.conn.prepare(
@@ -569,6 +580,18 @@ impl Tx<'_> {
         self.tx
             .execute("UPDATE users SET password_hash = ?2 WHERE id = ?1", params![user_id, hash])?;
         Ok(())
+    }
+
+    /// Puts a message back in a partner's queue to be tried again (after a
+    /// delivery whose outcome is uncertain, or a rejection). False if it
+    /// isn't queued for that partner.
+    pub fn requeue(&self, message_id: i64, partner: &str) -> Result<bool> {
+        Ok(self.tx.execute(
+            "UPDATE forward_queue SET state = 'pending', next_attempt_at = NULL,
+                    updated_at = CAST(strftime('%s', 'now') AS INTEGER)
+             WHERE message_id = ?1 AND partner = ?2",
+            params![message_id, partner],
+        )? == 1)
     }
 
     /// A user's page length: `None` automatic, `Some(0)` off.

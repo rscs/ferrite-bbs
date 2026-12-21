@@ -148,6 +148,17 @@ enum KeyCommand {
 enum ForwardCommand {
     /// Forward now, ignoring the schedule and hours: to one partner, or to all.
     Kick { partner: Option<String> },
+    /// Put a message back in a queue to be tried again: an SMTP delivery
+    /// whose outcome is unknown (the log names it), or one that was rejected.
+    Requeue {
+        message_id: i64,
+        /// The queue: a partner's call, or SMTP for internet mail.
+        #[arg(long, default_value = "SMTP")]
+        queue: String,
+        /// The database. Defaults to the one in the config's data directory.
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -208,6 +219,9 @@ fn main() -> ExitCode {
         Command::Route { command } => route(&config_path, command),
         Command::Forward { command: ForwardCommand::Kick { partner }, socket } => {
             control(config_path, socket, Request::ForwardKick { partner })
+        }
+        Command::Forward { command: ForwardCommand::Requeue { message_id, queue, db }, .. } => {
+            requeue(&config_path, db, message_id, &queue)
         }
         Command::Reload { socket } => control(config_path, socket, Request::Reload),
         Command::Nodes { command: NodesCommand::Broadcast, socket } => {
@@ -333,6 +347,27 @@ fn status(config_path: PathBuf, socket: Option<PathBuf>, json: bool) -> anyhow::
             println!("{message}");
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+fn requeue(
+    config_path: &std::path::Path,
+    db: Option<PathBuf>,
+    message_id: i64,
+    queue: &str,
+) -> anyhow::Result<ExitCode> {
+    let db = match db {
+        Some(d) => d,
+        None => ferrite_config::load(config_path)?.config.paths.database(),
+    };
+    let mut store = ferrite_store::Store::open(&db)?;
+    let queue = queue.to_ascii_uppercase();
+    if store.transaction(|tx| tx.requeue(message_id, &queue))? {
+        println!("message {message_id} is queued for {queue} again");
+        Ok(ExitCode::SUCCESS)
+    } else {
+        eprintln!("message {message_id} isn't in the {queue} queue");
+        Ok(ExitCode::FAILURE)
     }
 }
 
