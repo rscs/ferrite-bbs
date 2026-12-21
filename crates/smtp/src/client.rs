@@ -23,15 +23,27 @@ pub struct Client {
     pub smarthost: Option<String>,
     /// Give up on a message after this long.
     pub give_up: Duration,
-    /// Outcomes that couldn't be recorded in the store: message id, state,
+    /// Outcomes that couldn't be recorded in the store, per delivery: state,
     /// and for a deferral when to try again. Recording is retried each pass.
-    /// The message itself stays `offered` in the store meanwhile, so it isn't
+    /// The delivery itself stays `offered` in the store meanwhile, so it isn't
     /// sent again, not even after a restart.
     pub unrecorded: std::sync::Arc<std::sync::Mutex<Unrecorded>>,
 }
 
-/// Outcomes waiting to be recorded: message id to (state, next attempt).
-pub type Unrecorded = std::collections::BTreeMap<i64, (&'static str, Option<i64>)>;
+/// One delivery: message id and recipient (`""`: the message's own To).
+pub type DeliveryKey = (i64, String);
+
+/// An outcome waiting to be recorded: state and next attempt.
+pub type Outcome = (&'static str, Option<i64>);
+
+/// Outcomes waiting to be recorded, by delivery.
+pub type Unrecorded = std::collections::BTreeMap<DeliveryKey, Outcome>;
+
+/// Where a queued message goes: its recipient (one of an alias's, or a
+/// rewritten address), else its own To.
+fn recipient(m: &QueuedMessage) -> Option<&str> {
+    m.recipient.as_deref().or(m.to_addr.as_deref())
+}
 
 /// Seconds to wait after the given number of failed attempts.
 pub fn backoff(attempts: i64) -> i64 {
@@ -56,11 +68,11 @@ impl Client {
         let now = jiff::Timestamp::now().as_second();
         // First, try again to record outcomes that didn't stick, with the
         // retry time each had (F08b).
-        let pending: Vec<(i64, (&'static str, Option<i64>))> =
-            self.lock_unrecorded().iter().map(|(k, v)| (*k, *v)).collect();
-        for (id, (state, next)) in pending {
-            if self.record(id, state, next).await {
-                self.lock_unrecorded().remove(&id);
+        let pending: Vec<(DeliveryKey, Outcome)> =
+            self.lock_unrecorded().iter().map(|(k, v)| (k.clone(), *v)).collect();
+        for ((id, rcpt), (state, next)) in pending {
+            if self.record(id, &rcpt, state, next).await {
+                self.lock_unrecorded().remove(&(id, rcpt));
                 tracing::info!(message = id, state, "smtp: outcome recorded at last");
             }
         }
@@ -70,14 +82,16 @@ impl Client {
         };
         let mut attempted = 0;
         for m in queued {
-            if self.lock_unrecorded().contains_key(&m.message_id) {
+            // One delivery per recipient: `""` is the message's own To.
+            let key = (m.message_id, m.recipient.clone().unwrap_or_default());
+            if self.lock_unrecorded().contains_key(&key) {
                 continue;
             }
             // Durably "in flight" before connecting: if the outcome can't be
             // recorded afterwards, or the daemon stops mid-delivery, the
             // message stays `offered` and isn't sent again on its own
             // (F08a). If even this can't be written, don't send.
-            if !self.record(m.message_id, "offered", None).await {
+            if !self.record(m.message_id, &key.1, "offered", None).await {
                 continue;
             }
             attempted += 1;
@@ -92,7 +106,7 @@ impl Client {
             };
             match &result {
                 Attempt::Sent => {
-                    tracing::info!(message = m.message_id, to = ?m.to_addr, "smtp: sent")
+                    tracing::info!(message = m.message_id, to = ?recipient(&m), "smtp: sent")
                 }
                 Attempt::Temporary(e) => {
                     tracing::warn!(message = m.message_id, error = %e, state, "smtp: not sent")
@@ -102,14 +116,14 @@ impl Client {
                 }
             }
             let next = (state == "deferred").then(|| now + backoff(m.attempts));
-            if !self.record(m.message_id, state, next).await {
+            if !self.record(m.message_id, &key.1, state, next).await {
                 if matches!(result, Attempt::Sent) {
                     tracing::error!(
                         message = m.message_id,
                         "smtp: delivered, but not recorded; it stays offered and won't be sent again"
                     );
                 }
-                self.lock_unrecorded().insert(m.message_id, (state, next));
+                self.lock_unrecorded().insert(key, (state, next));
             }
         }
         attempted
@@ -131,11 +145,12 @@ impl Client {
     }
 
     /// Records a delivery outcome. False if the store didn't take it.
-    async fn record(&self, id: i64, state: &'static str, next: Option<i64>) -> bool {
+    async fn record(&self, id: i64, rcpt: &str, state: &'static str, next: Option<i64>) -> bool {
+        let rcpt = rcpt.to_string();
         match self
             .store
             .call(move |s| {
-                s.transaction(|tx| tx.set_forward_state_until(id, SMTP_QUEUE, state, next))
+                s.transaction(|tx| tx.set_delivery_state(id, SMTP_QUEUE, &rcpt, state, next))
             })
             .await
         {
@@ -167,7 +182,7 @@ impl Client {
     }
 
     async fn attempt(&self, m: &QueuedMessage) -> Attempt {
-        let Some(to) = m.to_addr.as_deref().map(str::trim).filter(|t| t.contains('@')) else {
+        let Some(to) = recipient(m).map(str::trim).filter(|t| t.contains('@')) else {
             return Attempt::Permanent("no internet recipient".into());
         };
         let domain = to.rsplit_once('@').map(|(_, d)| d).unwrap_or_default();

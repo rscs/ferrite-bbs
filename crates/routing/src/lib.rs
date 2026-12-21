@@ -12,7 +12,8 @@ pub mod rules;
 pub mod translate;
 
 pub use engine::{
-    Class, Directory, Filing, Input, Outcome, Routed, Router, SMTP_QUEUE, SMTP_TARGET, Station,
+    Class, Delivery, Directory, Filing, Input, Outcome, Routed, Router, SMTP_QUEUE, SMTP_TARGET,
+    Station,
 };
 pub use rules::{Partner, Routes, Rule, RulesError};
 
@@ -93,7 +94,7 @@ mod tests {
 
     fn filed(r: &Routed) -> (Vec<String>, Vec<String>) {
         match &r.outcome {
-            Outcome::Delivered { filings, forward } => {
+            Outcome::Delivered { filings, forward, .. } => {
                 (filings.iter().map(|f| f.area.clone()).collect(), forward.clone())
             }
             other => panic!("{other:?}\n{}", r.trace.join("\n")),
@@ -178,7 +179,7 @@ mod tests {
             received_from: Some("Q2XYZ-7"),
         });
         match &r.outcome {
-            Outcome::Delivered { filings, forward } => {
+            Outcome::Delivered { filings, forward, .. } => {
                 assert!(forward.is_empty());
                 assert_eq!(filings[0].area, "hold");
                 assert_eq!(filings[0].hold.as_deref(), Some("route leads back to Q2XYZ"));
@@ -216,5 +217,133 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// F30: what a partner carries goes out only if some of it isn't held. A
+    /// rule's hold on a queue it names holds that delivery too.
+    #[test]
+    fn deliveries_wait_for_holds() {
+        let routes = Routes::parse(
+            "t",
+            r#"
+[alias]
+both = ["tech@ww", "news@ww"]
+
+[[flood]]
+category = "tech"
+deliver = ["tech"]
+hold = "review"
+
+[[flood]]
+category = "news"
+deliver = ["news"]
+
+[[flood]]
+category = "queued"
+deliver = ["q4ghi"]
+hold = "review"
+
+[[partner]]
+call = "Q4GHI"
+areas = ["tech", "news"]
+queues = ["q4ghi"]
+"#,
+        )
+        .unwrap();
+        let router = Router::new(
+            routes,
+            Station { callsign: "Q1ABC".parse().unwrap(), hosts: vec![] },
+            Directory::default(),
+        );
+        let deliveries = |to: &str| match router
+            .route(&Input {
+                to,
+                from: None,
+                kind: Some(ferrite_core::MessageType::Bulletin),
+                received_from: None,
+            })
+            .outcome
+        {
+            Outcome::Delivered { deliveries, .. } => deliveries,
+            other => panic!("{other:?}"),
+        };
+        let held = |d: Vec<Delivery>| d.into_iter().map(|d| (d.queue, d.held)).collect::<Vec<_>>();
+        assert_eq!(
+            held(deliveries("tech@ww")),
+            [("Q4GHI".to_string(), Some("review".to_string()))]
+        );
+        assert_eq!(held(deliveries("news@ww")), [("Q4GHI".to_string(), None)]);
+        assert_eq!(held(deliveries("both")), [("Q4GHI".to_string(), None)], "one copy isn't held");
+        assert_eq!(
+            held(deliveries("queued@ww")),
+            [("Q4GHI".to_string(), Some("review".to_string()))]
+        );
+    }
+
+    /// F27, F28: a delivery goes to the address routing made of the message:
+    /// a rewrite's result, or each of an alias's internet addresses, once.
+    #[test]
+    fn deliveries_carry_their_address() {
+        let routes = Routes::parse(
+            "t",
+            r#"
+[alias]
+team = ["a@example.org", "b@example.net", "a@example.org"]
+pals = ["q5jkl@q2xyz.#nyc.ny.usa.noam", "q4ghi@q2xyz.#nyc.ny.usa.noam"]
+
+[[internet]]
+to = "old@example.org"
+rewrite = "new@example.net"
+
+[[internet]]
+deliver = ["!smtp"]
+
+[[hierarchical]]
+to = "q3def@q5jkl.*"
+rewrite = "q3def@q2xyz.#nyc.ny.usa.noam"
+
+[[hierarchical]]
+host = "*.ny.usa.noam"
+deliver = ["q2xyz"]
+
+[[partner]]
+call = "Q2XYZ"
+queues = ["q2xyz"]
+"#,
+        )
+        .unwrap();
+        let router = Router::new(
+            routes,
+            Station { callsign: "Q1ABC".parse().unwrap(), hosts: vec![] },
+            Directory::default(),
+        );
+        let to = |to: &str| match router
+            .route(&Input {
+                to,
+                from: None,
+                kind: Some(ferrite_core::MessageType::Personal),
+                received_from: None,
+            })
+            .outcome
+        {
+            Outcome::Delivered { deliveries, .. } => {
+                deliveries.into_iter().map(|d| (d.queue, d.to)).collect::<Vec<_>>()
+            }
+            other => panic!("{other:?}"),
+        };
+        let some = |q: &str, a: &str| (q.to_string(), Some(a.to_string()));
+        assert_eq!(to("old@example.org"), [some("SMTP", "new@example.net")]);
+        assert_eq!(to("pat@example.org"), [("SMTP".to_string(), None)], "its own To");
+        assert_eq!(to("team"), [some("SMTP", "a@example.org"), some("SMTP", "b@example.net")]);
+        assert_eq!(
+            to("q3def@q5jkl.#nyc.ny.usa.noam"),
+            [some("Q2XYZ", "q3def@q2xyz.#nyc.ny.usa.noam")],
+            "to a BBS too: a user who moved"
+        );
+        assert_eq!(
+            to("pals"),
+            [some("Q2XYZ", "q5jkl@q2xyz.#nyc.ny.usa.noam")],
+            "a BBS partner gets a message once"
+        );
     }
 }

@@ -6,7 +6,7 @@
 //! transaction, all or nothing.
 
 use ferrite_core::{Bid, Callsign, MessageType};
-use ferrite_routing::{Directory, Filing, Input, Outcome, Router, Routes, Station};
+use ferrite_routing::{Delivery, Directory, Filing, Input, Outcome, Router, Routes, Station};
 use ferrite_store::{AreaKind, Hold, NewMessage, Store, StoreError, Tx};
 
 /// A message to post.
@@ -31,8 +31,9 @@ pub struct Post<'a> {
     pub raw: Option<&'a [u8]>,
     /// A trace line to put first, e.g. an SMTP `Received:` header (no CRLF).
     pub received: Option<&'a str>,
-    /// Hold every filing for this reason and forward nothing, e.g. a message
-    /// that has looped or is too old. A sysop release forwards it later.
+    /// Hold every filing for this reason, e.g. a message that is too old or
+    /// has looped. Its deliveries wait for a sysop's release, except a loop's:
+    /// forwarding is what loops, so a released loop is only filed.
     pub force_hold: Option<Hold>,
     /// When it was originally sent (epoch seconds), if known, e.g. from the
     /// originating station's R: line. Defaults to now.
@@ -44,6 +45,7 @@ pub struct Posted {
     pub message_id: i64,
     pub bid: String,
     pub filings: Vec<Filing>,
+    /// The queues it went into ready to go (not waiting for a hold).
     pub forward: Vec<String>,
 }
 
@@ -81,7 +83,7 @@ pub fn post(
 ) -> Result<Posted, PostError> {
     let prepared = prepare(store, routes, station, p)?;
     let now = jiff::Timestamp::now();
-    Ok(store.transaction(|tx| commit(tx, station, p, &prepared, now))?)
+    Ok(store.transaction(|tx| commit(tx, station, p, &prepared, now, &[]))?)
 }
 
 /// What became of one message in [`post_all`].
@@ -110,11 +112,15 @@ pub fn post_all(
         });
     }
     let now = jiff::Timestamp::now();
+    // A BID made for one message mustn't be one another message here brings,
+    // or the batch could never be stored (F29).
+    let given: Vec<String> =
+        prepared.iter().filter_map(|p| p.as_ref().ok()?.given_bid.clone()).collect();
     Ok(store.transaction(|tx| {
         let mut out = Vec::with_capacity(posts.len());
         for (p, prep) in posts.iter().zip(&prepared) {
             out.push(match prep {
-                Ok(prep) => Filed::Posted(commit(tx, station, p, prep, now)?),
+                Ok(prep) => Filed::Posted(commit(tx, station, p, prep, now, &given)?),
                 Err(bid) => Filed::Duplicate(bid.clone()),
             });
         }
@@ -127,7 +133,7 @@ pub fn post_all(
 struct Prepared {
     given_bid: Option<String>,
     filings: Vec<Filing>,
-    forward: Vec<String>,
+    deliveries: Vec<Delivery>,
     wp_updates: Vec<crate::wp::Entry>,
 }
 
@@ -157,8 +163,8 @@ fn prepare(
         kind: Some(p.kind),
         received_from: p.received_from,
     });
-    let (mut filings, mut forward) = match routed.outcome {
-        Outcome::Delivered { filings, forward } => (filings, forward),
+    let (mut filings, mut deliveries) = match routed.outcome {
+        Outcome::Delivered { filings, deliveries, .. } => (filings, deliveries),
         Outcome::Refused { by } => return Err(PostError::Refused(by)),
         Outcome::Failed { reason } => return Err(PostError::Unroutable(reason)),
     };
@@ -186,10 +192,23 @@ fn prepare(
         for f in &mut filings {
             f.hold = Some(reason.clone());
         }
-        forward.clear();
+        if matches!(h, Hold::Loop) {
+            deliveries.clear();
+        } else {
+            // Kept, waiting: the release sends them (F31).
+            for d in &mut deliveries {
+                d.held = Some(reason.clone());
+            }
+        }
+    }
+    // A delivery that waits needs a held copy a sysop can see and release.
+    if let Some(reason) = deliveries.iter().find_map(|d| d.held.clone())
+        && filings.iter().all(|f| f.hold.is_none())
+    {
+        filings.push(Filing { area: "hold".into(), hold: Some(reason) });
     }
 
-    Ok(Prepared { given_bid, filings, forward, wp_updates })
+    Ok(Prepared { given_bid, filings, deliveries, wp_updates })
 }
 
 /// Stores a prepared message: inside the caller's transaction.
@@ -199,15 +218,25 @@ fn commit(
     p: &Post<'_>,
     prepared: &Prepared,
     now: jiff::Timestamp,
+    avoid: &[String],
 ) -> Result<Posted, StoreError> {
-    let Prepared { given_bid, filings, forward, wp_updates } = prepared;
+    let Prepared { given_bid, filings, deliveries, wp_updates } = prepared;
     let own = station.callsign.base().to_string();
     let bid = match given_bid {
         Some(b) => b.clone(),
-        None => {
+        // The next number whose BID nobody has used: not a stored message,
+        // not the history (a partner may remember it), not one of this
+        // batch's (F29).
+        None => loop {
             let n = tx.next_counter("bid")?;
-            format!("{}_{own}", base36(n))
-        }
+            let b = format!("{}_{own}", base36(n));
+            if b.len() > MAX_BID {
+                return Err(StoreError::Invalid(format!("BID {b} is longer than {MAX_BID}")));
+            }
+            if !tx.bid_taken(&b)? && !avoid.contains(&b) {
+                break b;
+            }
+        },
     };
     let raw = match p.raw {
         Some(r) => wrap_raw(p, r, &bid, &own),
@@ -244,8 +273,8 @@ fn commit(
         });
         tx.add_to_area(id, area, hold.as_ref())?;
     }
-    for partner in forward {
-        tx.queue_forward(id, partner)?;
+    for d in deliveries {
+        tx.queue_delivery(id, &d.queue, d.to.as_deref().unwrap_or(""), d.held.is_some())?;
     }
     tx.record_bid(&bid, now.as_second(), p.origin)?;
 
@@ -270,7 +299,14 @@ fn commit(
             tx.upsert_wp_bbs(bbs, &host, at, "message")?;
         }
     }
-    Ok(Posted { message_id: id, bid, filings: filings.clone(), forward: forward.clone() })
+    let forward: std::collections::BTreeSet<String> =
+        deliveries.iter().filter(|d| d.held.is_none()).map(|d| d.queue.clone()).collect();
+    Ok(Posted {
+        message_id: id,
+        bid,
+        filings: filings.clone(),
+        forward: forward.into_iter().collect(),
+    })
 }
 
 /// The stored form: RFC 822-style headers as JNOS writes them, then the body.
@@ -318,6 +354,9 @@ fn wrap_raw(p: &Post<'_>, raw: &[u8], bid: &str, own: &str) -> Vec<u8> {
     }
     out
 }
+
+/// The longest BID forwarding carries.
+const MAX_BID: usize = 12;
 
 /// Upper-case base 36, so a counter stays short inside a 12-character BID.
 fn base36(mut n: i64) -> String {

@@ -219,3 +219,38 @@ async fn a_store_failure_at_the_receiver_keeps_it_queued() {
     let q = a.store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap();
     assert_eq!(q.len(), 1, "the sender keeps it");
 }
+
+/// F27 over BBS forwarding: a delivery with its own address (a rewrite's
+/// result) is proposed to the partner at that address, not the original To.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivery_goes_to_its_own_address() {
+    let a = station("Q1ABC", "Q2XYZ");
+    let b = station("Q2XYZ", "Q1ABC");
+    let id = a
+        .store
+        .call(|s| {
+            s.transaction(|tx| {
+                let id = tx.insert_message(&ferrite_store::NewMessage {
+                    kind: Some('P'),
+                    bid: Some("77_Q1ABC".into()),
+                    to_addr: Some("q3def@q1abc".into()),
+                    from_addr: Some("q4ghi@q1abc".into()),
+                    subject: Some("Moved".into()),
+                    raw: b"To: q3def@q1abc\r\nSubject: Moved\r\n\r\nNew home.\r\n".to_vec(),
+                    origin: "test".into(),
+                    ..Default::default()
+                })?;
+                tx.queue_delivery(id, "Q2XYZ", "q3def@q2xyz.#nyc.ny.usa.noam", false)?;
+                Ok(id)
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    session(&a, &b).await;
+    let got = b.store.call(|s| s.corpus()).await.unwrap().unwrap();
+    let to: Vec<String> = got.iter().filter_map(|m| m.to_addr.clone()).collect();
+    assert_eq!(to, ["q3def@q2xyz.#nyc.ny.usa.noam"], "proposed at the delivery's address");
+    let state = a.store.call(move |s| s.forward_state(id, "Q2XYZ")).await.unwrap().unwrap();
+    assert_eq!(state.as_deref(), Some("sent"));
+}

@@ -229,7 +229,12 @@ impl Forwarder {
         for m in queue {
             let proposal = Proposal {
                 kind: m.kind.and_then(MessageType::from_letter).unwrap_or(MessageType::Personal),
-                to: m.to_addr.clone().unwrap_or_default().to_ascii_lowercase(),
+                to: m
+                    .recipient
+                    .clone()
+                    .or_else(|| m.to_addr.clone())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase(),
                 from: m.from_addr.as_deref().map(|f| f.split('@').next().unwrap_or(f).to_string()),
                 bid: m.bid.clone(),
             };

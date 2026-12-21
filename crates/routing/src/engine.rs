@@ -89,6 +89,20 @@ pub struct Filing {
     pub hold: Option<String>,
 }
 
+/// One delivery a message needs besides its filings: a queue, the address it
+/// goes to there, and whether it waits for a hold to be released.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delivery {
+    /// A partner's call, or [`SMTP_QUEUE`].
+    pub queue: String,
+    /// The address to deliver to when it isn't the message's own `To`: what a
+    /// rewrite, an alias, or a route hack made of it. `None`: its own `To`.
+    pub to: Option<String>,
+    /// Why it waits: everything it came from is held (a rule's hold, or held
+    /// filings in the areas a partner carries). It goes when they're released.
+    pub held: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Refused {
@@ -96,7 +110,11 @@ pub enum Outcome {
     },
     Delivered {
         filings: Vec<Filing>,
+        /// The queues it goes to, one each: those of `deliveries`.
         forward: Vec<String>,
+        /// Each delivery. Internet mail has one per recipient; a BBS partner
+        /// one per message (it's offered once, by BID).
+        deliveries: Vec<Delivery>,
     },
     /// Nothing could be delivered: an unparseable address, a rewrite loop, or
     /// only unsupported targets.
@@ -135,9 +153,39 @@ pub struct Router {
 struct Ctx {
     trace: Vec<String>,
     filings: BTreeSet<Filing>,
-    queued: BTreeSet<String>,
+    queued: Vec<Delivery>,
     refused: Option<String>,
     failed: Option<String>,
+    /// The address as given, and the one being routed now (after rewrites,
+    /// aliases, and route hacks).
+    original: String,
+    addr: String,
+}
+
+impl Ctx {
+    /// A delivery to `queue` of the address being routed now.
+    fn delivery(&self, queue: &str, hold: Option<&str>) -> Delivery {
+        Delivery {
+            queue: queue.to_string(),
+            to: (!self.addr.is_empty() && self.addr != self.original).then(|| self.addr.clone()),
+            held: hold.map(String::from),
+        }
+    }
+}
+
+/// Adds a delivery, merging it with one it duplicates: internet mail per
+/// recipient, a BBS partner per message (the first address wins). A merged
+/// delivery waits only if both did.
+fn add_delivery(list: &mut Vec<Delivery>, d: Delivery) {
+    let same = |e: &Delivery| e.queue == d.queue && (d.queue != SMTP_QUEUE || e.to == d.to);
+    match list.iter_mut().find(|e| same(e)) {
+        Some(e) => {
+            if d.held.is_none() {
+                e.held = None;
+            }
+        }
+        None => list.push(d),
+    }
 }
 
 impl Router {
@@ -164,6 +212,8 @@ impl Router {
         let mut ctx = Ctx::default();
         let to = input.to.trim().to_lowercase();
         let from = input.from.map(|f| f.trim().to_lowercase());
+        ctx.original = to.clone();
+        ctx.addr = to.clone();
 
         // Sender rules see the address as received.
         match &from {
@@ -187,7 +237,22 @@ impl Router {
         self.finish(input, ctx)
     }
 
+    /// Routes `to`, which is then the address deliveries go to, until this
+    /// returns.
     fn route_address(
+        &self,
+        to: &str,
+        input: &Input<'_>,
+        use_rules: bool,
+        ctx: &mut Ctx,
+        depth: usize,
+    ) {
+        let outer = std::mem::replace(&mut ctx.addr, to.trim().to_lowercase());
+        self.route_address_now(to, input, use_rules, ctx, depth);
+        ctx.addr = outer;
+    }
+
+    fn route_address_now(
         &self,
         to: &str,
         input: &Input<'_>,
@@ -374,8 +439,12 @@ impl Router {
             return self.route_address(&name, input, true, ctx, depth + 1);
         }
         if name == SMTP_TARGET {
-            ctx.trace.push("resolve: !smtp: queued for internet delivery".into());
-            ctx.queued.insert(SMTP_QUEUE.into());
+            let d = ctx.delivery(SMTP_QUEUE, hold);
+            ctx.trace.push(match &d.to {
+                Some(a) => format!("resolve: !smtp: queued for internet delivery to {a}"),
+                None => "resolve: !smtp: queued for internet delivery".into(),
+            });
+            add_delivery(&mut ctx.queued, d);
             return;
         }
         if let Some(target) = name.strip_prefix("!ng!") {
@@ -403,8 +472,12 @@ impl Router {
             .iter()
             .find(|p| p.queues.iter().any(|q| q.eq_ignore_ascii_case(&name)))
         {
-            ctx.trace.push(format!("resolve: {name} is the queue for partner {}", p.call));
-            ctx.queued.insert(p.call.to_uppercase());
+            let d = ctx.delivery(&p.call.to_uppercase(), hold);
+            ctx.trace.push(match &d.to {
+                Some(a) => format!("resolve: {name} is the queue for partner {}, to {a}", p.call),
+                None => format!("resolve: {name} is the queue for partner {}", p.call),
+            });
+            add_delivery(&mut ctx.queued, d);
             return;
         }
         self.file(&name, hold, ctx);
@@ -423,41 +496,57 @@ impl Router {
         if let Some(by) = ctx.refused {
             return Routed { outcome: Outcome::Refused { by }, trace: ctx.trace };
         }
-        let mut forward = ctx.queued.clone();
+        let mut deliveries = std::mem::take(&mut ctx.queued);
         for p in &self.routes.partner {
-            let carried: Vec<&str> = ctx
+            let carried: Vec<Filing> = ctx
                 .filings
                 .iter()
                 .filter(|f| p.areas.iter().any(|a| a.eq_ignore_ascii_case(&f.area)))
-                .map(|f| f.area.as_str())
+                .cloned()
                 .collect();
             if !carried.is_empty() {
-                ctx.trace.push(format!("forward: {} carries {}", p.call, carried.join(", ")));
-                forward.insert(p.call.to_uppercase());
+                let names: Vec<&str> = carried.iter().map(|f| f.area.as_str()).collect();
+                ctx.trace.push(format!("forward: {} carries {}", p.call, names.join(", ")));
+                // Held filings don't go out until released (F30); one that
+                // isn't held is enough to send it now.
+                let held = if carried.iter().all(|f| f.hold.is_some()) {
+                    carried[0].hold.clone()
+                } else {
+                    None
+                };
+                if let Some(h) = &held {
+                    ctx.trace.push(format!("forward: {} waits for the hold ({h})", p.call));
+                }
+                add_delivery(
+                    &mut deliveries,
+                    Delivery { queue: p.call.to_uppercase(), to: None, held },
+                );
             }
         }
         if let Some(src) = input.received_from {
             let src = base_call(src);
-            let before = forward.len();
-            forward.retain(|p| base_call(p) != src);
-            if forward.len() < before {
+            let before = deliveries.len();
+            deliveries.retain(|d| base_call(&d.queue) != src);
+            if deliveries.len() < before {
                 ctx.trace.push(format!("forward: not back to {src}, which sent it"));
-                if ctx.filings.is_empty() && forward.is_empty() {
+                if ctx.filings.is_empty() && deliveries.is_empty() {
                     // Its only route leads back where it came from: a loop. Hold it.
                     let reason = format!("route leads back to {}", src.to_uppercase());
                     self.file("hold", Some(&reason), &mut ctx);
                 }
             }
         }
-        if ctx.filings.is_empty() && forward.is_empty() {
+        if ctx.filings.is_empty() && deliveries.is_empty() {
             let reason = ctx.failed.take().unwrap_or_else(|| "nothing to deliver to".into());
             ctx.trace.push(format!("failed: {reason}"));
             return Routed { outcome: Outcome::Failed { reason }, trace: ctx.trace };
         }
+        let forward: BTreeSet<String> = deliveries.iter().map(|d| d.queue.clone()).collect();
         Routed {
             outcome: Outcome::Delivered {
                 filings: ctx.filings.into_iter().collect(),
                 forward: forward.into_iter().collect(),
+                deliveries,
             },
             trace: ctx.trace,
         }

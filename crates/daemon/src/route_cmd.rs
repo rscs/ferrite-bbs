@@ -95,7 +95,7 @@ fn outcome(o: &Outcome) -> String {
     match o {
         Outcome::Refused { by } => format!("REFUSED by {by}"),
         Outcome::Failed { reason } => format!("FAILED: {reason}"),
-        Outcome::Delivered { filings, forward } => {
+        Outcome::Delivered { filings, deliveries, .. } => {
             let mut s = String::from("file: ");
             if filings.is_empty() {
                 s.push_str("nothing");
@@ -106,11 +106,19 @@ fn outcome(o: &Outcome) -> String {
                     let _ = write!(s, " (held: {h})");
                 }
             }
-            let _ = write!(
-                s,
-                "; forward: {}",
-                if forward.is_empty() { "none".into() } else { forward.join(", ") }
-            );
+            s.push_str("; forward: ");
+            if deliveries.is_empty() {
+                s.push_str("none");
+            }
+            for (i, d) in deliveries.iter().enumerate() {
+                let _ = write!(s, "{}{}", if i > 0 { ", " } else { "" }, d.queue);
+                if let Some(to) = &d.to {
+                    let _ = write!(s, " to {to}");
+                }
+                if let Some(h) = &d.held {
+                    let _ = write!(s, " (held: {h})");
+                }
+            }
             s
         }
     }

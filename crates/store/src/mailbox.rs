@@ -148,6 +148,9 @@ pub struct QueuedMessage {
     pub bid: Option<String>,
     pub kind: Option<char>,
     pub to_addr: Option<String>,
+    /// Where this delivery goes when it isn't `to_addr`: one recipient of an
+    /// alias, or a rewritten address.
+    pub recipient: Option<String>,
     pub from_addr: Option<String>,
     pub subject: Option<String>,
     /// When the message arrived here: the start of any retry deadline.
@@ -191,13 +194,14 @@ impl Store {
     ) -> Result<Vec<QueuedMessage>> {
         let mut stmt = self.conn.prepare(
             "SELECT q.message_id, q.partner, q.attempts, q.updated_at, m.bid, m.kind,
-                    m.to_addr, m.from_addr, m.subject, m.raw, m.received_at
+                    m.to_addr, m.from_addr, m.subject, m.raw, m.received_at,
+                    NULLIF(q.recipient, '')
              FROM forward_queue q JOIN messages m ON m.id = q.message_id
              WHERE q.partner = ?1 AND q.state IN ('pending', 'deferred')
                AND (?3 IS NULL OR q.next_attempt_at IS NULL OR q.next_attempt_at <= ?3)
                AND q.message_id > ?4
              ORDER BY CASE WHEN ?3 IS NULL THEN 0 ELSE COALESCE(q.next_attempt_at, 0) END,
-                      q.message_id
+                      q.message_id, q.recipient
              LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![partner, limit, due_by, after_id], |r| {
@@ -209,6 +213,7 @@ impl Store {
                 bid: r.get(4)?,
                 kind: r.get::<_, Option<String>>(5)?.and_then(|k| k.chars().next()),
                 to_addr: r.get(6)?,
+                recipient: r.get(11)?,
                 from_addr: r.get(7)?,
                 subject: r.get(8)?,
                 raw: r.get(9)?,
@@ -230,11 +235,22 @@ impl Store {
             .optional()?)
     }
 
+    /// A message's deliveries: (queue, recipient, state), with `""` for a
+    /// recipient that is the message's own `To`.
+    pub fn deliveries(&self, message_id: i64) -> Result<Vec<(String, String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT partner, recipient, state FROM forward_queue WHERE message_id = ?1
+             ORDER BY partner, recipient",
+        )?;
+        let rows = stmt.query_map([message_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Messages in one state in a partner's queue, by id: e.g. `offered`, an
     /// SMTP delivery whose outcome was never recorded.
     pub fn forward_in_state(&self, partner: &str, state: &str) -> Result<Vec<i64>> {
         let mut stmt = self.conn.prepare(
-            "SELECT message_id FROM forward_queue WHERE partner = ?1 AND state = ?2
+            "SELECT DISTINCT message_id FROM forward_queue WHERE partner = ?1 AND state = ?2
              ORDER BY message_id",
         )?;
         let rows = stmt.query_map(params![partner, state], |r| r.get(0))?;
@@ -470,16 +486,26 @@ impl Tx<'_> {
     }
 
     /// Kills a message in one area. Returns false if there was no such message.
+    /// Killing the last held copy turns the message away: what waited for its
+    /// release isn't sent.
     pub fn kill(&self, area_id: i64, uid: i64) -> Result<bool> {
-        Ok(self.tx.execute(
+        let Some((message_id, hold)) = self.filing(area_id, uid)? else { return Ok(false) };
+        self.tx.execute(
             "UPDATE message_areas SET killed_at = CAST(strftime('%s', 'now') AS INTEGER)
              WHERE area_id = ?1 AND uid = ?2 AND killed_at IS NULL",
             params![area_id, uid],
-        )? == 1)
+        )?;
+        if hold.is_some() {
+            self.settle_held(message_id, true)?;
+        }
+        Ok(true)
     }
 
     /// Holds a message in an area with a reason, or releases it (`None`).
+    /// Holding stops its deliveries not yet tried; releasing the last held
+    /// copy sends what waited (F31).
     pub fn set_hold(&self, area_id: i64, uid: i64, hold: Option<&Hold>) -> Result<bool> {
+        let Some((message_id, _)) = self.filing(area_id, uid)? else { return Ok(false) };
         let (reason, detail) = match hold {
             Some(h) => {
                 let (r, d) = h.columns();
@@ -487,22 +513,45 @@ impl Tx<'_> {
             }
             None => (None, None),
         };
-        Ok(self.tx.execute(
+        self.tx.execute(
             "UPDATE message_areas SET hold_reason = ?3, hold_detail = ?4
              WHERE area_id = ?1 AND uid = ?2 AND killed_at IS NULL",
             params![area_id, uid, reason, detail],
-        )? == 1)
+        )?;
+        if hold.is_some() {
+            self.tx.execute(
+                "UPDATE forward_queue SET state = 'held'
+                 WHERE message_id = ?1 AND state IN ('pending', 'deferred')",
+                [message_id],
+            )?;
+        } else {
+            self.settle_held(message_id, false)?;
+        }
+        Ok(true)
     }
 
     /// Releases every held message in an area whose hold reason is `reason`, or
     /// every held message if `reason` is `None`. Returns how many.
     pub fn release_all(&self, area_id: i64, reason: Option<&str>) -> Result<usize> {
-        Ok(self.tx.execute(
+        let ids: Vec<i64> = {
+            let mut stmt = self.tx.prepare(
+                "SELECT message_id FROM message_areas
+                 WHERE area_id = ?1 AND killed_at IS NULL AND hold_reason IS NOT NULL
+                   AND (?2 IS NULL OR hold_reason = ?2)",
+            )?;
+            let rows = stmt.query_map(params![area_id, reason], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let n = self.tx.execute(
             "UPDATE message_areas SET hold_reason = NULL, hold_detail = NULL
              WHERE area_id = ?1 AND killed_at IS NULL AND hold_reason IS NOT NULL
                AND (?2 IS NULL OR hold_reason = ?2)",
             params![area_id, reason],
-        )?)
+        )?;
+        for id in ids {
+            self.settle_held(id, false)?;
+        }
+        Ok(n)
     }
 
     /// Copies a message into another area (`keep` true) or moves it there,
@@ -583,15 +632,16 @@ impl Tx<'_> {
     }
 
     /// Puts a message back in a partner's queue to be tried again (after a
-    /// delivery whose outcome is uncertain, or a rejection). False if it
-    /// isn't queued for that partner.
+    /// delivery whose outcome is uncertain, or a rejection). Deliveries
+    /// already sent, or waiting for a hold, are left alone. False if nothing
+    /// for that partner could be.
     pub fn requeue(&self, message_id: i64, partner: &str) -> Result<bool> {
         Ok(self.tx.execute(
             "UPDATE forward_queue SET state = 'pending', next_attempt_at = NULL,
                     updated_at = CAST(strftime('%s', 'now') AS INTEGER)
-             WHERE message_id = ?1 AND partner = ?2",
+             WHERE message_id = ?1 AND partner = ?2 AND state NOT IN ('sent', 'held')",
             params![message_id, partner],
-        )? == 1)
+        )? > 0)
     }
 
     /// A user's page length: `None` automatic, `Some(0)` off.
@@ -655,13 +705,29 @@ impl Tx<'_> {
         )?)
     }
 
-    /// Queues a message for a partner. Queuing it twice is harmless.
+    /// Queues a message for a partner, to its own `To`. Queuing it twice is
+    /// harmless.
     pub fn queue_forward(&self, message_id: i64, partner: &str) -> Result<()> {
+        self.queue_delivery(message_id, partner, "", false)
+    }
+
+    /// Queues one delivery: to `recipient` (`""`: the message's own `To`),
+    /// waiting for a hold's release if `held`. Queuing it again is harmless;
+    /// queuing it ready releases one that was waiting.
+    pub fn queue_delivery(
+        &self,
+        message_id: i64,
+        partner: &str,
+        recipient: &str,
+        held: bool,
+    ) -> Result<()> {
         self.tx.execute(
-            "INSERT INTO forward_queue (message_id, partner, updated_at)
-             VALUES (?1, ?2, CAST(strftime('%s', 'now') AS INTEGER))
-             ON CONFLICT (message_id, partner) DO NOTHING",
-            params![message_id, partner],
+            "INSERT INTO forward_queue (message_id, partner, recipient, state, updated_at)
+             VALUES (?1, ?2, ?3, CASE WHEN ?4 THEN 'held' ELSE 'pending' END,
+                     CAST(strftime('%s', 'now') AS INTEGER))
+             ON CONFLICT (message_id, partner, recipient) DO UPDATE SET state = 'pending'
+                 WHERE forward_queue.state = 'held' AND excluded.state = 'pending'",
+            params![message_id, partner, recipient, held],
         )?;
         Ok(())
     }
@@ -681,15 +747,94 @@ impl Tx<'_> {
         state: &str,
         next_attempt: Option<i64>,
     ) -> Result<()> {
+        self.set_state(message_id, partner, None, state, next_attempt)
+    }
+
+    /// Like [`set_forward_state_until`](Self::set_forward_state_until), for
+    /// one recipient's delivery (`""`: the message's own `To`).
+    pub fn set_delivery_state(
+        &self,
+        message_id: i64,
+        partner: &str,
+        recipient: &str,
+        state: &str,
+        next_attempt: Option<i64>,
+    ) -> Result<()> {
+        self.set_state(message_id, partner, Some(recipient), state, next_attempt)
+    }
+
+    fn set_state(
+        &self,
+        message_id: i64,
+        partner: &str,
+        recipient: Option<&str>,
+        state: &str,
+        next_attempt: Option<i64>,
+    ) -> Result<()> {
+        // A delivery waiting for a hold isn't touched: it hasn't been tried.
         self.tx.execute(
             "UPDATE forward_queue SET state = ?3,
                     attempts = attempts + CASE WHEN ?3 = 'deferred' THEN 1 ELSE 0 END,
                     updated_at = CAST(strftime('%s', 'now') AS INTEGER),
                     next_attempt_at = ?4
-             WHERE message_id = ?1 AND partner = ?2",
-            params![message_id, partner, state, next_attempt],
+             WHERE message_id = ?1 AND partner = ?2 AND state <> 'held'
+               AND (?5 IS NULL OR recipient = ?5)",
+            params![message_id, partner, state, next_attempt, recipient],
         )?;
         Ok(())
+    }
+
+    /// After a release or a kill: a message's deliveries waiting for a hold
+    /// go once none of its copies is held any more. Released, they're queued;
+    /// killed (`refused`), they're dropped, as the sysop turned it away.
+    fn settle_held(&self, message_id: i64, refused: bool) -> Result<()> {
+        let held: i64 = self.tx.query_row(
+            "SELECT COUNT(*) FROM message_areas
+             WHERE message_id = ?1 AND killed_at IS NULL AND hold_reason IS NOT NULL",
+            [message_id],
+            |r| r.get(0),
+        )?;
+        if held > 0 {
+            return Ok(());
+        }
+        if refused {
+            self.tx.execute(
+                "DELETE FROM forward_queue WHERE message_id = ?1 AND state = 'held'",
+                [message_id],
+            )?;
+        } else {
+            self.tx.execute(
+                "UPDATE forward_queue SET state = 'pending', next_attempt_at = NULL,
+                        updated_at = CAST(strftime('%s', 'now') AS INTEGER)
+                 WHERE message_id = ?1 AND state = 'held'",
+                [message_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The message filed as `uid` in an area, and its hold reason, if live.
+    fn filing(&self, area_id: i64, uid: i64) -> Result<Option<(i64, Option<String>)>> {
+        Ok(self
+            .tx
+            .query_row(
+                "SELECT message_id, hold_reason FROM message_areas
+                 WHERE area_id = ?1 AND uid = ?2 AND killed_at IS NULL",
+                params![area_id, uid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// True if this BID is in the history or on a stored message, including
+    /// those stored in this transaction.
+    pub fn bid_taken(&self, bid: &str) -> Result<bool> {
+        Ok(self.tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM bid_history WHERE bid = ?1)
+                 OR EXISTS (SELECT 1 FROM messages WHERE bid = ?1)",
+            [bid],
+            |r| r.get(0),
+        )?)
     }
 
     /// The id of the named area, if it exists.

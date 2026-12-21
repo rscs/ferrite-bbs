@@ -109,7 +109,7 @@ fn synthetic_jnos_directory_replays_exactly() {
         .route(&Input { to, from: None, kind: Some(kind), received_from: from_partner })
         .outcome
     {
-        Outcome::Delivered { forward, filings } => {
+        Outcome::Delivered { forward, filings, .. } => {
             (forward, filings.into_iter().map(|f| f.area).collect::<Vec<_>>())
         }
         other => panic!("{other:?}"),

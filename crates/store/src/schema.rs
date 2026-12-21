@@ -176,4 +176,29 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE forward_queue ADD COLUMN next_attempt_at INTEGER;
     CREATE INDEX forward_queue_due ON forward_queue (partner, state, next_attempt_at);
     "#,
+    // 8: a delivery per recipient (an alias can name several internet
+    // addresses; a rewrite changes where it goes), and deliveries that wait
+    // for a hold to be released.
+    r#"
+    CREATE TABLE forward_queue_8 (
+        message_id      INTEGER NOT NULL REFERENCES messages (id),
+        partner         TEXT NOT NULL,
+        -- Where it goes, when not the message's own To; '' when it is.
+        recipient       TEXT NOT NULL DEFAULT '',
+        state           TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (state IN ('held', 'pending', 'offered', 'sent', 'rejected',
+                                         'deferred')),
+        attempts        INTEGER NOT NULL DEFAULT 0,
+        updated_at      INTEGER NOT NULL,
+        next_attempt_at INTEGER,
+        PRIMARY KEY (message_id, partner, recipient)
+    );
+    INSERT INTO forward_queue_8 (message_id, partner, state, attempts, updated_at, next_attempt_at)
+        SELECT message_id, partner, state, attempts, updated_at, next_attempt_at
+        FROM forward_queue;
+    DROP TABLE forward_queue;
+    ALTER TABLE forward_queue_8 RENAME TO forward_queue;
+    CREATE INDEX forward_queue_partner ON forward_queue (partner, state);
+    CREATE INDEX forward_queue_due ON forward_queue (partner, state, next_attempt_at);
+    "#,
 ];

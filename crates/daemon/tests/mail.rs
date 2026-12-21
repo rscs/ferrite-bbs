@@ -326,7 +326,7 @@ async fn the_outbound_queue_finds_whats_due_and_never_resends() {
 
     // As if the far end accepted it but the store didn't take "sent".
     let delivered = queue_out(&store, "pat@elsewhere.example.org").await;
-    client.unrecorded.lock().unwrap().insert(delivered, ("sent", None));
+    client.unrecorded.lock().unwrap().insert((delivered, String::new()), ("sent", None));
     assert_eq!(client.run_once().await, 0, "not sent again");
     assert_eq!(smtp_state(&store, delivered).await, "sent", "recorded at last");
     assert!(client.unrecorded.lock().unwrap().is_empty());
@@ -414,7 +414,7 @@ async fn a_late_deferral_keeps_its_retry_time() {
          WHEN NEW.state = 'deferred' BEGIN SELECT RAISE(FAIL, 'injected'); END;",
     );
     assert_eq!(client.run_once().await, 1);
-    let (state, next) = client.unrecorded.lock().unwrap()[&id];
+    let (state, next) = client.unrecorded.lock().unwrap()[&(id, String::new())];
     assert_eq!(state, "deferred");
     assert!(next.is_some(), "the retry time is kept");
     inject(&path, "DROP TRIGGER no_defer;");
@@ -423,4 +423,175 @@ async fn a_late_deferral_keeps_its_retry_time() {
     let now = jiff::Timestamp::now().as_second();
     let due = store.call(move |s| s.due_queue("SMTP", now, 10)).await.unwrap().unwrap();
     assert!(due.is_empty(), "its retry time came through");
+}
+
+/// A loopback SMTP server that records each RCPT TO and refuses `refuse`
+/// with 550.
+async fn sink(refuse: &'static str) -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = listener.accept().await.unwrap();
+            let log = log.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = sock.into_split();
+                let mut r = BufReader::new(r);
+                w.write_all(b"220 sink\r\n").await.unwrap();
+                let (mut data, mut line) = (false, String::new());
+                loop {
+                    line.clear();
+                    if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let l = line.trim_end();
+                    if data {
+                        if l == "." {
+                            data = false;
+                            w.write_all(b"250 kept\r\n").await.unwrap();
+                        }
+                        continue;
+                    }
+                    let up = l.to_ascii_uppercase();
+                    let reply: &[u8] = if up.starts_with("RCPT TO:") {
+                        let a = l[8..].trim().trim_matches(['<', '>']).to_string();
+                        let refused = a == refuse;
+                        log.lock().unwrap().push(a);
+                        if refused { b"550 no such user\r\n" } else { b"250 ok\r\n" }
+                    } else if up == "DATA" {
+                        data = true;
+                        b"354 go on\r\n"
+                    } else if up == "QUIT" {
+                        let _ = w.write_all(b"221 bye\r\n").await;
+                        return;
+                    } else {
+                        b"250 ok\r\n"
+                    };
+                    w.write_all(reply).await.unwrap();
+                }
+            });
+        }
+    });
+    (addr, seen)
+}
+
+const OUT_ROUTES: &str = r#"
+[local]
+hosts = ["q1abc.example.org"]
+
+[alias]
+team = ["a@example.org", "b@example.net", "a@example.org"]
+
+[[internet]]
+to = "old@example.org"
+rewrite = "new@example.net"
+
+[[internet]]
+to = "*@slow.example.org"
+deliver = ["!smtp"]
+hold = "check"
+
+[[internet]]
+deliver = ["!smtp"]
+"#;
+
+/// Posts a personal message from Q3DEF through routing, as the BBS does.
+async fn post_out(store: &StoreHandle, to: &str) -> ferrite_mailbox::Posted {
+    let to = to.to_string();
+    store
+        .call(move |s| {
+            let routes = Routes::parse("t", OUT_ROUTES).unwrap();
+            let station = Station {
+                callsign: "Q1ABC".parse().unwrap(),
+                hosts: vec!["q1abc.example.org".into()],
+            };
+            ferrite_mailbox::post(
+                s,
+                &routes,
+                &station,
+                &ferrite_mailbox::Post {
+                    kind: ferrite_core::MessageType::Personal,
+                    to: &to,
+                    from: "q3def",
+                    subject: "out",
+                    body: b"body\r\n",
+                    bid: None,
+                    origin: "test",
+                    received_from: None,
+                    raw: None,
+                    received: None,
+                    force_hold: None,
+                    date_sent: None,
+                },
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn client_to(store: &StoreHandle, smarthost: SocketAddr) -> ferrite_smtp::Client {
+    ferrite_smtp::Client {
+        store: store.clone(),
+        hostname: "q1abc.example.org".into(),
+        smarthost: Some(smarthost.to_string()),
+        give_up: Duration::from_secs(86_400),
+        unrecorded: Default::default(),
+    }
+}
+
+/// F28 end to end: an alias's two internet addresses are two deliveries, each
+/// sent to its own RCPT TO with its own outcome. After a restart neither goes
+/// again: one was sent, the other refused for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alias_is_delivered_to_each_address() {
+    let (_, store) = mailbox("Q1ABC", "q1abc.example.org", OUT_ROUTES);
+    let (sink, seen) = sink("b@example.net").await;
+    let posted = post_out(&store, "team").await;
+    assert_eq!(client_to(&store, sink).run_once().await, 2);
+    let mut rcpts = seen.lock().unwrap().clone();
+    rcpts.sort();
+    assert_eq!(rcpts, ["a@example.org", "b@example.net"]);
+    let id = posted.message_id;
+    let states = store.call(move |s| s.deliveries(id)).await.unwrap().unwrap();
+    let states: Vec<(&str, &str)> =
+        states.iter().map(|(_, r, s)| (r.as_str(), s.as_str())).collect();
+    assert_eq!(states, [("a@example.org", "sent"), ("b@example.net", "rejected")]);
+
+    assert_eq!(client_to(&store, sink).run_once().await, 0, "restarted: nothing goes again");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+/// F27 end to end: a rewritten address is the RCPT TO.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewritten_address_is_the_rcpt() {
+    let (_, store) = mailbox("Q1ABC", "q1abc.example.org", OUT_ROUTES);
+    let (sink, seen) = sink("").await;
+    post_out(&store, "old@example.org").await;
+    assert_eq!(client_to(&store, sink).run_once().await, 1);
+    assert_eq!(*seen.lock().unwrap(), ["new@example.net"]);
+}
+
+/// F30 at the SMTP worker: held mail isn't sent until a sysop releases it.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_mail_waits_for_release() {
+    let (_, store) = mailbox("Q1ABC", "q1abc.example.org", OUT_ROUTES);
+    let (sink, seen) = sink("").await;
+    let posted = post_out(&store, "pat@slow.example.org").await;
+    assert!(posted.forward.is_empty());
+    let client = client_to(&store, sink);
+    assert_eq!(client.run_once().await, 0);
+    assert!(seen.lock().unwrap().is_empty());
+    store
+        .call(|s| {
+            let hold = s.area_id("hold")?.unwrap();
+            s.transaction(|tx| tx.set_hold(hold, 1, None))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(client.run_once().await, 1);
+    assert_eq!(*seen.lock().unwrap(), ["pat@slow.example.org"]);
 }

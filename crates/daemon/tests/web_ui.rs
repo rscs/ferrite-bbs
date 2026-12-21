@@ -305,3 +305,37 @@ async fn atom_shows_the_body_in_any_line_ending_and_charset() {
         assert_eq!(content, "Café\n", "{subject}");
     }
 }
+
+/// F31 in the web's hold queue: Release sends what waited for it, Kill
+/// turns it away.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hold_queue_releases_and_refuses() {
+    let (addr, store) = server().await;
+    let op = Http::login(addr, "q1abc").await;
+    let area = store.call(|s| s.area_id("tech")).await.unwrap().unwrap().unwrap();
+    for (uid, partner) in [(1i64, "Q2XYZ"), (2, "Q4GHI")] {
+        store
+            .call(move |s| {
+                let id =
+                    s.list_area(area, 0)?.into_iter().find(|e| e.uid == uid).unwrap().message_id;
+                s.transaction(|tx| {
+                    tx.set_hold(area, uid, Some(&ferrite_store::Hold::Age))?;
+                    tx.queue_delivery(id, partner, "", true)
+                })
+            })
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let waiting = |partner: &'static str| {
+        let store = store.clone();
+        async move { store.call(move |s| s.forward_queue(partner, 10)).await.unwrap().unwrap().len() }
+    };
+    assert_eq!((waiting("Q2XYZ").await, waiting("Q4GHI").await), (0, 0));
+    let release = format!("action=release&pick={area}%3A1");
+    assert_eq!(op.post("/sysop/held", &release).await.0, 303);
+    let kill = format!("action=kill&pick={area}%3A2");
+    assert_eq!(op.post("/sysop/held", &kill).await.0, 303);
+    assert_eq!(waiting("Q2XYZ").await, 1, "released: it goes");
+    assert_eq!(waiting("Q4GHI").await, 0, "killed: it doesn't");
+}

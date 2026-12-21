@@ -454,7 +454,7 @@ impl Forwarder {
     }
 
     fn fbb_proposal(&self, m: &QueuedMessage, partner: &str) -> FbbProposal {
-        let to = m.to_addr.clone().unwrap_or_default();
+        let to = m.recipient.clone().or_else(|| m.to_addr.clone()).unwrap_or_default();
         let (to, at) = match to.split_once('@') {
             Some((u, a)) => (u.to_string(), a.to_string()),
             None => (to.clone(), partner.to_string()),

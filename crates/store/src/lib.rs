@@ -29,6 +29,9 @@ pub enum StoreError {
     Sqlite(#[from] rusqlite::Error),
     #[error("database schema version {found} is newer than this program supports ({supported})")]
     TooNew { found: i64, supported: i64 },
+    /// Something the store refuses to write.
+    #[error("{0}")]
+    Invalid(String),
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -541,6 +544,34 @@ mod tests {
             origin: "test".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn queue_rows_survive_migration_8() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v7.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            for (i, sql) in schema::MIGRATIONS[..7].iter().enumerate() {
+                c.execute_batch(sql).unwrap();
+                c.pragma_update(None, "user_version", i as i64 + 1).unwrap();
+            }
+            c.execute_batch(
+                "INSERT INTO messages (id, raw, origin) VALUES (1, x'00', 'test');
+                 INSERT INTO forward_queue (message_id, partner, state, attempts, updated_at,
+                                            next_attempt_at)
+                     VALUES (1, 'Q2XYZ', 'deferred', 3, 100, 200);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), schema::MIGRATIONS.len() as i64);
+        assert_eq!(
+            store.deliveries(1).unwrap(),
+            [("Q2XYZ".to_string(), String::new(), "deferred".to_string())]
+        );
+        let q = store.forward_queue("Q2XYZ", 10).unwrap();
+        assert_eq!((q[0].attempts, q[0].recipient.clone()), (3, None));
     }
 
     #[test]

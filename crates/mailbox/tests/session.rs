@@ -531,3 +531,21 @@ async fn a_new_personal_mailbox_is_seen_at_once() {
     assert!(out.contains("No messages.") && out.contains("Arrived meanwhile"), "{out}");
     assert!(out.contains("Hello."), "{out}");
 }
+
+/// F31 at the BBS prompt: a sysop's HOLD stops a bulletin's forwarding and
+/// RELEASE resumes it.
+#[tokio::test]
+async fn hold_and_release_at_the_prompt() {
+    let (cx, store) = context(vec![]);
+    let queued =
+        || async { store.call(|s| s.forward_queue("Q2XYZ", 10)).await.unwrap().unwrap().len() };
+    let (_, out) =
+        session(&cx, &["q1abc", "sysop-pw", "SB tech@ww", "Held", "body", "/EX", "B"]).await;
+    assert!(out.contains("Message queued"), "{out}");
+    assert_eq!(queued().await, 1);
+    let (_, out) = session(&cx, &["q1abc", "sysop-pw", "A tech", "HOLD 1 check", "B"]).await;
+    assert!(out.contains("1 of 1 held"), "{out}");
+    assert_eq!(queued().await, 0, "held: not offered");
+    let (_, out) = session(&cx, &["q1abc", "sysop-pw", "A tech", "RELEASE 1", "B"]).await;
+    assert_eq!(queued().await, 1, "released: it goes: {out}");
+}
