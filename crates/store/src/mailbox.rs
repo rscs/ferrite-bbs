@@ -799,6 +799,7 @@ impl Tx<'_> {
         if held > 0 {
             return Ok(());
         }
+        self.settle_wp(message_id, refused)?;
         if refused {
             self.tx.execute(
                 "DELETE FROM forward_queue WHERE message_id = ?1 AND state = 'held'",

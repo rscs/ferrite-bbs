@@ -201,4 +201,18 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     CREATE INDEX forward_queue_partner ON forward_queue (partner, state);
     CREATE INDEX forward_queue_due ON forward_queue (partner, state, next_attempt_at);
     "#,
+    // 9: what a held message would teach White Pages, applied when it's
+    // released and dropped if it's killed.
+    r#"
+    CREATE TABLE wp_pending (
+        message_id INTEGER NOT NULL REFERENCES messages (id),
+        -- 'user': callsign -> home BBS; 'bbs': BBS callsign -> hierarchy.
+        kind       TEXT NOT NULL CHECK (kind IN ('user', 'bbs')),
+        callsign   TEXT NOT NULL,
+        value      TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        source     TEXT NOT NULL
+    );
+    CREATE INDEX wp_pending_message ON wp_pending (message_id);
+    "#,
 ];

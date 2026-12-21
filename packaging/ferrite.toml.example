@@ -198,7 +198,7 @@ guest_login = true
 # into the table, and forwarded mail teaches senders' home BBSs.
 # destinations = ["Q2XYZ"]
 # update_hours = 12
-# age_days = 180
+# age_days = 180          # forget entries not refreshed in this long; 0 keeps them
 
 # [tls]
 # The certificate for every TLS service (SMTP STARTTLS and 465, HTTPS), as PEM

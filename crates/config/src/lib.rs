@@ -94,7 +94,8 @@ pub struct WhitePages {
     /// Hours between updates (JNOS `wp update`). 0 sends none.
     #[serde(default = "default_wp_update_hours")]
     pub update_hours: u64,
-    /// Forget entries not refreshed in this many days (JNOS `wp age`).
+    /// Forget entries not refreshed in this many days (JNOS `wp age`), checked
+    /// daily whether or not updates are sent. 0 keeps them.
     #[serde(default = "default_wp_age_days")]
     pub age_days: u64,
 }

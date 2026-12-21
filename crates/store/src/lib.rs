@@ -490,14 +490,92 @@ impl Tx<'_> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Records where a user lives, as of `at` (epoch seconds: when the
+    /// information is from, e.g. a WP update's date). The newer record wins,
+    /// and on the same date the later arrival (F49). A record inferred from a
+    /// message's sender (`source` "message") only fills in: it never replaces
+    /// one a WP update or the import gave, and they always replace it.
     pub fn upsert_wp_user(&self, call: &str, home_bbs: &str, at: i64, source: &str) -> Result<()> {
         self.tx.execute(
             "INSERT INTO wp_users (callsign, home_bbs, updated_at, source) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (callsign) DO UPDATE SET home_bbs = excluded.home_bbs,
                  updated_at = excluded.updated_at, source = excluded.source
-             WHERE excluded.updated_at >= wp_users.updated_at",
+             WHERE CASE
+                 WHEN excluded.source <> 'message' AND wp_users.source = 'message' THEN 1
+                 WHEN excluded.source = 'message' AND wp_users.source <> 'message' THEN 0
+                 ELSE excluded.updated_at >= wp_users.updated_at
+             END",
             params![call, home_bbs, at, source],
         )?;
+        Ok(())
+    }
+
+    /// Keeps what a held message would teach White Pages until it's released
+    /// (then [`upsert_wp_user`](Self::upsert_wp_user) applies it) or killed
+    /// (then it's dropped) (F50).
+    pub fn defer_wp_user(
+        &self,
+        message_id: i64,
+        call: &str,
+        home_bbs: &str,
+        at: i64,
+        source: &str,
+    ) -> Result<()> {
+        self.defer_wp(message_id, "user", call, home_bbs, at, source)
+    }
+
+    /// Like [`defer_wp_user`](Self::defer_wp_user), for a BBS's hierarchy.
+    pub fn defer_wp_bbs(
+        &self,
+        message_id: i64,
+        call: &str,
+        hierarchy: &str,
+        at: i64,
+        source: &str,
+    ) -> Result<()> {
+        self.defer_wp(message_id, "bbs", call, hierarchy, at, source)
+    }
+
+    fn defer_wp(
+        &self,
+        message_id: i64,
+        kind: &str,
+        call: &str,
+        value: &str,
+        at: i64,
+        source: &str,
+    ) -> Result<()> {
+        self.tx.execute(
+            "INSERT INTO wp_pending (message_id, kind, callsign, value, updated_at, source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![message_id, kind, call, value, at, source],
+        )?;
+        Ok(())
+    }
+
+    /// Applies (or, if `refused`, drops) what a message's release was
+    /// waiting for White Pages to learn.
+    pub(crate) fn settle_wp(&self, message_id: i64, refused: bool) -> Result<()> {
+        if !refused {
+            let rows: Vec<(String, String, String, i64, String)> = {
+                let mut stmt = self.tx.prepare(
+                    "SELECT kind, callsign, value, updated_at, source FROM wp_pending
+                     WHERE message_id = ?1 ORDER BY rowid",
+                )?;
+                let rows = stmt.query_map([message_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            for (kind, call, value, at, source) in rows {
+                if kind == "user" {
+                    self.upsert_wp_user(&call, &value, at, &source)?;
+                } else {
+                    self.upsert_wp_bbs(&call, &value, at, &source)?;
+                }
+            }
+        }
+        self.tx.execute("DELETE FROM wp_pending WHERE message_id = ?1", [message_id])?;
         Ok(())
     }
 
@@ -513,7 +591,11 @@ impl Tx<'_> {
             "INSERT INTO wp_bbs (callsign, hierarchy, updated_at, source) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (callsign) DO UPDATE SET hierarchy = excluded.hierarchy,
                  updated_at = excluded.updated_at, source = excluded.source
-             WHERE excluded.updated_at >= wp_bbs.updated_at",
+             WHERE CASE
+                 WHEN excluded.source <> 'message' AND wp_bbs.source = 'message' THEN 1
+                 WHEN excluded.source = 'message' AND wp_bbs.source <> 'message' THEN 0
+                 ELSE excluded.updated_at >= wp_bbs.updated_at
+             END",
             params![call, hierarchy, at, source],
         )?;
         Ok(())

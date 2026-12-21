@@ -71,6 +71,23 @@ pub fn parse_line(line: &str) -> Option<Entry> {
     })
 }
 
+/// When an update line's information is from: its date (YYMMDD, read as
+/// midnight UTC; years 70-99 are 19xx). `None` for a date that isn't a real
+/// day: such a line teaches nothing. A date in the future counts as today, so
+/// it can't outrank what comes after it (F49).
+pub fn entry_time(date: &str, now: i64) -> Option<i64> {
+    if date.len() != 6 || !date.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = |i: usize| date[i..i + 2].parse::<i16>().ok();
+    let (yy, mm, dd) = (n(0)?, n(2)?, n(4)?);
+    let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+    let day = jiff::civil::Date::new(year, mm as i8, dd as i8).ok()?;
+    let at =
+        jiff::tz::Offset::UTC.to_timestamp(day.to_datetime(jiff::civil::Time::midnight())).ok()?;
+    Some(at.as_second().min(now - now.rem_euclid(86_400)))
+}
+
 /// Every update line in a message body.
 pub fn parse_body(body: &[u8]) -> Vec<Entry> {
     String::from_utf8_lossy(body).lines().filter_map(|l| parse_line(l.trim())).collect()
@@ -95,21 +112,36 @@ pub fn format_line(e: &Entry) -> String {
     )
 }
 
+/// What [`send_updates`] did: how many destinations got an update, and those
+/// that didn't, with why.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Sent {
+    pub sent: usize,
+    pub failed: Vec<(String, String)>,
+}
+
+/// Forgets White Pages entries not refreshed in `age`. Runs whether or not
+/// this station sends updates (F52). Returns how many were forgotten.
+pub fn expire(
+    store: &mut ferrite_store::Store,
+    age: std::time::Duration,
+) -> Result<usize, ferrite_store::StoreError> {
+    let cutoff = jiff::Timestamp::now().as_second() - age.as_secs() as i64;
+    store.transaction(|tx| tx.expire_wp(cutoff))
+}
+
 /// Sends this station's users (those who registered a home BBS; BBS partner
-/// accounts excluded) to each destination as a `WP Update` message, and forgets
-/// entries older than `age`. Returns how many updates were sent. Runs on the
-/// store thread.
+/// accounts excluded) to each destination as a `WP Update` message. One
+/// destination that can't be sent to doesn't stop the others: each one's
+/// result is in the answer (F51). Runs on the store thread.
 pub fn send_updates(
     store: &mut ferrite_store::Store,
     routes: &ferrite_routing::Routes,
     station: &ferrite_routing::Station,
     hierarchy: Option<&str>,
     destinations: &[String],
-    age: std::time::Duration,
-) -> Result<usize, crate::PostError> {
+) -> Result<Sent, crate::PostError> {
     let now = jiff::Timestamp::now();
-    let cutoff = now.as_second() - age.as_secs() as i64;
-    store.transaction(|tx| tx.expire_wp(cutoff))?;
     let date = now.strftime("%y%m%d").to_string();
     let lines: Vec<String> = store
         .users()?
@@ -130,7 +162,7 @@ pub fn send_updates(
         })
         .collect();
     if lines.is_empty() || destinations.is_empty() {
-        return Ok(0);
+        return Ok(Sent::default());
     }
     let body = lines.join("\r\n") + "\r\n";
     let own = station.callsign.base().to_ascii_lowercase();
@@ -138,10 +170,10 @@ pub fn send_updates(
         Some(h) => format!("{own}@{}", h.to_ascii_lowercase()),
         None => own.clone(),
     };
-    let mut sent = 0;
+    let mut out = Sent::default();
     for dest in destinations {
         let to = format!("wp@{}", dest.to_ascii_lowercase());
-        crate::post(
+        let posted = crate::post(
             store,
             routes,
             station,
@@ -159,10 +191,13 @@ pub fn send_updates(
                 force_hold: None,
                 date_sent: None,
             },
-        )?;
-        sent += 1;
+        );
+        match posted {
+            Ok(_) => out.sent += 1,
+            Err(e) => out.failed.push((dest.clone(), e.to_string())),
+        }
     }
-    Ok(sent)
+    Ok(out)
 }
 
 /// The home BBS call (the first component of the home address).

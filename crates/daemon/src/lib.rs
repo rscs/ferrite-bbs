@@ -146,10 +146,11 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
         tokio::spawn(ferrite_aprs::run(config.aprs.clone(), call, passcode, stop_rx.clone()));
     }
 
-    // White Pages updates to partners, every update_hours; the first a few
-    // minutes after startup.
-    if !config.wp.destinations.is_empty() && config.wp.update_hours > 0 {
-        let (cx, wpc, mut stop) = (mailbox.clone(), config.wp.clone(), stop_rx.clone());
+    // White Pages: forget stale entries daily, whether or not this station
+    // sends updates (F52).
+    let (sends, expires) = wp_tasks(&config.wp);
+    if expires {
+        let (cx, age, mut stop) = (mailbox.clone(), config.wp.age_days, stop_rx.clone());
         tokio::spawn(async move {
             let mut wait = std::time::Duration::from_secs(10 * 60);
             loop {
@@ -157,14 +158,34 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
                     () = tokio::time::sleep(wait) => {}
                     _ = stop.changed() => return,
                 }
-                wait = std::time::Duration::from_secs(wpc.update_hours * 3600);
-                let (routes, station, hier, dests) = (
-                    cx.routes.get(),
-                    cx.station.clone(),
-                    cx.hierarchy.clone(),
-                    wpc.destinations.clone(),
-                );
-                let age = std::time::Duration::from_secs(wpc.age_days * 86_400);
+                wait = std::time::Duration::from_secs(86_400);
+                let age = std::time::Duration::from_secs(age * 86_400);
+                match cx.store.call(move |s| ferrite_mailbox::wp::expire(s, age)).await {
+                    Ok(Ok(n)) if n > 0 => tracing::info!(forgotten = n, "white pages: expired"),
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => tracing::warn!(error = %e, "white pages: expiry failed"),
+                    Err(_) => return,
+                }
+            }
+        });
+    }
+    // Updates to partners, every update_hours; the first a few minutes after
+    // startup. Destinations that couldn't be sent to are tried once more half
+    // an hour later; the others wait for the next round (F51).
+    if sends {
+        let (cx, wpc, mut stop) = (mailbox.clone(), config.wp.clone(), stop_rx.clone());
+        tokio::spawn(async move {
+            let mut wait = std::time::Duration::from_secs(10 * 60);
+            let mut retry: Option<Vec<String>> = None;
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    _ = stop.changed() => return,
+                }
+                let (routes, station, hier) =
+                    (cx.routes.get(), cx.station.clone(), cx.hierarchy.clone());
+                let retrying = retry.is_some();
+                let dests = retry.take().unwrap_or_else(|| wpc.destinations.clone());
                 let result = cx
                     .store
                     .call(move |s| {
@@ -174,12 +195,21 @@ pub async fn run(loaded: Loaded) -> anyhow::Result<()> {
                             &station,
                             hier.as_deref(),
                             &dests,
-                            age,
                         )
                     })
                     .await;
+                wait = std::time::Duration::from_secs(wpc.update_hours * 3600);
                 match result {
-                    Ok(Ok(n)) => tracing::info!(sent = n, "white pages: updates queued"),
+                    Ok(Ok(out)) => {
+                        tracing::info!(sent = out.sent, "white pages: updates queued");
+                        for (dest, why) in &out.failed {
+                            tracing::warn!(%dest, error = %why, "white pages: update not sent");
+                        }
+                        if !out.failed.is_empty() && !retrying {
+                            retry = Some(out.failed.into_iter().map(|(d, _)| d).collect());
+                            wait = std::time::Duration::from_secs(30 * 60);
+                        }
+                    }
                     Ok(Err(e)) => tracing::warn!(error = %e, "white pages: update failed"),
                     Err(_) => return,
                 }
@@ -667,5 +697,29 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Which White Pages tasks run: (send updates, expire entries). Expiry
+/// doesn't depend on sending (F52); `age_days = 0` keeps entries forever.
+fn wp_tasks(wp: &ferrite_config::WhitePages) -> (bool, bool) {
+    (!wp.destinations.is_empty() && wp.update_hours > 0, wp.age_days > 0)
+}
+
+#[cfg(test)]
+mod wp_task_tests {
+    use super::*;
+
+    #[test]
+    fn white_pages_expiry_runs_without_updates() {
+        let wp = |destinations: Vec<String>, update_hours, age_days| ferrite_config::WhitePages {
+            destinations,
+            update_hours,
+            age_days,
+        };
+        assert_eq!(wp_tasks(&wp(vec![], 24, 180)), (false, true), "no destinations");
+        assert_eq!(wp_tasks(&wp(vec!["Q2XYZ".into()], 0, 180)), (false, true), "no updates");
+        assert_eq!(wp_tasks(&wp(vec!["Q2XYZ".into()], 24, 180)), (true, true));
+        assert_eq!(wp_tasks(&wp(vec!["Q2XYZ".into()], 24, 0)), (true, false), "kept forever");
     }
 }

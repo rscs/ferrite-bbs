@@ -278,15 +278,27 @@ fn commit(
     }
     tx.record_bid(&bid, now.as_second(), p.origin)?;
 
-    let at = now.as_second();
+    // What it teaches White Pages. A held message teaches nothing until it's
+    // released; killed, it never does (F50).
+    let held = filings.iter().any(|f| f.hold.is_some());
+    let learn = |kind: &str, call: &str, value: &str, at: i64, source: &str| match (held, kind) {
+        (false, "user") => tx.upsert_wp_user(call, value, at, source),
+        (false, _) => tx.upsert_wp_bbs(call, value, at, source),
+        (true, "user") => tx.defer_wp_user(id, call, value, at, source),
+        (true, _) => tx.defer_wp_bbs(id, call, value, at, source),
+    };
+    // Each update line is as of its own date, so one that arrives late
+    // can't undo a newer one (F49).
     for e in wp_updates {
+        let Some(at) = crate::wp::entry_time(&e.date, now.as_second()) else { continue };
         let bbs = crate::wp::bbs_of(&e.home);
-        tx.upsert_wp_user(&e.call, bbs, at, "wp-update")?;
+        learn("user", &e.call, bbs, at, "wp-update")?;
         if e.home.contains('.') {
-            tx.upsert_wp_bbs(bbs, &e.home, at, "wp-update")?;
+            learn("bbs", bbs, &e.home, at, "wp-update")?;
         }
     }
-    // Forwarded mail says where its sender lives: user@BBS.HIERARCHY.
+    // Forwarded mail says where its sender lives: user@BBS.HIERARCHY, as of
+    // when it was sent. This only fills in what WP updates haven't said.
     if p.received_from.is_some()
         && let Some((user, host)) = p.from.split_once('@')
         && Callsign::looks_like(user)
@@ -295,8 +307,9 @@ fn commit(
         let host = host.to_ascii_uppercase();
         let bbs = crate::wp::bbs_of(&host);
         if Callsign::looks_like(bbs) {
-            tx.upsert_wp_user(&user.to_ascii_uppercase(), bbs, at, "message")?;
-            tx.upsert_wp_bbs(bbs, &host, at, "message")?;
+            let at = p.date_sent.unwrap_or(now.as_second()).min(now.as_second());
+            learn("user", &user.to_ascii_uppercase(), bbs, at, "message")?;
+            learn("bbs", bbs, &host, at, "message")?;
         }
     }
     let forward: std::collections::BTreeSet<String> =
