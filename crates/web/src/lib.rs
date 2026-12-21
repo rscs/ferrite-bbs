@@ -498,11 +498,8 @@ async fn feed(State(web): State<Web>, headers: HeaderMap, Path(name): Path<Strin
     let sysop = me.sysop;
     let entries = match web
         .store(move |s| {
-            let mut list = s.list_area(id, 0)?;
-            if !sysop {
-                list.retain(|e| e.held.is_none());
-            }
-            let newest: Vec<ListEntry> = list.into_iter().rev().take(FEED_ENTRIES).collect();
+            // The newest entries only, from the database (F96).
+            let newest = s.list_area_page(id, 0, sysop, None, 0, FEED_ENTRIES as i64)?.entries;
             let mut out = Vec::with_capacity(newest.len());
             for e in newest {
                 if let Some((e, raw)) = s.read_message(id, e.uid, 0)? {
@@ -607,13 +604,6 @@ struct ListQuery {
     q: Option<String>,
 }
 
-fn matches(e: &ListEntry, q: &str) -> bool {
-    let q = q.to_lowercase();
-    [&e.subject, &e.from_addr, &e.to_addr]
-        .iter()
-        .any(|f| f.as_deref().is_some_and(|v| v.to_lowercase().contains(&q)))
-}
-
 /// One row of a message table; `area` is shown when listing several areas.
 fn row(out: &mut String, area_name: &str, e: &ListEntry, show_area: bool) {
     let _ = write!(
@@ -656,22 +646,30 @@ async fn area(
         }
         Err(r) => return r,
     };
-    let uid = me.user_id;
-    let mut list = match web.store(move |s| s.list_area(id, uid)).await {
+    let (uid, sysop) = (me.user_id, me.sysop);
+    let filter = q.q.as_deref().map(str::trim).filter(|f| !f.is_empty());
+    // Visibility, the filter, and the page are applied in the database: only
+    // one page is read, however big the area (F96).
+    let wanted = q.page.unwrap_or(1).max(1);
+    let f = filter.map(String::from);
+    let listing = web
+        .store(move |s| {
+            let page = |n: usize| {
+                s.list_area_page(id, uid, sysop, f.as_deref(), ((n - 1) * PAGE) as i64, PAGE as i64)
+            };
+            let first = page(wanted)?;
+            let pages = (first.total as usize).div_ceil(PAGE).max(1);
+            // Past the end: the last page.
+            if wanted > pages { Ok((page(pages)?, pages)) } else { Ok((first, pages)) }
+        })
+        .await;
+    let (listing, pages) = match listing {
         Ok(l) => l,
         Err(r) => return r,
     };
-    if !me.sysop {
-        list.retain(|e| e.held.is_none());
-    }
-    let filter = q.q.as_deref().map(str::trim).filter(|f| !f.is_empty());
-    if let Some(f) = filter {
-        list.retain(|e| matches(e, f));
-    }
-    list.reverse(); // newest first
-    let pages = list.len().div_ceil(PAGE).max(1);
-    let page_no = q.page.unwrap_or(1).clamp(1, pages);
-    let unread = list.iter().filter(|e| !e.read).count();
+    let page_no = wanted.min(pages);
+    let unread = listing.unread;
+    let list = listing.entries;
 
     let mut body = format!(
         "<div class=\"actions\"><form method=\"get\" action=\"/area/{0}\"><input name=\"q\" value=\"{1}\" \
@@ -699,7 +697,7 @@ async fn area(
     body.push_str(
         "<table><tr><th>#</th><th></th><th>From</th><th>To</th><th>Date</th><th>Subject</th></tr>",
     );
-    for e in list.iter().skip((page_no - 1) * PAGE).take(PAGE) {
+    for e in &list {
         row(&mut body, &name, e, false);
     }
     body.push_str("</table>");
@@ -767,34 +765,34 @@ async fn search(
     let (uid, sysop, no_read, mine) =
         (me.user_id, me.sysop, me.no_read, me.login.to_ascii_lowercase());
     let t = text.clone();
-    let hits = match web
+    // The newest matches only, chosen and counted in the database (F96).
+    let found = web
         .store(move |s| {
-            let mut hits = Vec::new();
-            for a in s.areas(uid)? {
-                let visible = sysop || a.name == mine || (a.kind == AreaKind::Public && !no_read);
-                if !visible {
-                    continue;
-                }
-                for e in s.list_area(a.id, uid)? {
-                    if (e.held.is_none() || sysop) && matches(&e, &t) {
-                        hits.push((a.name.clone(), e));
-                    }
-                }
-            }
-            Ok(hits)
+            let areas = s.areas(uid)?;
+            let visible: Vec<i64> = areas
+                .iter()
+                .filter(|a| sysop || a.name == mine || (a.kind == AreaKind::Public && !no_read))
+                .map(|a| a.id)
+                .collect();
+            let (hits, total) = s.search(uid, &visible, sysop, &t, SEARCH_LIMIT as i64)?;
+            let named = hits
+                .into_iter()
+                .map(|(area, e)| {
+                    let name = areas.iter().find(|a| a.id == area).map(|a| a.name.clone());
+                    (name.unwrap_or_default(), e)
+                })
+                .collect::<Vec<_>>();
+            Ok((named, total))
         })
-        .await
-    {
+        .await;
+    let (hits, total) = match found {
         Ok(h) => h,
         Err(r) => return r,
     };
-    let mut hits = hits;
-    hits.sort_by_key(|(_, e)| std::cmp::Reverse(e.received_at.or(e.date_sent)));
     let _ = write!(
         body,
-        "<p>{} found{}.</p>",
-        hits.len(),
-        if hits.len() > SEARCH_LIMIT {
+        "<p>{total} found{}.</p>",
+        if total as usize > SEARCH_LIMIT {
             format!(", the newest {SEARCH_LIMIT} shown")
         } else {
             String::new()

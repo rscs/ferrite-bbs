@@ -31,7 +31,12 @@ impl Store {
              WHERE m.origin IN (?2, ?3, ?4, ?5, ?6)
                AND NOT EXISTS (SELECT 1 FROM sent_hidden h
                                WHERE h.user_id = ?1 AND h.message_id = m.id)
-             GROUP BY m.raw
+             -- Copies of one send (an SMTP message's recipients) share their
+             -- Message-ID and size; only messages without an ID are compared
+             -- byte for byte.
+             GROUP BY CASE WHEN COALESCE(m.msgid, '') <> ''
+                           THEN m.msgid || ' ' || length(m.raw)
+                           ELSE m.raw END
              ORDER BY 1",
         )?;
         let rows = stmt.query_map(params![user_id, a, b, c, d, e], |r| {
@@ -63,20 +68,19 @@ impl Store {
     pub fn sent_has_message_id(&self, user_id: i64, login: &str, message_id: &str) -> Result<bool> {
         let [a, b, c, d, e] = origins(login);
         let want = message_id.trim();
-        let mut stmt = self.conn.prepare(
-            "SELECT raw FROM messages m
-             WHERE origin IN (?2, ?3, ?4, ?5, ?6) AND instr(raw, ?7) > 0
-               AND NOT EXISTS (SELECT 1 FROM sent_hidden h
-                               WHERE h.user_id = ?1 AND h.message_id = m.id)",
-        )?;
-        let mut rows = stmt.query(params![user_id, a, b, c, d, e, want.as_bytes()])?;
-        while let Some(r) = rows.next()? {
-            let raw: Vec<u8> = r.get(0)?;
-            if header_field(&raw, "message-id").as_deref() == Some(want) {
-                return Ok(true);
-            }
+        if want.is_empty() {
+            return Ok(false);
         }
-        Ok(false)
+        // By the indexed header field, not a search of every body (F95).
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages m
+                            -- `msgid <> ''` lets SQLite use the partial index.
+                            WHERE m.msgid = ?7 AND m.msgid <> '' AND origin IN (?2, ?3, ?4, ?5, ?6)
+                              AND NOT EXISTS (SELECT 1 FROM sent_hidden h
+                                              WHERE h.user_id = ?1 AND h.message_id = m.id))",
+            params![user_id, a, b, c, d, e, want],
+            |r| r.get(0),
+        )?)
     }
 
     /// The UID the next sent message will have: above every message id.
@@ -238,6 +242,12 @@ mod tests {
         s.transaction(|tx| tx.set_draft_seen(me, d1, false)).unwrap();
         assert!(!s.drafts(me).unwrap()[0].read);
     }
+}
+
+/// A message's own Message-ID as stored in `messages.msgid`: the header
+/// field, unfolded and trimmed, or `""` if it has none.
+pub(crate) fn msgid_of(raw: &[u8]) -> String {
+    header_field(raw, "message-id").unwrap_or_default()
 }
 
 /// A header field's value, unfolded and trimmed: the first field named `name`

@@ -165,9 +165,9 @@ async fn due(store: &StoreHandle, p: &Partner) -> Result<(), String> {
         }
     }
     let call = p.call.to_uppercase();
-    match store.call(move |s| s.forward_queue(&call, 1)).await {
-        Ok(Ok(q)) if !q.is_empty() => Ok(()),
-        Ok(Ok(_)) => Err("nothing queued".into()),
+    match store.call(move |s| s.has_queued(&call)).await {
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => Err("nothing queued".into()),
         _ => Err("store unavailable".into()),
     }
 }

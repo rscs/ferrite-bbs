@@ -76,12 +76,18 @@ impl Client {
                 tracing::info!(message = id, state, "smtp: outcome recorded at last");
             }
         }
-        let queued = match self.store.call(move |s| s.due_queue(SMTP_QUEUE, now, 100)).await {
-            Ok(Ok(q)) => q,
+        // What's due, as keys; each message is read only when it's tried
+        // (F97).
+        let keys = match self.store.call(move |s| s.queue_keys(SMTP_QUEUE, Some(now), 100)).await {
+            Ok(Ok(k)) => k,
             _ => return 0,
         };
         let mut attempted = 0;
-        for m in queued {
+        for key in keys {
+            let m = match self.store.call(move |s| s.queued_one(&key)).await {
+                Ok(Ok(Some(m))) => m,
+                _ => continue,
+            };
             // One delivery per recipient: `""` is the message's own To.
             let key = (m.message_id, m.recipient.clone().unwrap_or_default());
             if self.lock_unrecorded().contains_key(&key) {

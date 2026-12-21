@@ -15,7 +15,7 @@ mod mailbox;
 mod schema;
 
 pub use handle::{StoreGone, StoreHandle};
-pub use mailbox::{AreaSummary, ListEntry, QueuedMessage, Refiled, User};
+pub use mailbox::{AreaPage, AreaSummary, ListEntry, QueueKey, QueuedMessage, Refiled, User};
 
 use std::path::Path;
 
@@ -208,6 +208,7 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         migrate(&mut conn)?;
+        fill_msgids(&mut conn)?;
         Ok(Self { conn })
     }
 
@@ -415,8 +416,8 @@ impl Tx<'_> {
     pub fn insert_message(&self, m: &NewMessage) -> Result<i64> {
         self.tx.execute(
             "INSERT INTO messages (bid, kind, to_addr, from_addr, subject, date_sent,
-                                   date_sent_raw, received_at, envelope, raw, origin)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                   date_sent_raw, received_at, envelope, raw, origin, msgid)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 m.bid,
                 m.kind.map(String::from),
@@ -428,7 +429,8 @@ impl Tx<'_> {
                 m.received_at,
                 m.envelope,
                 m.raw,
-                m.origin
+                m.origin,
+                folders::msgid_of(&m.raw)
             ],
         )?;
         Ok(self.tx.last_insert_rowid())
@@ -663,6 +665,30 @@ impl Tx<'_> {
     }
 }
 
+/// Gives every message stored before migration 10 its Message-ID column,
+/// once (in batches, so a large spool isn't held in memory).
+fn fill_msgids(conn: &mut Connection) -> Result<()> {
+    loop {
+        let tx = conn.transaction()?;
+        let rows: Vec<(i64, Vec<u8>)> = {
+            let mut stmt =
+                tx.prepare("SELECT id, raw FROM messages WHERE msgid IS NULL LIMIT 500")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if rows.is_empty() {
+            return Ok(());
+        }
+        for (id, raw) in rows {
+            tx.execute(
+                "UPDATE messages SET msgid = ?2 WHERE id = ?1",
+                params![id, folders::msgid_of(&raw)],
+            )?;
+        }
+        tx.commit()?;
+    }
+}
+
 /// The schema version, or `TooNew` if this program can't use it.
 fn too_new(conn: &Connection) -> Result<i64> {
     let supported = schema::MIGRATIONS.len() as i64;
@@ -752,6 +778,131 @@ mod tests {
             assert_eq!(s.list_area(1, 0).unwrap().len(), 2);
             let ok: String = s.conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
             assert_eq!(ok, "ok", "from version {version}");
+        }
+    }
+
+    /// F95: messages stored before migration 10 get their Message-ID when
+    /// the store opens, so lookups find them.
+    #[test]
+    fn older_messages_get_their_message_ids() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("v9.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            for (i, sql) in schema::MIGRATIONS[..9].iter().enumerate() {
+                c.execute_batch(sql).unwrap();
+                c.pragma_update(None, "user_version", i as i64 + 1).unwrap();
+            }
+            c.execute_batch(
+                "INSERT INTO messages (id, raw, origin)
+                     VALUES (1, CAST('Message-ID:' || char(13,10) || ' <old@example.org>' ||
+                                     char(13,10,13,10) || 'x' AS BLOB), 'imap:Q3DEF');
+                 INSERT INTO messages (id, raw, origin) VALUES (2, x'00', 'imap:Q3DEF');",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert!(
+            s.sent_has_message_id(1, "Q3DEF", "<old@example.org>").unwrap(),
+            "folded, and found"
+        );
+        let ids: Vec<String> = {
+            let mut st = s.conn.prepare("SELECT msgid FROM messages ORDER BY id").unwrap();
+            st.query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect()
+        };
+        assert_eq!(ids, ["<old@example.org>", ""]);
+    }
+
+    /// F96: a page of an area in SQL: newest first, held hidden unless asked,
+    /// filtered, with totals; and search, newest first with stable ties.
+    #[test]
+    fn pages_and_search_in_sql() {
+        let mut s = Store::open_in_memory().unwrap();
+        let (user, tech, misc) = s
+            .transaction(|tx| {
+                let user =
+                    tx.upsert_user(&UserRecord { login: "Q3DEF".into(), ..Default::default() })?;
+                let tech = tx.ensure_area("tech", None, AreaKind::Public, true)?;
+                let misc = tx.ensure_area("misc", None, AreaKind::Public, true)?;
+                for i in 1..=30 {
+                    let subject =
+                        if i % 3 == 0 { format!("Antenna {i}") } else { format!("Note {i}") };
+                    let m = tx.insert_message(&NewMessage {
+                        subject: Some(subject),
+                        received_at: Some(1_000 + i),
+                        raw: format!("Subject: {i}\r\n\r\nx\r\n").into_bytes(),
+                        origin: "test".into(),
+                        ..Default::default()
+                    })?;
+                    tx.add_to_area(m, if i <= 20 { tech } else { misc }, None)?;
+                }
+                tx.set_hold(tech, 20, Some(&Hold::Manual))?;
+                tx.mark_read(user, tech, 19)?;
+                Ok((user, tech, misc))
+            })
+            .unwrap();
+        let p = s.list_area_page(tech, user, false, None, 0, 5).unwrap();
+        assert_eq!(
+            p.entries.iter().map(|e| e.uid).collect::<Vec<_>>(),
+            [19, 18, 17, 16, 15],
+            "held 20 hidden"
+        );
+        assert_eq!((p.total, p.unread), (19, 18));
+        let p = s.list_area_page(tech, user, true, None, 0, 1).unwrap();
+        assert_eq!((p.entries[0].uid, p.total), (20, 20), "a sysop sees it");
+        let p = s.list_area_page(tech, user, false, Some("ANTENNA"), 5, 5).unwrap();
+        assert_eq!(p.total, 6, "3, 6, ... 18");
+        assert_eq!(p.entries.iter().map(|e| e.uid).collect::<Vec<_>>(), [3], "the second page");
+
+        let (hits, total) = s.search(user, &[tech, misc], false, "antenna", 4).unwrap();
+        assert_eq!(total, 10);
+        let got: Vec<(i64, i64)> = hits.iter().map(|(a, e)| (*a, e.uid)).collect();
+        assert_eq!(
+            got,
+            [(misc, 10), (misc, 7), (misc, 4), (misc, 1)],
+            "newest first, across areas"
+        );
+    }
+
+    /// F97: queue keys in serving order without bodies; one delivery loaded
+    /// when it's tried; existence without either.
+    #[test]
+    fn queue_keys_and_loading() {
+        let mut s = Store::open_in_memory().unwrap();
+        assert!(!s.has_queued("SMTP").unwrap());
+        let ids: Vec<i64> = s
+            .transaction(|tx| {
+                let mut ids = Vec::new();
+                for _ in 0..3 {
+                    let m = tx.insert_message(&msg_without_bid())?;
+                    tx.queue_delivery(m, "SMTP", "a@example.org", false)?;
+                    ids.push(m);
+                }
+                tx.set_delivery_state(ids[0], "SMTP", "a@example.org", "deferred", Some(5_000))?;
+                Ok(ids)
+            })
+            .unwrap();
+        assert!(s.has_queued("SMTP").unwrap());
+        let keys = s.queue_keys("SMTP", Some(1_000), 10).unwrap();
+        assert_eq!(
+            keys.iter().map(|k| k.message_id).collect::<Vec<_>>(),
+            [ids[1], ids[2]],
+            "the deferred one isn't due"
+        );
+        let all = s.queue_keys("SMTP", None, 10).unwrap();
+        assert_eq!(all.len(), 3);
+        let m = s.queued_one(&keys[0]).unwrap().unwrap();
+        assert_eq!((m.message_id, m.recipient.as_deref()), (ids[1], Some("a@example.org")));
+        s.transaction(|tx| tx.set_delivery_state(ids[1], "SMTP", "a@example.org", "sent", None))
+            .unwrap();
+        assert!(s.queued_one(&keys[0]).unwrap().is_none(), "sent meanwhile: skipped");
+    }
+
+    fn msg_without_bid() -> NewMessage {
+        NewMessage {
+            raw: b"Subject: q\r\n\r\nx\r\n".to_vec(),
+            origin: "test".into(),
+            ..Default::default()
         }
     }
 

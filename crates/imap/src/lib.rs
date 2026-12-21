@@ -797,20 +797,33 @@ impl Session {
         let fresh = self.list(&user, &folder).await?;
         let sel = self.selected.as_mut().expect("selected");
         let mut out = Vec::new();
+        // The fresh read state by UID: one pass to build, one lookup per
+        // message, so an unchanged folder costs O(n), not O(n²) (F94).
+        let now: std::collections::HashMap<i64, bool> =
+            fresh.iter().map(|f| (f.entry.uid, f.entry.read)).collect();
         if expunges {
-            for i in (0..sel.msgs.len()).rev() {
-                let uid = sel.msgs[i].entry.uid;
-                if !fresh.iter().any(|f| f.entry.uid == uid) {
-                    sel.msgs.remove(i);
-                    out.extend(format!("* {} EXPUNGE\r\n", i + 1).into_bytes());
-                }
+            // Gone from the store: reported highest first, so each sequence
+            // number is right when the client applies it.
+            let gone: Vec<usize> = (0..sel.msgs.len())
+                .filter(|&i| !now.contains_key(&sel.msgs[i].entry.uid))
+                .collect();
+            for &i in gone.iter().rev() {
+                out.extend(format!("* {} EXPUNGE\r\n", i + 1).into_bytes());
+            }
+            if !gone.is_empty() {
+                let mut i = 0;
+                sel.msgs.retain(|_| {
+                    let keep = gone.binary_search(&i).is_err();
+                    i += 1;
+                    keep
+                });
             }
         }
         for (i, m) in sel.msgs.iter_mut().enumerate() {
-            if let Some(f) = fresh.iter().find(|f| f.entry.uid == m.entry.uid)
-                && f.entry.read != m.entry.read
+            if let Some(&read) = now.get(&m.entry.uid)
+                && read != m.entry.read
             {
-                m.entry.read = f.entry.read;
+                m.entry.read = read;
                 out.extend(
                     format!("* {} FETCH (FLAGS {})\r\n", i + 1, flags(m, folder.kind)).into_bytes(),
                 );

@@ -538,3 +538,56 @@ async fn an_expunged_upload_can_be_restored() {
     let new_uid = c.ok("UID FETCH 1:* (UID)").await;
     assert_ne!(old_uid, new_uid, "a new UID: {old_uid:?} {new_uid:?}");
 }
+
+/// F94: one refresh reporting several removals (highest first, so each
+/// number is right as the client applies it), a flag change, and new mail.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_reports_everything_in_order() {
+    let store = store();
+    let area = store.call(|s| s.area_id("tech")).await.unwrap().unwrap().unwrap();
+    store
+        .call(move |s| {
+            s.transaction(|tx| {
+                for i in 0..4 {
+                    let m = tx.insert_message(&message(
+                        "Q4GHI@Q2XYZ",
+                        "TECH@WW",
+                        &format!("More {i}"),
+                        'B',
+                    ))?;
+                    tx.add_to_area(m, area, None)?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let addr = server(store.clone(), None).await;
+    let mut c = connect(addr).await;
+    c.ok("LOGIN q3def imap-pass").await;
+    let selected = c.ok("SELECT tech").await;
+    assert!(selected.contains(&"* 6 EXISTS".to_string()), "{selected:?}");
+    // UIDs 1, 2, 4..7 (3 is held). Remove the 2nd, 4th, and 5th; read the 6th; add one.
+    store
+        .call(move |s| {
+            let user = s.user_by_login("Q3DEF")?.unwrap().id;
+            s.transaction(|tx| {
+                tx.kill(area, 2)?;
+                tx.kill(area, 5)?;
+                tx.kill(area, 6)?;
+                tx.mark_read(user, area, 7)?;
+                let m = tx.insert_message(&message("Q4GHI@Q2XYZ", "TECH@WW", "Newest", 'B'))?;
+                tx.add_to_area(m, area, None)
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let u = c.ok("NOOP").await;
+    assert_eq!(
+        u,
+        ["* 5 EXPUNGE", "* 4 EXPUNGE", "* 2 EXPUNGE", "* 3 FETCH (FLAGS (\\Seen))", "* 4 EXISTS"],
+        "{u:?}"
+    );
+}

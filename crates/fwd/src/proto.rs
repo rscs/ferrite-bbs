@@ -218,15 +218,26 @@ impl Forwarder {
         partner: &str,
         summary: &mut Summary,
     ) -> io::Result<usize> {
+        // The keys first, then each message as it's offered: a long queue
+        // isn't read into memory at once (F97).
         let p = partner.to_string();
-        let queue = self
+        let keys = self
             .store
-            .call(move |s| s.forward_queue(&p, 500))
+            .call(move |s| s.queue_keys(&p, None, 500))
             .await
             .map_err(io::Error::other)?
             .map_err(io::Error::other)?;
         let mut sent = 0;
-        for m in queue {
+        for key in keys {
+            let Some(m) = self
+                .store
+                .call(move |s| s.queued_one(&key))
+                .await
+                .map_err(io::Error::other)?
+                .map_err(io::Error::other)?
+            else {
+                continue;
+            };
             let proposal = Proposal {
                 kind: m.kind.and_then(MessageType::from_letter).unwrap_or(MessageType::Personal),
                 to: m

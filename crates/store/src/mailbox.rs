@@ -92,6 +92,23 @@ const IS_READ: &str = "(COALESCE((SELECT e.is_read FROM read_exceptions e
      ma.uid <= COALESCE((SELECT r.high_water_uid FROM read_marks r
         WHERE r.user_id = ?1 AND r.area_id = ma.area_id), 0)))";
 
+fn queued_message(r: &Row<'_>) -> rusqlite::Result<QueuedMessage> {
+    Ok(QueuedMessage {
+        message_id: r.get(0)?,
+        partner: r.get(1)?,
+        attempts: r.get(2)?,
+        updated_at: r.get(3)?,
+        bid: r.get(4)?,
+        kind: r.get::<_, Option<String>>(5)?.and_then(|k| k.chars().next()),
+        to_addr: r.get(6)?,
+        recipient: r.get(11)?,
+        from_addr: r.get(7)?,
+        subject: r.get(8)?,
+        raw: r.get(9)?,
+        received_at: r.get(10)?,
+    })
+}
+
 fn list_entry(r: &Row<'_>) -> rusqlite::Result<ListEntry> {
     Ok(ListEntry {
         uid: r.get(0)?,
@@ -158,7 +175,157 @@ pub struct QueuedMessage {
     pub raw: Vec<u8>,
 }
 
+/// One delivery in the forward queue, without its message: what a worker
+/// pages through before loading each message it will actually send (F97).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueKey {
+    pub message_id: i64,
+    pub partner: String,
+    /// `""`: the message's own To.
+    pub recipient: String,
+}
+
+/// A page of an area's listing, newest first, and the totals it's from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AreaPage {
+    pub entries: Vec<ListEntry>,
+    /// How many match (visible, and the filter if any).
+    pub total: i64,
+    /// How many of those this user hasn't read.
+    pub unread: i64,
+}
+
+/// `WHERE` terms for a listing: live, visible (`?3`: held too), and matching
+/// `?4` (a lower-case substring of subject, sender, or recipient) if set.
+const VISIBLE_MATCHING: &str = "ma.killed_at IS NULL AND (?3 OR ma.hold_reason IS NULL)
+    AND (?4 IS NULL OR instr(lower(COALESCE(m.subject, '')), ?4) > 0
+         OR instr(lower(COALESCE(m.from_addr, '')), ?4) > 0
+         OR instr(lower(COALESCE(m.to_addr, '')), ?4) > 0)";
+
 impl Store {
+    /// A window of an area's listing for `user_id`, newest first, done in
+    /// SQL: visible (held only with `held_too`), matching `filter` if any,
+    /// `offset` in, at most `limit` (F96).
+    pub fn list_area_page(
+        &self,
+        area_id: i64,
+        user_id: i64,
+        held_too: bool,
+        filter: Option<&str>,
+        offset: i64,
+        limit: i64,
+    ) -> Result<AreaPage> {
+        let filter = filter.map(str::to_lowercase);
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {LIST_COLUMNS}, {IS_READ}
+             FROM message_areas ma JOIN messages m ON m.id = ma.message_id
+             WHERE ma.area_id = ?2 AND {VISIBLE_MATCHING}
+             ORDER BY ma.uid DESC LIMIT ?5 OFFSET ?6"
+        ))?;
+        let rows =
+            stmt.query_map(params![user_id, area_id, held_too, filter, limit, offset], list_entry)?;
+        let entries = rows.collect::<rusqlite::Result<_>>()?;
+        let (total, unread) = self.conn.query_row(
+            &format!(
+                "SELECT COUNT(*), COALESCE(SUM(NOT {IS_READ}), 0)
+                 FROM message_areas ma JOIN messages m ON m.id = ma.message_id
+                 WHERE ma.area_id = ?2 AND {VISIBLE_MATCHING}"
+            ),
+            params![user_id, area_id, held_too, filter],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(AreaPage { entries, total, unread })
+    }
+
+    /// Messages in `areas` matching `filter`, newest first (by arrival, then
+    /// date sent, then area and number, so ties are stable), at most
+    /// `limit`; and how many match in all (F96).
+    pub fn search(
+        &self,
+        user_id: i64,
+        areas: &[i64],
+        held_too: bool,
+        filter: &str,
+        limit: i64,
+    ) -> Result<(Vec<(i64, ListEntry)>, i64)> {
+        if areas.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let ids = areas.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(",");
+        let filter = Some(filter.to_lowercase());
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {LIST_COLUMNS}, {IS_READ}, ma.area_id
+             FROM message_areas ma JOIN messages m ON m.id = ma.message_id
+             WHERE ma.area_id IN ({ids}) AND ?2 = ?2 AND {VISIBLE_MATCHING}
+             ORDER BY COALESCE(m.received_at, m.date_sent) DESC, ma.area_id, ma.uid DESC
+             LIMIT ?5"
+        ))?;
+        let rows = stmt.query_map(params![user_id, 0, held_too, filter, limit], |r| {
+            Ok((r.get::<_, i64>(12)?, list_entry(r)?))
+        })?;
+        let hits = rows.collect::<rusqlite::Result<_>>()?;
+        let total = self.conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM message_areas ma JOIN messages m ON m.id = ma.message_id
+                 WHERE ma.area_id IN ({ids}) AND ?1 = ?1 AND ?2 = ?2 AND {VISIBLE_MATCHING}"
+            ),
+            params![user_id, 0, held_too, filter],
+            |r| r.get(0),
+        )?;
+        Ok((hits, total))
+    }
+
+    /// Whether anything waits for `partner` (pending or deferred), without
+    /// reading any message (F97).
+    pub fn has_queued(&self, partner: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM forward_queue
+                            WHERE partner = ?1 AND state IN ('pending', 'deferred'))",
+            [partner],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The deliveries waiting for `partner`, as keys, in the order the
+    /// queue is served (soonest due first with `due_by`, then by message), at
+    /// most `limit`. No message bodies are read (F97).
+    pub fn queue_keys(
+        &self,
+        partner: &str,
+        due_by: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<QueueKey>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT message_id, partner, recipient FROM forward_queue
+             WHERE partner = ?1 AND state IN ('pending', 'deferred')
+               AND (?2 IS NULL OR next_attempt_at IS NULL OR next_attempt_at <= ?2)
+             ORDER BY CASE WHEN ?2 IS NULL THEN 0 ELSE COALESCE(next_attempt_at, 0) END,
+                      message_id, recipient
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![partner, due_by, limit], |r| {
+            Ok(QueueKey { message_id: r.get(0)?, partner: r.get(1)?, recipient: r.get(2)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// One delivery with its message, if it's still waiting.
+    pub fn queued_one(&self, key: &QueueKey) -> Result<Option<QueuedMessage>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT q.message_id, q.partner, q.attempts, q.updated_at, m.bid, m.kind,
+                        m.to_addr, m.from_addr, m.subject, m.raw, m.received_at,
+                        NULLIF(q.recipient, '')
+                 FROM forward_queue q JOIN messages m ON m.id = q.message_id
+                 WHERE q.message_id = ?1 AND q.partner = ?2 AND q.recipient = ?3
+                   AND q.state IN ('pending', 'deferred')",
+                params![key.message_id, key.partner, key.recipient],
+                queued_message,
+            )
+            .optional()?)
+    }
+
     /// Messages queued for `partner` that are pending or deferred, oldest
     /// first, at most `limit`.
     pub fn forward_queue(&self, partner: &str, limit: i64) -> Result<Vec<QueuedMessage>> {
@@ -204,22 +371,7 @@ impl Store {
                       q.message_id, q.recipient
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![partner, limit, due_by, after_id], |r| {
-            Ok(QueuedMessage {
-                message_id: r.get(0)?,
-                partner: r.get(1)?,
-                attempts: r.get(2)?,
-                updated_at: r.get(3)?,
-                bid: r.get(4)?,
-                kind: r.get::<_, Option<String>>(5)?.and_then(|k| k.chars().next()),
-                to_addr: r.get(6)?,
-                recipient: r.get(11)?,
-                from_addr: r.get(7)?,
-                subject: r.get(8)?,
-                raw: r.get(9)?,
-                received_at: r.get(10)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![partner, limit, due_by, after_id], queued_message)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

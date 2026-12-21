@@ -215,4 +215,12 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX wp_pending_message ON wp_pending (message_id);
     "#,
+    // 10: each message's own Message-ID, parsed from its header ('' if it
+    // has none), so Sent can find a client's copy without reading bodies.
+    // Filled for new messages on insert, and for older ones when the store
+    // opens.
+    r#"
+    ALTER TABLE messages ADD COLUMN msgid TEXT;
+    CREATE INDEX messages_msgid ON messages (msgid) WHERE msgid <> '';
+    "#,
 ];
