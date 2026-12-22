@@ -916,16 +916,17 @@ impl Session {
             None => g.name.clone(),
         }
         .to_ascii_uppercase();
-        let cx = self.server.mailbox.clone();
+        let cx = &self.server.mailbox;
         let (from, origin, body) =
             (cx.sender_address(&user.login), format!("nntp:{}", user.login), body.to_vec());
+        // The rules as they are now, at submission, not whenever the store
+        // gets to the job (A32.1).
+        let rules = cx.post_rules();
         let store = cx.store.clone();
         let result = store
             .call(move |s| {
-                ferrite_mailbox::post(
+                rules.post(
                     s,
-                    &cx.routes.get(),
-                    &cx.station,
                     &Post {
                         kind: MessageType::Bulletin,
                         to: &to,

@@ -75,6 +75,28 @@ pub fn directory(store: &Store) -> Result<Directory, StoreError> {
 }
 
 /// Routes and stores `p`. Runs on the store thread.
+/// What a post is routed by: the rules and the station as they stood when
+/// it was submitted (A32.1). A front end takes these before it queues its
+/// store job, so a reload while the store is busy can't move a post that was
+/// already submitted to the other side of a rule change; a post submitted
+/// after the reload follows the new rules. Built from a [`Context`] with
+/// [`Context::post_rules`], or directly (a test needs nothing else).
+///
+/// [`Context`]: crate::Context
+/// [`Context::post_rules`]: crate::Context::post_rules
+#[derive(Debug, Clone)]
+pub struct PostRules {
+    pub routes: std::sync::Arc<Routes>,
+    pub station: Station,
+}
+
+impl PostRules {
+    /// [`post`] under these rules.
+    pub fn post(&self, store: &mut Store, p: &Post<'_>) -> Result<Posted, PostError> {
+        post(store, &self.routes, &self.station, p)
+    }
+}
+
 pub fn post(
     store: &mut Store,
     routes: &Routes,

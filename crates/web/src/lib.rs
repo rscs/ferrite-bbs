@@ -1203,20 +1203,15 @@ async fn post_submit(
     }
     let body: Vec<u8> = f.body.replace("\r\n", "\n").replace('\n', "\r\n").into_bytes();
     let from = web.mailbox.sender_address(&me.login);
-    let (routes, station, subject, origin) = (
-        web.mailbox.routes.get(),
-        web.mailbox.station.clone(),
-        f.subject,
-        format!("web:{}", me.login),
-    );
+    // The rules as they are now, at submission (A32.1).
+    let (rules, subject, origin) =
+        (web.mailbox.post_rules(), f.subject, format!("web:{}", me.login));
     let result = web
         .mailbox
         .store
         .call(move |s| {
-            ferrite_mailbox::post(
+            rules.post(
                 s,
-                &routes,
-                &station,
                 &Post {
                     kind,
                     to: &to,

@@ -74,6 +74,13 @@ impl Context {
         }
     }
 
+    /// The rules a post submitted now is routed by (see [`PostRules`]).
+    ///
+    /// [`PostRules`]: crate::PostRules
+    pub fn post_rules(&self) -> crate::PostRules {
+        crate::PostRules { routes: self.routes.get(), station: self.station.clone() }
+    }
+
     /// Turns on `CONV`.
     pub fn with_chat(mut self, hub: Arc<ferrite_convers::Hub>) -> Self {
         self.chat = Some(hub);
