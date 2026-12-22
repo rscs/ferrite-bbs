@@ -8,6 +8,12 @@
 //! Both are datagram sockets, so both use tokio's `UdpSocket`; a raw socket is
 //! converted to one. Frames are accepted only from the configured peers, since
 //! a raw socket sees every protocol-93 packet the host receives.
+//!
+//! One socket serves every port on the same local address (the node opens one
+//! per address, with all those ports' peers): a raw socket gets a copy of
+//! every protocol-93 packet for its address, so a socket per port read each
+//! frame once per port. Each frame says which peer sent it, and the node
+//! hands it to that peer's port.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -68,7 +74,22 @@ impl Transport {
         }
     }
 
-    /// Sends a frame to every peer (a port normally has one).
+    /// Sends a frame to one peer, for a socket several ports share. For raw
+    /// IP only the address counts.
+    pub async fn send_to(&self, frame: &Frame, peer: SocketAddr) -> io::Result<()> {
+        let bytes = frame.encode_with_fcs();
+        let socket = match self {
+            Self::RawIp { socket, .. } | Self::Udp { socket, .. } => socket,
+        };
+        let peer = match self {
+            Self::RawIp { .. } => SocketAddr::new(peer.ip(), 0),
+            Self::Udp { .. } => peer,
+        };
+        socket.send_to(&bytes, peer).await?;
+        Ok(())
+    }
+
+    /// Sends a frame to every peer.
     pub async fn send(&self, frame: &Frame) -> io::Result<()> {
         let bytes = frame.encode_with_fcs();
         match self {
@@ -187,6 +208,40 @@ mod tests {
                 assert_eq!(from.ip(), lo);
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// One socket, two peers (two ports sharing a local address): a frame
+    /// goes to the peer it's for, and each one received says who sent it.
+    #[tokio::test]
+    async fn one_socket_for_two_peers() {
+        let p1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let p2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (a1, a2) = (p1.local_addr().unwrap(), p2.local_addr().unwrap());
+        let shared = Transport::udp("127.0.0.1:0".parse().unwrap(), vec![a1, a2]).await.unwrap();
+        let here = shared.local_addr().unwrap();
+        let f = Frame {
+            dest: Address::parse("Q2XYZ-7").unwrap(),
+            source: Address::parse("Q1ABC-7").unwrap(),
+            digis: vec![],
+            command: true,
+            control: Control::U { kind: Unnumbered::Ui, pf: false },
+            pid: Some(PID_NONE),
+            info: b"for one".to_vec(),
+        };
+        shared.send_to(&f, a2).await.unwrap();
+        let mut buf = [0u8; 512];
+        let (n, _) = p2.recv_from(&mut buf).await.unwrap();
+        assert_eq!(Frame::decode_with_fcs(&buf[..n]).unwrap(), f);
+        let none =
+            tokio::time::timeout(std::time::Duration::from_millis(100), p1.recv_from(&mut buf));
+        assert!(none.await.is_err(), "nothing for the other peer");
+        for (sock, addr) in [(&p1, a1), (&p2, a2)] {
+            sock.send_to(&f.encode_with_fcs(), here).await.unwrap();
+            match shared.recv().await.unwrap() {
+                Received::Frame { from, .. } => assert_eq!(from, addr),
+                other => panic!("{other:?}"),
+            }
         }
     }
 

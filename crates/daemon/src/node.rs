@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -216,7 +217,9 @@ impl Terminal for CircuitTerminal {
 struct Driver {
     node: Node,
     neighbors: Vec<(Address, String)>,
-    ports: Vec<Arc<Transport>>,
+    /// Each port: its socket (shared by the ports on one local address) and
+    /// its peer.
+    ports: Vec<(Arc<Transport>, SocketAddr)>,
     /// Which port reaches each neighbor.
     port_of: HashMap<Address, usize>,
     links: HashMap<Address, Link>,
@@ -291,21 +294,53 @@ pub async fn start(
         queued: Arc::new(AtomicUsize::new(0)),
         busy: false,
     };
+    // Each port's neighbor, peer, and the local address its socket is on.
+    let mut wanted: Vec<(&Axip, Address, Shared, SocketAddr)> = Vec::new();
     for p in ports {
         let Some(neighbor) = Address::parse(&p.neighbor) else {
             tracing::error!(port = %p.name, neighbor = %p.neighbor, "axip: bad neighbor callsign; port skipped");
             continue;
         };
-        let transport = match open(p).await {
-            Ok(t) => Arc::new(t),
+        let (shared, peer) = match where_from(p).await {
+            Ok(w) => w,
             Err(e) => {
                 tracing::error!(port = %p.name, error = %e, "axip: port failed to open");
                 continue;
             }
         };
+        // Two ports to one peer on one socket: its frames couldn't be told
+        // apart.
+        if let Some((other, ..)) = wanted.iter().find(|(_, _, s, q)| *s == shared && *q == peer) {
+            tracing::error!(port = %p.name, other = %other.name, %peer, "axip: another port has this peer; port skipped");
+            continue;
+        }
+        wanted.push((p, neighbor, shared, peer));
+    }
+    // One socket per local address, with all its ports' peers.
+    let mut sockets: Vec<(Shared, Arc<Transport>, HashMap<SocketAddr, usize>)> = Vec::new();
+    for (_, _, shared, _) in &wanted {
+        if sockets.iter().any(|(s, ..)| s == shared) {
+            continue;
+        }
+        let peers: Vec<SocketAddr> =
+            wanted.iter().filter(|(_, _, s, _)| s == shared).map(|(.., q)| *q).collect();
+        match shared.open(peers).await {
+            Ok(t) => sockets.push((shared.clone(), Arc::new(t), HashMap::new())),
+            Err(e) => {
+                for (p, ..) in wanted.iter().filter(|(_, _, s, _)| s == shared) {
+                    tracing::error!(port = %p.name, error = %e, "axip: port failed to open");
+                }
+            }
+        }
+    }
+    for (p, neighbor, shared, peer) in wanted {
+        let Some((_, transport, by_peer)) = sockets.iter_mut().find(|(s, ..)| *s == shared) else {
+            continue;
+        };
         tracing::info!(port = %p.name, kind = ?p.kind, peer = %p.peer, %neighbor, "axip port open");
         let idx = driver.ports.len();
-        driver.ports.push(transport.clone());
+        by_peer.insert(peer, idx);
+        driver.ports.push((transport.clone(), peer));
         driver.port_names.push(p.name.clone());
         driver.port_of.insert(neighbor.clone(), idx);
         driver.link_params.insert(
@@ -322,21 +357,28 @@ pub async fn start(
         let alias = p.neighbor_alias.clone().unwrap_or_default();
         driver.node.add_neighbor(&neighbor, &alias);
         driver.neighbors.push((neighbor, alias));
+    }
+    // One reader per socket: each frame once, to the port of the peer that
+    // sent it.
+    for (shared, transport, by_peer) in sockets {
+        if by_peer.is_empty() {
+            continue;
+        }
         let tx = frame_tx.clone();
-        let name = p.name.clone();
         tokio::spawn(async move {
             loop {
                 match transport.recv().await {
-                    Ok(Received::Frame { frame, .. }) => {
+                    Ok(Received::Frame { frame, from }) => {
+                        let Some(&idx) = by_peer.get(&shared.peer_key(from)) else { continue };
                         if tx.send((idx, frame)).await.is_err() {
                             return;
                         }
                     }
                     Ok(Received::Dropped { from, why }) => {
-                        tracing::debug!(port = %name, %from, why, "axip: dropped")
+                        tracing::debug!(socket = %shared, %from, why, "axip: dropped")
                     }
                     Err(e) => {
-                        tracing::warn!(port = %name, error = %e, "axip: receive failed");
+                        tracing::warn!(socket = %shared, error = %e, "axip: receive failed");
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 }
@@ -359,14 +401,50 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|s| *s).await;
 }
 
-async fn open(p: &Axip) -> io::Result<Transport> {
+/// The local end of a socket that ports share: raw IP on a source address
+/// (or none), or UDP on a bound address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Shared {
+    Raw(Option<std::net::IpAddr>),
+    Udp(SocketAddr),
+}
+
+impl Shared {
+    async fn open(&self, peers: Vec<SocketAddr>) -> io::Result<Transport> {
+        match self {
+            Self::Raw(source) => Transport::raw_ip(peers.iter().map(|p| p.ip()).collect(), *source),
+            Self::Udp(bind) => Transport::udp(*bind, peers).await,
+        }
+    }
+
+    /// A sender as the ports are keyed: raw IP has no port numbers.
+    fn peer_key(&self, from: SocketAddr) -> SocketAddr {
+        match self {
+            Self::Raw(_) => SocketAddr::new(from.ip(), 0),
+            Self::Udp(_) => from,
+        }
+    }
+}
+
+impl std::fmt::Display for Shared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Raw(Some(ip)) => write!(f, "ip {ip}"),
+            Self::Raw(None) => f.write_str("ip (any address)"),
+            Self::Udp(bind) => write!(f, "udp {bind}"),
+        }
+    }
+}
+
+/// A port's socket and peer.
+async fn where_from(p: &Axip) -> io::Result<(Shared, SocketAddr)> {
     match p.kind {
         AxipKind::Ip => {
-            let ip = p
+            let ip: std::net::IpAddr = p
                 .peer
                 .parse()
                 .map_err(|_| io::Error::other(format!("bad peer address {}", p.peer)))?;
-            Transport::raw_ip(vec![ip], p.source)
+            Ok((Shared::Raw(p.source), SocketAddr::new(ip, 0)))
         }
         AxipKind::Udp => {
             let peer = tokio::net::lookup_host(&p.peer)
@@ -374,7 +452,7 @@ async fn open(p: &Axip) -> io::Result<Transport> {
                 .next()
                 .ok_or_else(|| io::Error::other("peer didn't resolve"))?;
             let bind = p.bind.unwrap_or_else(|| "0.0.0.0:10093".parse().expect("literal"));
-            Transport::udp(bind, vec![peer]).await
+            Ok((Shared::Udp(bind), peer))
         }
     }
 }
@@ -427,7 +505,8 @@ impl Driver {
 
     async fn transmit(&self, neighbor: &Address, frame: &Frame) {
         let Some(&idx) = self.port_of.get(neighbor) else { return };
-        if let Err(e) = self.ports[idx].send(frame).await {
+        let (transport, peer) = &self.ports[idx];
+        if let Err(e) = transport.send_to(frame, *peer).await {
             tracing::warn!(%neighbor, error = %e, "axip: send failed");
         }
     }
@@ -886,7 +965,7 @@ mod tests {
         let port = Transport::udp("127.0.0.1:0".parse().unwrap(), vec![peer.local_addr().unwrap()])
             .await
             .unwrap();
-        d.ports.push(Arc::new(port));
+        d.ports.push((Arc::new(port), peer.local_addr().unwrap()));
         d.port_of.insert(neighbor.clone(), 0);
         d.node.add_neighbor(&neighbor, "QXYZ");
         let params = LinkParams { window: 2, ..Default::default() };

@@ -1077,6 +1077,23 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
         )));
     }
     let mut neighbors: Vec<(ferrite_ax25::Address, &str)> = Vec::new();
+    // Ports on one local address share a socket, and its frames go to a port
+    // by their sender: two ports to the same peer there couldn't be told apart.
+    let mut peers: Vec<(String, &str)> = Vec::new();
+    for port in &config.axip {
+        let local = match port.kind {
+            AxipKind::Ip => format!("ip {:?}", port.source),
+            AxipKind::Udp => format!("udp {:?}", port.bind),
+        };
+        let key = format!("{local} {}", port.peer.trim().to_ascii_lowercase());
+        if let Some((_, other)) = peers.iter().find(|(k, _)| *k == key) {
+            return Err(invalid(&format!(
+                "[[axip]] {} and {other} both have peer {}; one port per peer",
+                port.name, port.peer
+            )));
+        }
+        peers.push((key, &port.name));
+    }
     for port in &config.axip {
         let Some(n) = ferrite_ax25::Address::parse(&port.neighbor) else {
             return Err(invalid(&format!(
@@ -1329,6 +1346,23 @@ mod tests {
         assert!(err.to_string().contains("paclen 128 is too small for NET/ROM"), "{err}");
         let dir = tempfile::tempdir().unwrap();
         assert!(load(&write(dir.path(), "ferrite.toml", &port(256))).is_ok());
+    }
+
+    /// Ports on one local address share a socket: many peers there are fine,
+    /// two ports to the same peer aren't.
+    #[test]
+    fn one_port_per_peer_on_a_socket() {
+        let ports = |second_peer: &str| {
+            format!(
+                "[station]\ncallsign = \"Q1ABC\"\n\
+                 [[axip]]\nname = \"A\"\nkind = \"ip\"\npeer = \"192.0.2.1\"\nsource = \"192.0.2.9\"\nneighbor = \"Q2XYZ-7\"\n\
+                 [[axip]]\nname = \"B\"\nkind = \"ip\"\npeer = \"{second_peer}\"\nsource = \"192.0.2.9\"\nneighbor = \"Q3DEF-7\"\n"
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load(&write(dir.path(), "ferrite.toml", &ports("192.0.2.2"))).is_ok());
+        let err = parse_err(&ports("192.0.2.1"));
+        assert!(err.to_string().contains("A both have peer 192.0.2.1"), "{err}");
     }
 
     #[test]
