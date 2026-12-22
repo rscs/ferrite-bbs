@@ -24,7 +24,16 @@ curl --proto '=https' -sSf https://sh.rustup.rs | sh   # or dnf install rust car
 git clone <your copy of the repo> ferrite-bbs && cd ferrite-bbs
 cargo build --release --locked
 target/release/ferrite-bbs --version
+bash packaging/smoke-release.sh target/release/ferrite-bbs
 ```
+
+`--version` names the git revision the binary was built from, with
+`-modified` if tracked files differed from it, along with the compiler and
+target. `status` shows the same on its `build` line, so you can tell two
+builds of one version apart. The smoke test runs the binary for real once,
+on a temporary isolated station, and checks that it starts and becomes
+ready. CI does the same with its own release build, and keeps that binary
+with its checksum.
 
 ## 2. Install
 
@@ -452,14 +461,17 @@ sudo packaging/install.sh
 The script checks the new binary against your config before changing
 anything, and asks it where the database is (`check-config --database`). It
 then stops the service; if the service won't stop, the script stops there,
-having changed nothing. Next it backs up the database to `backups/` beside
-it, keeping the last five. Each backup has a manifest naming the database and
-the two binaries, and checksums. The script keeps the old binary as
-`/usr/bin/ferrite-bbs.previous`, installs the new one, and starts the service
-again. It then waits up to 30 seconds for `ferrite-bbs ready`: every
-configured listener up, and none failed. If the new binary doesn't start, or
-starts but never becomes ready, the old binary and this upgrade's own backup
-are put back automatically. `ferrite-bbs ready` and `status` (`ready yes`) say
+having changed nothing. Until the check passes, an upgrade changes no file
+at all: not the binary, the config, or the systemd unit. (The example config
+is installed only the first time.) Next it backs up the database to
+`backups/` beside it, keeping the last five. Each backup has a manifest
+naming the database and the two binaries, and checksums. The script keeps
+the old binary as `/usr/bin/ferrite-bbs.previous` and, if the unit changed,
+the old unit as `ferrite-bbs.service.previous`. It installs the new ones and
+starts the service again. It then waits up to 30 seconds for `ferrite-bbs
+ready`: every configured listener up, and none failed. If the new binary
+doesn't start, or starts but never becomes ready, the old binary, the old
+unit, and this upgrade's own backup are put back automatically. `ferrite-bbs ready` and `status` (`ready yes`) say
 the same at any time, as does the web's `/health` (`"ready": true`).
 
 To go back later:
@@ -472,7 +484,11 @@ sudo packaging/install.sh rollback --database   # ...and the backup from that up
 The database only migrates forward. A binary older than the database refuses
 to start, and the log says it's too new. That's when `--database` is
 needed. It restores only the backup taken when the current binary replaced
-the previous one, and refuses if there is none. The backup is copied and
+the previous one, and refuses if there is none. You can run it straight
+after a plain `rollback` that didn't start. The plain one records the pair
+it undid (`/usr/bin/ferrite-bbs.rollback`), so the second command still
+finds that upgrade's backup, and only that one. A rollback also puts back
+the unit the upgrade replaced. The backup is copied and
 checked before the service is stopped or anything else is changed. The
 database it replaces goes to `backups/replaced-*`, so mail that arrived
 after the backup isn't lost, but it isn't in the restored database either.

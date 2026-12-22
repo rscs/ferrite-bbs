@@ -38,3 +38,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  # The release an operator installs (F137): built locked on Linux,
+  # identified (revision, compiler, target, checksum), run once for real by
+  # packaging/smoke-release.sh, and kept as an artifact with its record.
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked -p ferrite-daemon
+      - name: Record the build
+        run: |
+          {
+            echo "revision: $(git rev-parse HEAD)"
+            echo "version:  $(target/release/ferrite-bbs --version)"
+            echo "rustc:    $(rustc --version)"
+            echo "sha256:   $(sha256sum target/release/ferrite-bbs | cut -d' ' -f1)"
+          } | tee build.txt
+      - run: bash packaging/smoke-release.sh target/release/ferrite-bbs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ferrite-bbs-${{ github.sha }}-linux-x86_64
+          path: |
+            target/release/ferrite-bbs
+            build.txt

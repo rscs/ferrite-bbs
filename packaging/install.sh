@@ -14,11 +14,15 @@
 #   example config, to edit), /var/lib/ferrite-bbs, and the systemd unit.
 #   It doesn't start the service.
 # - Every time: checks the new binary against the config before touching
-#   anything, stops the service (and stops there if it won't stop), backs up
-#   the database the config names, keeps the old binary as
-#   ferrite-bbs.previous, installs the new one, and starts the service again
-#   if it was running. If it then fails to start, the old binary and this
-#   upgrade's own database backup are put back.
+#   anything (no config, unit, or binary changes until it passes), stops the
+#   service (and stops there if it won't stop), backs up the database the
+#   config names, keeps the old binary as ferrite-bbs.previous and the old
+#   unit as ferrite-bbs.service.previous, installs the new ones, and starts
+#   the service again if it was running. If it then fails to start, the old
+#   binary, unit, and this upgrade's own database backup are put back.
+# - A rollback of the binary alone records the pair it undid
+#   (ferrite-bbs.rollback), so a `rollback --database` after it finds the
+#   same backup the upgrade made.
 #
 # Backups go in backups/ beside the database. Each has a manifest naming the
 # database and the binaries it was taken between, and checksums. A restore
@@ -216,15 +220,17 @@ commit_restore() {
     say "the database it replaced is kept in $kept"
 }
 
-install_files() {
+# First install only: the user, the directories, the example config, and
+# the unit. An upgrade changes none of these before its preflight (F136).
+bootstrap() {
     getent group ferrite >/dev/null || groupadd --system ferrite
     if ! id ferrite >/dev/null 2>&1; then
         useradd --system --gid ferrite --home-dir "$DATA" --no-create-home \
             --shell /sbin/nologin --comment "ferrite-bbs" ferrite
         say "made the ferrite system user"
     fi
-    install -d -m 0750 -o root -g ferrite "$ETC"
-    install -d -m 0750 -o ferrite -g ferrite "$DATA"
+    [[ -d $ETC ]] || install -d -m 0750 -o root -g ferrite "$ETC"
+    [[ -d $DATA ]] || install -d -m 0750 -o ferrite -g ferrite "$DATA"
     for f in ferrite.toml routes.toml; do
         if [[ ! -e $ETC/$f ]]; then
             install -m 0640 -o root -g ferrite "$HERE/$f.example" "$ETC/$f"
@@ -239,13 +245,36 @@ install_files() {
     fi
 }
 
+# An upgrade's unit, once its binary is in place: the old one is kept as
+# $UNIT.previous for putting back. Sets UNIT_CHANGED.
+UNIT_CHANGED=no
+upgrade_unit() {
+    if cmp -s "$HERE/systemd/ferrite-bbs.service" "$UNIT"; then return 0; fi
+    if [[ -f $UNIT ]]; then cp -a "$UNIT" "$UNIT.previous"; else rm -f "$UNIT.previous"; fi
+    install -D -m 0644 "$HERE/systemd/ferrite-bbs.service" "$UNIT"
+    relabel "$UNIT"
+    systemctl daemon-reload
+    UNIT_CHANGED=yes
+    say "installed $UNIT (the old one is $UNIT.previous)"
+}
+
+# Puts the unit kept by upgrade_unit back.
+restore_unit() {
+    [[ -f $UNIT.previous ]] || return 0
+    cp -a "$UNIT" "$UNIT.rolled-back"
+    cp -a "$UNIT.previous" "$UNIT"
+    relabel "$UNIT"
+    systemctl daemon-reload
+    say "the previous $UNIT is back"
+}
+
 cmd_install() {
     local new=${1:-$HERE/../target/release/ferrite-bbs}
     [[ -f $new && -x $new ]] || die "no binary at $new (build it: cargo build --release --locked)"
     local first=no
     if [[ ! -e $BIN ]]; then first=yes; fi
 
-    install_files
+    if [[ $first == yes ]]; then bootstrap; fi
 
     # Stage the new binary where the ferrite user can run it, and check it
     # against the config before changing anything.
@@ -280,6 +309,9 @@ cmd_install() {
     STAGED=()
     RESTART=no
     relabel "$BIN"
+    # A new upgrade: an earlier binary-only rollback's record no longer applies.
+    rm -f "$BIN.rollback"
+    if [[ $first == no ]]; then upgrade_unit; fi
 
     if [[ $first == yes ]]; then
         cat <<EOF
@@ -310,6 +342,7 @@ EOF
     cp -a "$BIN" "$BIN.failed"
     cp -a "$BIN.previous" "$BIN"
     relabel "$BIN"
+    if [[ $UNIT_CHANGED == yes ]]; then restore_unit; fi
     if [[ -n $BACKUP ]]; then
         commit_restore "$BACKUP"
     else
@@ -325,24 +358,44 @@ cmd_rollback() {
     local database=no
     if [[ ${1:-} == --database ]]; then database=yes; fi
     [[ -x $BIN.previous ]] || die "no previous binary ($BIN.previous)"
+    # The pair this rollback undoes: the installed binary replacing the
+    # previous one; or, after a rollback of the binary alone, the pair that
+    # one recorded, the installed binary being the previous one already (F135).
+    local previous upgrade switch=yes
+    previous=$(sum_of "$BIN.previous")
+    upgrade=$(sum_of "$BIN")
+    if [[ -f $BIN.rollback ]] && [[ $(sed -n 's/^previous=//p' "$BIN.rollback") == "$upgrade" ]]; then
+        previous=$upgrade
+        upgrade=$(sed -n 's/^upgrade=//p' "$BIN.rollback")
+        switch=no
+        [[ $database == yes ]] || die "already rolled back to $("$BIN" --version); for the database too: $0 rollback --database"
+    fi
     local backup=
     if [[ $database == yes ]]; then
-        # Find the backup before changing anything: the one taken when this
-        # binary replaced the previous one, of the database the config names.
+        # Find the backup before changing anything: the one taken when the
+        # newer binary replaced the older one, of the database the config
+        # names. Strictly that pair, never just a recent backup.
         local db
         db=$(database_of "$BIN")
-        backup=$(matching_backup "$db" "$(sum_of "$BIN.previous")" "$(sum_of "$BIN")")
-        [[ -n $backup ]] || die "no backup of $db was taken when $BIN replaced $BIN.previous; nothing was changed"
+        backup=$(matching_backup "$db" "$previous" "$upgrade")
+        [[ -n $backup ]] || die "no backup of $db was taken when that upgrade replaced $BIN.previous; nothing was changed"
         stage_restore "$backup" "nothing was changed"
     fi
     say "stopping $SERVICE"
     stop_service "nothing was changed"
-    cp -a "$BIN" "$BIN.rolled-back"
-    cp -a "$BIN.previous" "$BIN"
-    relabel "$BIN"
-    say "binary: $("$BIN" --version) (the newer one is $BIN.rolled-back)"
+    if [[ $switch == yes ]]; then
+        # Recorded first, so a rollback --database after this one finds the
+        # backup this pair's upgrade made.
+        printf 'previous=%s\nupgrade=%s\n' "$previous" "$upgrade" > "$BIN.rollback"
+        cp -a "$BIN" "$BIN.rolled-back"
+        cp -a "$BIN.previous" "$BIN"
+        relabel "$BIN"
+        restore_unit
+        say "binary: $("$BIN" --version) (the newer one is $BIN.rolled-back)"
+    fi
     if [[ -n $backup ]]; then
         commit_restore "$backup"
+        rm -f "$BIN.rollback"
     fi
     if started; then
         say "running"

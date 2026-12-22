@@ -38,6 +38,9 @@ pub enum ListenerState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusReport {
     pub version: String,
+    /// The build: version, git revision, compiler, target (F137).
+    #[serde(default)]
+    pub build: String,
     pub pid: u32,
     pub started_at: jiff::Timestamp,
     pub uptime_seconds: u64,
@@ -437,6 +440,7 @@ impl Registry {
         });
         StatusReport {
             version: env!("CARGO_PKG_VERSION").to_string(),
+            build: crate::BUILD.to_string(),
             pid: std::process::id(),
             started_at: self.started_at,
             uptime_seconds: self.started.elapsed().as_secs(),

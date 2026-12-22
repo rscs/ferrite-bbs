@@ -1,6 +1,19 @@
 //! The ferrite-bbs daemon: startup, the admin endpoint, logging, and signal
 //! handling. The binary in `main.rs` is a thin command-line front end over this.
 
+/// This build: the package version, the git revision it was built from,
+/// the compiler, and the target (F137). `--version` and `status` show it.
+pub const BUILD: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("FERRITE_BUILD_REV"),
+    ", ",
+    env!("FERRITE_BUILD_RUSTC"),
+    ", ",
+    env!("FERRITE_BUILD_TARGET"),
+    ")"
+);
+
 pub mod admin;
 pub mod finger;
 pub mod forward;

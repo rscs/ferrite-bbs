@@ -27,7 +27,8 @@ expect() {
 
 # A fake ferrite-bbs: its version, a config check, the database path, and
 # readiness. A "broken" one fails to start (see the systemctl stand-in); an
-# "unready" one runs but never becomes ready.
+# "unready" one runs but never becomes ready; a "picky" one starts only with
+# the database it knows ("v1-data"), as an old binary refuses a newer one.
 fake_binary() {
     cat <<EOF
 #!/usr/bin/env bash
@@ -73,9 +74,12 @@ case $1 in
         if [[ -f $STATE/stop-fails ]]; then exit 1; fi
         if [[ ! -f $STATE/stop-ignored ]]; then echo inactive > "$s"; fi ;;
     start)
-        if grep -q broken "$FERRITE_INSTALL_ROOT/usr/bin/ferrite-bbs"; then
+        b=$FERRITE_INSTALL_ROOT/usr/bin/ferrite-bbs
+        if grep -q broken "$b"; then
             echo migrated > "$FAKE_DB"   # it upgraded the database, then died
             echo failed > "$s"
+        elif grep -q picky "$b" && [[ $(cat "$FAKE_DB") != v1-data ]]; then
+            echo failed > "$s"           # "the database is too new"
         else
             echo active > "$s"
         fi ;;
@@ -94,6 +98,14 @@ teardown() {
 }
 
 run_install() { "$INSTALL" "$@" > "$T/out" 2>&1; }
+UNIT_REL=etc/systemd/system/ferrite-bbs.service
+# The installed unit, made different from the release's (a local edit, or an
+# older release's), and kept for comparing.
+local_unit() {
+    UNIT=$R/$UNIT_REL
+    echo '# local test unit' >> "$UNIT"
+    cp "$UNIT" "$T/unit.before"
+}
 contents() { [[ $(cat "$1") == "$2" ]]; }
 version() { grep -q "fake ferrite-bbs $1" "$BIN"; }
 active() { contents "$T/state/service" active; }
@@ -147,14 +159,82 @@ teardown
 echo "# a stop that fails changes nothing"
 for how in stop-fails stop-ignored; do
     setup
+    local_unit
     touch "$T/state/$how"
     expect "$how: the upgrade refuses" bash -c '! "$0" "$1" > /dev/null 2>&1' "$INSTALL" "$T/v2"
     expect "$how: the old binary stays" version 1.0
     expect "$how: nothing staged is left" test ! -e "$BIN.new"
     expect "$how: no backup was made" test -z "$(backups)"
     expect "$how: the database is untouched" contents "$DB" v1-data
+    expect "$how: the unit is untouched" cmp -s "$T/unit.before" "$UNIT"
     teardown
 done
+
+echo "# F136: a release that rejects the config changes nothing, unit included"
+setup
+local_unit
+cp "$R/etc/ferrite-bbs/ferrite.toml" "$T/config.before"
+printf '#!/usr/bin/env bash\nif [[ $1 = --version ]]; then echo v2; else exit 1; fi\n' > "$T/v2"
+expect "the upgrade refuses" bash -c '! "$0" "$1" > "$2" 2>&1' "$INSTALL" "$T/v2" "$T/out"
+expect "it says nothing was changed" grep -q 'nothing was changed' "$T/out"
+expect "the binary stays" version 1.0
+expect "the unit stays" cmp -s "$T/unit.before" "$UNIT"
+expect "no unit was set aside" test ! -e "$UNIT.previous"
+expect "the config stays" cmp -s "$T/config.before" "$R/etc/ferrite-bbs/ferrite.toml"
+expect "no example routes appear" test -e "$R/etc/ferrite-bbs/routes.toml"
+expect "still running" active
+teardown
+
+echo "# F136: an upgrade keeps the old unit, and a failed start puts it back"
+setup
+local_unit
+expect "the upgrade succeeds" run_install "$T/v2"
+expect "the new unit is installed" cmp -s "$HERE/systemd/ferrite-bbs.service" "$UNIT"
+expect "the old one is kept" cmp -s "$T/unit.before" "$UNIT.previous"
+expect "a manual rollback succeeds" run_install rollback
+expect "and puts the old unit back" cmp -s "$T/unit.before" "$UNIT"
+teardown
+setup
+local_unit
+expect "a broken upgrade reports failure" bash -c '! "$0" "$1" > /dev/null 2>&1' "$INSTALL" "$T/v2-broken"
+expect "the old unit is back" cmp -s "$T/unit.before" "$UNIT"
+expect "the old binary is back" version 1.0
+expect "running the old version" active
+teardown
+
+echo "# F135: a binary-only rollback, then rollback --database, restores the pair"
+setup
+fake_binary 1.0 picky > "$BIN"
+expect "the upgrade to v2 succeeds" run_install "$T/v2"
+echo v2-data > "$DB"   # v2 migrated it, and mail arrived
+if run_install rollback; then
+    bad "the old binary shouldn't start on the newer database"
+else
+    expect "it says what to run next" grep -q 'rollback --database' "$T/out"
+    expect "the pair is recorded" test -f "$BIN.rollback"
+fi
+expect "a second plain rollback refuses" bash -c '! "$0" rollback > /dev/null 2>&1' "$INSTALL"
+expect "rollback --database succeeds" run_install rollback --database
+expect "the old binary stays" version 1.0
+expect "the upgrade's backup is restored" contents "$DB" v1-data
+replaced=$(find "$R/srv/bbs/backups" -maxdepth 1 -name 'replaced-*' | head -n 1)
+expect "the newer database is kept" contents "$replaced/ferrite.db" v2-data
+expect "the newer binary is kept" grep -q 'fake ferrite-bbs 2.0' "$BIN.rolled-back"
+expect "the record is gone once used" test ! -e "$BIN.rollback"
+expect "running" active
+teardown
+
+echo "# F135: an unrelated backup isn't taken for the recorded pair"
+setup
+fake_binary 1.0 picky > "$BIN"
+run_install "$T/v2"
+echo v2-data > "$DB"
+run_install rollback || true
+rm -rf "$(backups)"
+unrelated_backup 20991231T000000Z
+expect "rollback --database refuses" bash -c '! "$0" rollback --database > /dev/null 2>&1' "$INSTALL"
+expect "the database is untouched" contents "$DB" v2-data
+teardown
 
 if [[ $ROOT_USER == no ]]; then
     echo "# a backup that fails starts the old service again"

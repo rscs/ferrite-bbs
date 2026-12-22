@@ -9,7 +9,7 @@ use ferrite_daemon::registry::{ListenerState, StatusReport};
 use ferrite_daemon::{route_cmd, user_cmd};
 
 #[derive(Debug, Parser)]
-#[command(name = "ferrite-bbs", version, about = "Packet BBS and node")]
+#[command(name = "ferrite-bbs", version = ferrite_daemon::BUILD, about = "Packet BBS and node")]
 struct Cli {
     /// The config file. Defaults to /etc/ferrite-bbs/ferrite.toml on Linux and
     /// ./ferrite.toml elsewhere.
@@ -866,6 +866,9 @@ fn print_status(r: &StatusReport) {
         uptime(r.uptime_seconds),
         r.started_at
     );
+    if !r.build.is_empty() {
+        println!("build      {}", r.build);
+    }
     let isolated = r.config.pointer("/station/isolated").and_then(|v| v.as_bool()) == Some(true);
     if isolated {
         println!("station    {station}  ISOLATED: nothing goes out");
