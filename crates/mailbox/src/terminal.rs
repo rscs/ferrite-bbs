@@ -76,6 +76,13 @@ pub trait Terminal: Send {
     fn binary(&self) -> bool {
         false
     }
+    /// For a partner known to send binary the way FBB does over telnet:
+    /// makes the connection [`binary`](Self::binary) if the transport can
+    /// (telnet: 0xFF doubled both ways, nothing else changed). Returns
+    /// whether it's binary now.
+    fn allow_binary(&mut self) -> bool {
+        self.binary()
+    }
     /// Reads exactly `n` bytes, or `None` if the connection closes first.
     /// Bytes already buffered by line reads come first. Only for
     /// [`binary`](Self::binary) transports. Must be cancel-safe.

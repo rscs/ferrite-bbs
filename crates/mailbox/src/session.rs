@@ -165,6 +165,10 @@ pub async fn run<T: Terminal>(t: &mut T, cx: &Context, identity: Identity) -> io
     // Interactive output is paged, and the transport may echo and edit lines
     // itself. A BBS logging in to forward gets neither.
     let setting = if user.has_role("bbs") {
+        // A partner set for FBB's B1 over telnet is offered B1 in the SID.
+        if cx.routes.get().b1_over_telnet(&user.login) && !t.binary() && t.allow_binary() {
+            tracing::info!(user = %user.login, "B1 over telnet, FBB's way");
+        }
         Some(0)
     } else {
         t.interactive().await?;

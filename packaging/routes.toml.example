@@ -89,6 +89,16 @@ queues = ["q2xyz"]
 # after_login = ["BBS"]
 # areas = ["tech"]
 
+# A LinFBB station over telnet. FBB runs B1 on its telnet port with each 0xFF
+# byte doubled, and b1_over_telnet does the same, calling it or called by it.
+# Leave it off for JNOS over telnet, which carries B1 unescaped: with JNOS,
+# telnet forwarding stays MBL/RLI text.
+# [[partner]]
+# call = "Q4GHI"
+# connect = "telnet fbb.example.org:23"
+# b1_over_telnet = true
+# areas = ["tech"]
+
 [default]
 # Unmatched bulletins are filed by category (tech@ww -> tech).
 flood = { deliver = ["$category"] }

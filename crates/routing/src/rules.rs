@@ -185,6 +185,21 @@ pub struct Partner {
     /// reach the mailbox of a LinBPQ node from its FBB port.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after_login: Vec<String>,
+    /// B1 over telnet, as FBB does it: offered on telnet to this partner,
+    /// calling or called, with each 0xFF byte doubled and nothing else
+    /// changed (LinFBB's telnet port). Off for JNOS, whose telnet carries
+    /// B1 unescaped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub b1_over_telnet: bool,
+}
+
+impl Routes {
+    /// Whether `login` (a forwarding account, its call with or without an
+    /// SSID) is a partner set for [`Partner::b1_over_telnet`].
+    pub fn b1_over_telnet(&self, login: &str) -> bool {
+        let base = |c: &str| c.split('-').next().unwrap_or("").to_ascii_uppercase();
+        self.partner.iter().any(|p| p.b1_over_telnet && base(&p.call) == base(login))
+    }
 }
 
 /// What happens when no rule in a section matches.
@@ -408,6 +423,17 @@ mod tests {
         };
         let text = toml::to_string(&r).unwrap();
         assert_eq!(Routes::parse("x", &text).unwrap(), r);
+    }
+
+    #[test]
+    fn b1_over_telnet_by_login() {
+        let r = Routes::parse(
+            "r.toml",
+            "[[partner]]\ncall = \"Q4GHI\"\nb1_over_telnet = true\n[[partner]]\ncall = \"Q2XYZ\"\n",
+        )
+        .unwrap();
+        assert!(r.b1_over_telnet("q4ghi") && r.b1_over_telnet("Q4GHI-1"));
+        assert!(!r.b1_over_telnet("Q2XYZ") && !r.b1_over_telnet("Q3DEF"));
     }
 
     #[test]

@@ -18,6 +18,12 @@
 //!   Everything else is refused. Subnegotiations are skipped.
 //! - Lines end at CR LF, CR NUL, or a bare LF. Backspace and DEL edit the line.
 //! - 0xFF in output is doubled (IAC IAC). Output lines end in CR LF.
+//! - For a partner that forwards B1 over telnet as FBB does
+//!   ([`Terminal::allow_binary`]), binary data goes with every 0xFF doubled
+//!   and nothing else changed: no CR NUL, no line-end translation, and no
+//!   BINARY option negotiated (RFC 856). That's what LinFBB 7.0.15's telnet
+//!   port sends and expects. JNOS's telnet carries B1 unescaped, so the two
+//!   can't run B1 to each other there; with JNOS, telnet stays text.
 
 use std::io;
 
@@ -88,6 +94,10 @@ pub struct TelnetTerminal<S> {
     size: Option<(u16, u16)>,
     /// The subnegotiation being received.
     sub: Vec<u8>,
+    /// Binary data may pass, FBB's way ([`Terminal::allow_binary`]).
+    binary: bool,
+    /// Binary data read so far, for a read that hasn't finished.
+    bin: Vec<u8>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> TelnetTerminal<S> {
@@ -110,6 +120,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TelnetTerminal<S> {
             naws_asked: false,
             size: None,
             sub: Vec::new(),
+            binary: false,
+            bin: Vec::new(),
         }
     }
 
@@ -433,6 +445,66 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
         self.size
     }
 
+    fn allow_binary(&mut self) -> bool {
+        self.binary = true;
+        true
+    }
+
+    fn binary(&self) -> bool {
+        self.binary
+    }
+
+    async fn read_bytes(&mut self, n: usize) -> io::Result<Option<Vec<u8>>> {
+        if !self.binary {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "not a binary connection"));
+        }
+        // As in read_line_bytes: a byte at a time, consumed before anything
+        // is awaited, and the data so far kept in `self`, so a dropped read
+        // loses nothing.
+        while self.bin.len() < n {
+            let buf = self.stream.fill_buf().await?;
+            let Some(&b) = buf.first() else { return Ok(None) };
+            self.stream.consume(1);
+            // The LF (or NUL) after the CR that ended the last line isn't
+            // data: B1 starts with SOH.
+            if std::mem::take(&mut self.after_cr)
+                && self.state == State::Data
+                && matches!(b, b'\n' | 0)
+            {
+                continue;
+            }
+            match self.state {
+                State::Data if b == IAC => self.state = State::Iac,
+                State::Data => self.bin.push(b),
+                State::Iac => {
+                    self.state = State::Data;
+                    match b {
+                        IAC => self.bin.push(IAC),
+                        WILL | WONT | DO | DONT => self.state = State::Option(b),
+                        SB => {
+                            self.sub.clear();
+                            self.state = State::Sub;
+                        }
+                        _ => {}
+                    }
+                }
+                State::Option(verb) => {
+                    self.state = State::Data;
+                    self.negotiate(verb, b).await?;
+                }
+                State::Sub | State::SubIac => self.sub_byte(b),
+            }
+        }
+        Ok(Some(self.bin.drain(..n).collect()))
+    }
+
+    async fn write_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if !self.binary {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "not a binary connection"));
+        }
+        self.send(&escape(bytes, false)).await
+    }
+
     async fn bridge(&mut self, mut remote: tokio::net::TcpStream) -> io::Result<()> {
         // Back to line mode, so the far end negotiates with the client as if
         // it had called it directly.
@@ -551,6 +623,47 @@ mod tests {
         let mut reply = [0u8; 3];
         tokio::io::AsyncReadExt::read_exact(&mut cr, &mut reply).await.unwrap();
         assert_eq!(reply, [IAC, DO, OPT_NAWS]);
+    }
+
+    /// Binary FBB's way, as LinFBB 7.0.15 sent B1 to a test receiver: after
+    /// the `F>` line's CR LF, data with each 0xFF doubled and bare CRs left
+    /// alone. Telnet text isn't binary until allowed.
+    #[tokio::test]
+    async fn binary_only_doubles_iac() {
+        let (client, server) = duplex(4096);
+        let mut t = TelnetTerminal::new(server, "test");
+        assert!(!t.binary());
+        assert!(t.read_bytes(1).await.is_err(), "not binary yet");
+        assert!(t.allow_binary() && t.binary());
+        let (mut cr, mut cw) = tokio::io::split(client);
+        let data = [0x01, 0x05, IAC, 0x0d, 0x00, 0x0d, 0x0a, 0x04, IAC];
+        let mut wire = b"F> 3E\r\n".to_vec();
+        wire.extend_from_slice(&escape(&data, false));
+        // a negotiation in the middle is answered, not data
+        wire.splice(11..11, [IAC, DO, 24]);
+        wire.extend_from_slice(b"FF\r\n");
+        // Split so the LF after "F> 3E" and an IAC pair come in separately.
+        cw.write_all(&wire[..6]).await.unwrap();
+        assert_eq!(t.read_line().await.unwrap().as_deref(), Some("F> 3E"));
+        cw.write_all(&wire[6..13]).await.unwrap();
+        let r = tokio::time::timeout(std::time::Duration::from_millis(50), t.read_bytes(9)).await;
+        assert!(r.is_err(), "not all there yet");
+        cw.write_all(&wire[13..]).await.unwrap();
+        assert_eq!(t.read_bytes(9).await.unwrap().unwrap(), data, "a dropped read lost nothing");
+        assert_eq!(t.read_line().await.unwrap().as_deref(), Some("FF"));
+
+        t.write_bytes(&data).await.unwrap();
+        t.write_text("FQ\n").await.unwrap();
+        drop(t);
+        let mut out = Vec::new();
+        cr.read_to_end(&mut out).await.unwrap();
+        let sent = [
+            &[IAC, WONT, 24][..],
+            &[0x01, 0x05, IAC, IAC, 0x0d, 0x00, 0x0d, 0x0a, 0x04, IAC, IAC],
+            b"FQ\r\n",
+        ]
+        .concat();
+        assert_eq!(out, sent);
     }
 
     #[tokio::test]

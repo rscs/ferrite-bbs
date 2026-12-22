@@ -163,6 +163,10 @@ impl<T: Terminal> Terminal for Paged<'_, T> {
         self.inner.binary()
     }
 
+    fn allow_binary(&mut self) -> bool {
+        self.inner.allow_binary()
+    }
+
     async fn read_bytes(&mut self, n: usize) -> io::Result<Option<Vec<u8>>> {
         self.inner.read_bytes(n).await
     }

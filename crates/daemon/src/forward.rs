@@ -379,7 +379,11 @@ pub fn describe_connect(p: &Partner, login: bool, node: bool) -> Result<String, 
         };
     }
     if let Some((raw, addr)) = ip_target(p) {
-        let how = if raw { "plain TCP (B1 possible)" } else { "telnet" };
+        let how = match (raw, p.b1_over_telnet) {
+            (true, _) => "plain TCP (B1 possible)",
+            (false, true) => "telnet, B1 with 0xFF doubled (FBB's way)",
+            (false, false) => "telnet",
+        };
         return if login {
             Ok(format!("{how} to {addr}"))
         } else {
@@ -407,6 +411,9 @@ async fn call(
     let _ = stream.set_nodelay(true);
     let mut t = TelnetTerminal::new(stream, format!("forward {addr}"));
     log_in(&mut t, login).await?;
+    if p.b1_over_telnet {
+        t.allow_binary();
+    }
     fwd.call(&mut t, &p.call.to_uppercase()).await
 }
 
@@ -426,25 +433,12 @@ async fn call_raw(
         )??;
     let _ = stream.set_nodelay(true);
     let mut t = ferrite_telnet::RawTerminal::new(stream, format!("forward tcp {addr}"));
-    t.write_text(&format!(
-        "{}
-",
-        login.login
-    ))
-    .await?;
+    t.write_text(&format!("{}\n", login.login)).await?;
     if let Some(pw) = &login.password {
-        t.write_text(&format!(
-            "{pw}
-"
-        ))
-        .await?;
+        t.write_text(&format!("{pw}\n")).await?;
     }
     for line in &p.after_login {
-        t.write_text(&format!(
-            "{line}
-"
-        ))
-        .await?;
+        t.write_text(&format!("{line}\n")).await?;
     }
     fwd.call(&mut t, &p.call.to_uppercase()).await
 }
@@ -452,7 +446,7 @@ async fn call_raw(
 /// Answers the partner's login prompts. JNOS asks `Password [6b2aaf5b] : `,
 /// a challenge in brackets that a plain password also answers (observed
 /// against JNOS 2.0r-rc); FBB asks `Callsign : ` and `Password : `, a space
-/// before each colon (LinFBB 7.04); ferrite asks `Password: `.
+/// before each colon (LinFBB 7.04 and 7.0.15); ferrite asks `Password: `.
 async fn log_in(t: &mut TelnetTerminal<TcpStream>, login: &ForwardLogin) -> std::io::Result<()> {
     let closed = || std::io::Error::other("closed during login");
     prompt(t, &["login:", "callsign:", "callsign :"]).await?.ok_or_else(closed)?;
@@ -753,6 +747,22 @@ mod tests {
             (first, their_sid, summary)
         });
         let near = forwarder("Q1ABC", &[("Q3DEF", &format!("tcp {addr}"))]);
+        post_tech(&near, b"Sent by B1 over a plain TCP connection.\r\n").await;
+        let mut p = near.routes.get().partner[0].clone();
+        p.after_login = vec!["BBS".into()];
+        let login =
+            ferrite_config::ForwardLogin { login: "Q1ABC".into(), password: Some("pw".into()) };
+        let summary = super::call_raw(&near, &p, &addr.to_string(), &login).await.unwrap();
+        let (first, their_sid, far_summary) = partner.await.unwrap();
+        assert_eq!(first, ["Q1ABC", "pw", "BBS"], "login, password, after_login");
+        assert!(super::Sid::parse(&their_sid).unwrap().b1(), "B1 offered: {their_sid}");
+        assert_eq!((summary.sent, far_summary.received), (1, 1));
+        let body = first_in_tech(&far).await;
+        assert!(String::from_utf8_lossy(&body).contains("Sent by B1 over a plain TCP connection."));
+    }
+
+    /// Posts a bulletin to tech@ww at `near`.
+    async fn post_tech(near: &super::Forwarder, body: &'static [u8]) {
         let (routes, station) = (near.routes.get(), near.station.clone());
         near.store
             .call(move |s| {
@@ -764,8 +774,8 @@ mod tests {
                         kind: ferrite_core::MessageType::Bulletin,
                         to: "tech@ww",
                         from: "q1abc@q1abc.#nyc.ny.usa.noam",
-                        subject: "Over plain TCP",
-                        body: b"Sent by B1 over a plain TCP connection.\r\n",
+                        subject: "A test bulletin",
+                        body,
                         bid: None,
                         origin: "test",
                         received_from: None,
@@ -779,25 +789,79 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let mut p = near.routes.get().partner[0].clone();
-        p.after_login = vec!["BBS".into()];
-        let login =
-            ferrite_config::ForwardLogin { login: "Q1ABC".into(), password: Some("pw".into()) };
-        let summary = super::call_raw(&near, &p, &addr.to_string(), &login).await.unwrap();
-        let (first, their_sid, far_summary) = partner.await.unwrap();
-        assert_eq!(first, ["Q1ABC", "pw", "BBS"], "login, password, after_login");
-        assert!(super::Sid::parse(&their_sid).unwrap().b1(), "B1 offered: {their_sid}");
-        assert_eq!((summary.sent, far_summary.received), (1, 1));
-        let body = far
-            .store
+    }
+
+    /// The first message filed in tech at `far`, as stored.
+    async fn first_in_tech(far: &super::Forwarder) -> Vec<u8> {
+        far.store
             .call(|s| {
                 let a = s.area_id("tech")?.expect("filed in tech");
                 Ok::<_, ferrite_store::StoreError>(s.read_message(a, 1, 0)?.unwrap().1.raw)
             })
             .await
             .unwrap()
-            .unwrap();
-        assert!(String::from_utf8_lossy(&body).contains("Sent by B1 over a plain TCP connection."));
+            .unwrap()
+    }
+
+    /// `b1_over_telnet`: B1 over telnet with 0xFF doubled, as to LinFBB's
+    /// telnet port. The far end here is ferrite answering such a partner
+    /// (as the session does when it logs in). The bulletin is long and
+    /// varied enough that its compressed form holds 0xFF bytes, and CRs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn b1_over_telnet_fbbs_way() {
+        use ferrite_mailbox::Terminal;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let far = std::sync::Arc::new(forwarder("Q4GHI", &[("Q1ABC", "telnet 192.0.2.1:23")]));
+        let far2 = far.clone();
+        let partner = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let mut t = super::TelnetTerminal::new(s, "far");
+            t.write_text("Callsign : ").await.unwrap();
+            t.read_line().await.unwrap();
+            t.write_text("Password : ").await.unwrap();
+            t.read_line().await.unwrap();
+            assert!(t.allow_binary());
+            t.write_text(&format!("{}\n>\n", ferrite_fwd::sid::ours_for(true))).await.unwrap();
+            let their_sid = t.read_line().await.unwrap().unwrap();
+            let sid = super::Sid::parse(&their_sid).unwrap();
+            let summary = far2.answer(&mut t, "Q1ABC", &sid).await.unwrap();
+            (their_sid, summary)
+        });
+        let near = forwarder("Q1ABC", &[("Q4GHI", &format!("telnet {addr}"))]);
+        let body: &'static [u8] = Box::leak(varied_text().into_boxed_slice());
+        post_tech(&near, body).await;
+        let mut p = near.routes.get().partner[0].clone();
+        p.b1_over_telnet = true;
+        let login =
+            ferrite_config::ForwardLogin { login: "Q1ABC".into(), password: Some("pw".into()) };
+        let summary = super::call(&near, &p, &addr.to_string(), &login).await.unwrap();
+        let (their_sid, far_summary) = partner.await.unwrap();
+        assert!(super::Sid::parse(&their_sid).unwrap().b1(), "B1 offered: {their_sid}");
+        assert_eq!((summary.sent, far_summary.received), (1, 1));
+        let stored = first_in_tech(&far).await;
+        let text = String::from_utf8_lossy(&stored);
+        assert!(text.contains("V 000 ") && text.contains("V 059 "), "all of it: {text}");
+        let compressed = ferrite_fwd::fbb::encode_message("A test bulletin", body);
+        assert!(compressed.contains(&0xFF) && compressed.contains(&b'\r'), "a real test");
+    }
+
+    /// 60 lines of hex, different on each line: compresses poorly.
+    fn varied_text() -> Vec<u8> {
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut out = Vec::new();
+        for i in 0..60 {
+            let mut line = format!("V {i:03} ");
+            for _ in 0..8 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                line += &format!("{x:016x}");
+            }
+            out.extend_from_slice(line.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        out
     }
 
     /// The login LinFBB 7.04 asks for over telnet, byte for byte as seen:
