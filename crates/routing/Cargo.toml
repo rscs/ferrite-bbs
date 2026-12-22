@@ -4,6 +4,7 @@ description = "Routing engine: rules, holds, route simulate, and the JNOS rewrit
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [lints]
 workspace = true

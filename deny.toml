@@ -1,9 +1,9 @@
 # cargo-deny: checks every dependency, direct and indirect, on each CI run.
 #
-# The main purpose is to keep the project's license choice open. A single copyleft
-# crate anywhere in the tree would constrain how the binary can be released, so
-# only permissive licenses are allowed. Adding a license here is a project
-# decision, not a fix for a failing build.
+# The project is Apache-2.0 (LICENSE). Its dependencies are kept permissive, so a
+# release binary carries only their notices and nothing constrains how it's
+# released. Adding a license here is a project decision, not a fix for a
+# failing build.
 
 [graph]
 all-features = true
@@ -29,7 +29,7 @@ confidence-threshold = 0.9
 # so an allowance nothing uses yet isn't a problem.
 unused-allowed-license = "allow"
 
-# This workspace's own crates have no license yet (see CLAUDE.md).
+# This workspace's own crates (Apache-2.0) aren't published, so they aren't checked.
 [licenses.private]
 ignore = true
 

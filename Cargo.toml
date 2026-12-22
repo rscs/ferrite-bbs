@@ -6,8 +6,9 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 publish = false
-# License not chosen yet (see CLAUDE.md). Every dependency must be permissively
-# licensed so the choice stays open; deny.toml enforces this.
+# Apache License 2.0 (LICENSE), to the extent copyright applies (README.md).
+# Dependencies stay permissive, which deny.toml enforces.
+license = "Apache-2.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

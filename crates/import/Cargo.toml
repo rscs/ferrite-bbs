@@ -4,6 +4,7 @@ description = "Importer for JNOS spool and account files"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [lints]
 workspace = true

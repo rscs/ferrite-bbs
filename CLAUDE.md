@@ -70,9 +70,11 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
 
   Each protocol crate cites its sources in `SOURCES.md`. Mark anything not yet
   checked against the actual document as unverified.
-- **Licenses.** The project license isn't chosen yet. Every dependency must be
-  permissively licensed; `deny.toml` enforces this. Don't widen its allow list to
-  make a build pass.
+- **Licenses.** The project is Apache-2.0 (`LICENSE`, chosen 2026-12-22; set
+  once in the workspace `Cargo.toml`), to the extent copyright applies: see
+  "AI-assisted development" in `README.md`. Every dependency must still be
+  permissively licensed; `deny.toml` enforces this. Don't widen its allow list
+  to make a build pass. A new crate gets `license.workspace = true`.
 - **No real callsigns** in code, tests, fixtures, examples, or docs. Use the fake
   format `Q#XXX`: Q, one digit, three letters. Q is never issued as a prefix, so
   these can't impersonate anyone. The standard cast:
@@ -160,7 +162,7 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
     NODES polls (0xFE, answered), route quality, and L4 packets are verified
     against the live JNOS link.
 - **What's left needs the user:** an SMTP capture, the JNOS reference
-  peer, then the Stage A and Stage B cutovers, and the license. The convers
+  peer, then the Stage A and Stage B cutovers. The convers
   link needs a first run against Hub_NA. See the hand-off in the
   author's plan.
 

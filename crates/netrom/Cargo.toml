@@ -4,6 +4,7 @@ description = "NET/ROM: NODES broadcasts, the node table, L3/L4 headers, and L4 
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [lints]
 workspace = true

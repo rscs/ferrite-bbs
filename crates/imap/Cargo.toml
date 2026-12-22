@@ -4,6 +4,7 @@ description = "IMAP4rev1 server: the personal mailbox and the bulletin areas"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [lints]
 workspace = true

@@ -4,6 +4,7 @@ description = "AX.25 v2.0/v2.2 frames, FCS, and the connected-mode data link (sa
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [lints]
 workspace = true

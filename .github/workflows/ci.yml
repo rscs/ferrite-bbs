@@ -63,3 +63,4 @@ jobs:
           path: |
             target/release/ferrite-bbs
             build.txt
+            LICENSE

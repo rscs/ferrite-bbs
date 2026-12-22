@@ -4,6 +4,7 @@ description = "The BBS mailbox: command interpreter, login, and message delivery
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [lints]
 workspace = true

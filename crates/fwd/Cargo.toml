@@ -4,6 +4,7 @@ description = "BBS forwarding: SID exchange, MBL/RLI ASCII forwarding, R: lines,
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [lints]
 workspace = true
