@@ -91,6 +91,17 @@ pub struct StatusReport {
     /// The store worker's queue (F123).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<StoreQueue>,
+    /// Background workers that ended while the daemon was serving (A34.2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped_workers: Vec<StoppedWorker>,
+}
+
+/// A background worker that ended before shutdown: which, how, and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoppedWorker {
+    pub name: String,
+    pub how: String,
+    pub at: jiff::Timestamp,
 }
 
 /// The store worker's queue, for `status`.
@@ -158,15 +169,22 @@ pub struct SessionInfo {
     pub since: jiff::Timestamp,
 }
 
+/// The reload fields must be read and published as a single generation.
+#[derive(Debug, Clone, Default)]
+struct ConfigStatus {
+    effective: serde_json::Value,
+    proposed: Option<serde_json::Value>,
+    reloaded_at: Option<jiff::Timestamp>,
+    pending_restart: Vec<String>,
+    generation: u64,
+}
+
 #[derive(Debug)]
 pub struct Registry {
     started_at: jiff::Timestamp,
     started: Instant,
     config_path: String,
-    config: RwLock<serde_json::Value>,
-    proposed: RwLock<Option<serde_json::Value>>,
-    reloaded: RwLock<(Option<jiff::Timestamp>, Vec<String>)>,
-    generation: std::sync::atomic::AtomicU64,
+    config: RwLock<ConfigStatus>,
     forward_generation: RwLock<Option<u64>>,
     /// Startup has spawned everything it starts.
     started_all: std::sync::atomic::AtomicBool,
@@ -184,6 +202,8 @@ pub struct Registry {
     partners: RwLock<std::collections::BTreeMap<String, PartnerInfo>>,
     controls: std::sync::Mutex<Controls>,
     isolated: bool,
+    /// Workers that ended while serving (A34.2).
+    stopped_workers: RwLock<Vec<StoppedWorker>>,
     /// Every listener's connections together (F124).
     connections: Arc<ferrite_core::admission::Admission>,
     /// Each service's places, made on first use, inside `connections`.
@@ -201,10 +221,10 @@ impl Registry {
             started_at: jiff::Timestamp::now(),
             started: Instant::now(),
             config_path,
-            config: RwLock::new(serde_json::to_value(config).unwrap_or(serde_json::Value::Null)),
-            proposed: RwLock::new(None),
-            reloaded: RwLock::new((None, Vec::new())),
-            generation: std::sync::atomic::AtomicU64::new(0),
+            config: RwLock::new(ConfigStatus {
+                effective: serde_json::to_value(config).unwrap_or(serde_json::Value::Null),
+                ..Default::default()
+            }),
             forward_generation: RwLock::new(None),
             started_all: std::sync::atomic::AtomicBool::new(false),
             routes: RwLock::new(None),
@@ -217,6 +237,7 @@ impl Registry {
             partners: RwLock::new(std::collections::BTreeMap::new()),
             controls: std::sync::Mutex::new(Controls::default()),
             isolated: config.station.isolated,
+            stopped_workers: RwLock::new(Vec::new()),
             connections: ferrite_core::admission::Admission::new(
                 "connections",
                 config.limits.connections,
@@ -306,11 +327,14 @@ impl Registry {
         pending_restart: Vec<String>,
         generation: u64,
     ) {
-        self.generation.store(generation, std::sync::atomic::Ordering::SeqCst);
-        *self.config.write().unwrap_or_else(|e| e.into_inner()) = effective;
-        *self.proposed.write().unwrap_or_else(|e| e.into_inner()) = proposed;
-        *self.reloaded.write().unwrap_or_else(|e| e.into_inner()) =
-            (Some(jiff::Timestamp::now()), pending_restart);
+        let snapshot = ConfigStatus {
+            effective,
+            proposed,
+            reloaded_at: Some(jiff::Timestamp::now()),
+            pending_restart,
+            generation,
+        };
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
     }
 
     /// The configuration generation a forwarding round used.
@@ -364,9 +388,23 @@ impl Registry {
     /// Serving: startup is done, the store worker is running, and every
     /// listener is listening (none still starting, none failed). Reads no
     /// database, so a busy store doesn't slow it.
+    /// A background worker ended while the daemon was serving: recorded for
+    /// status, and the daemon is no longer ready (A34.2).
+    pub fn worker_stopped(&self, name: &str, how: &str) {
+        self.stopped_workers.write().unwrap_or_else(|e| e.into_inner()).push(StoppedWorker {
+            name: name.into(),
+            how: how.into(),
+            at: jiff::Timestamp::now(),
+        });
+    }
+
+    /// Ready: startup is done, the store and every background worker are
+    /// running (a stopped one means a configured feature has silently
+    /// stopped), and every listener is up.
     pub fn ready(&self) -> bool {
         self.started_all.load(std::sync::atomic::Ordering::SeqCst)
             && self.store_alive()
+            && self.stopped_workers.read().unwrap_or_else(|e| e.into_inner()).is_empty()
             && self
                 .listeners
                 .read()
@@ -409,15 +447,27 @@ impl Registry {
         }
         let tx = self.controls.lock().unwrap_or_else(|e| e.into_inner()).kick.clone();
         let tx = tx.ok_or("forwarding isn't running")?;
-        tx.try_send(partner).map_err(|_| "the scheduler is busy; try again".to_string())
+        // Full: busy, and a retry will do. Closed: the scheduler has gone,
+        // and no retry will bring it back (A34.2).
+        tx.try_send(partner).map_err(|e| match e {
+            tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                "the scheduler is busy; try again".to_string()
+            }
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                "the forwarding scheduler has stopped; see `ferrite-bbs status`".to_string()
+            }
+        })
     }
 
     /// Asks the NET/ROM node to send NODES now.
     pub fn broadcast(&self) -> Result<(), &'static str> {
         let tx = self.controls.lock().unwrap_or_else(|e| e.into_inner()).broadcast.clone();
-        tx.ok_or("no NET/ROM node is running")?
-            .try_send(())
-            .map_err(|_| "the node is busy; try again")
+        tx.ok_or("no NET/ROM node is running")?.try_send(()).map_err(|e| match e {
+            tokio::sync::mpsc::error::TrySendError::Full(_) => "the node is busy; try again",
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                "the NET/ROM node has stopped; see `ferrite-bbs status`"
+            }
+        })
     }
 
     pub fn status(&self) -> StatusReport {
@@ -438,6 +488,7 @@ impl Registry {
                 refused: s.refused,
             }
         });
+        let config = self.config.read().unwrap_or_else(|e| e.into_inner()).clone();
         StatusReport {
             version: env!("CARGO_PKG_VERSION").to_string(),
             build: crate::BUILD.to_string(),
@@ -445,12 +496,12 @@ impl Registry {
             started_at: self.started_at,
             uptime_seconds: self.started.elapsed().as_secs(),
             config_path: self.config_path.clone(),
-            config: self.config.read().unwrap_or_else(|e| e.into_inner()).clone(),
-            proposed: self.proposed.read().unwrap_or_else(|e| e.into_inner()).clone(),
+            config: config.effective,
+            proposed: config.proposed,
             ready: self.ready(),
-            reloaded_at: self.reloaded.read().unwrap_or_else(|e| e.into_inner()).0,
-            pending_restart: self.reloaded.read().unwrap_or_else(|e| e.into_inner()).1.clone(),
-            config_generation: self.generation.load(std::sync::atomic::Ordering::SeqCst),
+            reloaded_at: config.reloaded_at,
+            pending_restart: config.pending_restart,
+            config_generation: config.generation,
             forward_generation: *self.forward_generation.read().unwrap_or_else(|e| e.into_inner()),
             listeners,
             links: self.links.read().unwrap_or_else(|e| e.into_inner()).clone(),
@@ -481,6 +532,7 @@ impl Registry {
                 .collect(),
             capacity,
             store,
+            stopped_workers: self.stopped_workers.read().unwrap_or_else(|e| e.into_inner()).clone(),
         }
     }
 }

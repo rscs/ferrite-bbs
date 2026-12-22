@@ -955,6 +955,12 @@ fn print_status(r: &StatusReport) {
     if !r.build.is_empty() {
         println!("build      {}", r.build);
     }
+    for w in &r.stopped_workers {
+        println!(
+            "STOPPED    {} {} at {}: that feature is off until a restart",
+            w.name, w.how, w.at
+        );
+    }
     let isolated = r.config.pointer("/station/isolated").and_then(|v| v.as_bool()) == Some(true);
     if isolated {
         println!("station    {station}  ISOLATED: nothing goes out");
