@@ -254,6 +254,56 @@ async fn sysop_hold_release_move() {
     assert!(out.contains("Unknown command HOLD"), "{out}");
 }
 
+/// LF lists the forward queue, by partner; RF reads one of its messages by
+/// queue number, filed here or only passing through. Sysops only.
+#[tokio::test]
+async fn sysop_lists_and_reads_the_forward_queue() {
+    let (cx, _) = context(vec![]);
+    let (_, out) = session(&cx, &["q1abc", "sysop-pw", "LF", "B"]).await;
+    assert!(out.contains("Nothing is waiting to be forwarded."), "{out}");
+    session(
+        &cx,
+        &[
+            "q3def",
+            "secret-3",
+            "SB tech@ww",
+            "Coax for sale",
+            "RG-8, 30 m.",
+            "/EX",
+            "SP q4ghi@q4ghi.#nyc.ny.usa.noam",
+            "Sked",
+            "Tuesday, 2 m.",
+            "/EX",
+            "B",
+        ],
+    )
+    .await;
+    let (_, out) =
+        session(&cx, &["q1abc", "sysop-pw", "LF", "LF q5jkl", "RF 1", "RF 2", "RF 99", "RF", "B"])
+            .await;
+    assert!(out.contains("Queue# Partner"), "{out}");
+    let rows: Vec<&str> = out.lines().filter(|l| l.contains(" Q2XYZ ")).collect();
+    assert_eq!(rows.len(), 2, "{out}");
+    assert!(
+        rows[0].starts_with("     1 Q2XYZ     B") && rows[0].contains("Coax for sale"),
+        "{out}"
+    );
+    assert!(rows[1].contains("q4ghi@q4ghi.") && rows[1].contains("Sked"), "{out}");
+    assert!(out.contains("Nothing is waiting to be forwarded for Q5JKL."), "{out}");
+    assert!(out.contains("Queued message #1") && out.contains("Filed: tech #1"), "{out}");
+    assert!(out.contains("RG-8, 30 m."), "{out}");
+    assert!(out.contains("Filed: nowhere here (passing through)"), "{out}");
+    assert!(
+        out.contains("Forward: Q2XYZ, pending, 0 tries") && out.contains("Tuesday, 2 m."),
+        "{out}"
+    );
+    assert!(out.contains("No message 99 in the forward queue."), "{out}");
+    assert!(out.contains("Read which? (RF n, with n from LF)"), "{out}");
+
+    let (_, out) = session(&cx, &["q3def", "secret-3", "LF", "RF 1", "B"]).await;
+    assert!(out.contains("Unknown command LF") && out.contains("Unknown command RF"), "{out}");
+}
+
 #[tokio::test]
 async fn a_forwarding_sid_hands_over() {
     let (cx, _) = context(vec![]);

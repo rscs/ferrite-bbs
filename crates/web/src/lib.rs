@@ -122,6 +122,7 @@ impl Web {
             .route("/settings/keys/remove", post(account::key_remove))
             .route("/sysop/users", get(sysop::users).post(sysop::set_roles))
             .route("/sysop/queue", get(sysop::queue))
+            .route("/sysop/queue/{id}", get(sysop::queued))
             .route("/feed/{name}", get(feed))
             .route("/sysop/held", get(held))
             .route("/sysop/held", post(held_action))

@@ -16,8 +16,8 @@ mod schema;
 
 pub use handle::{DEFAULT_CAPACITY, StoreBusy, StoreGone, StoreHandle, StoreStats};
 pub use mailbox::{
-    AreaPage, AreaSummary, DeliveryRow, ListEntry, Purge, QueueKey, QueuedMessage, Refiled,
-    Requeue, Requeued, StorageReport, Unresolved, User,
+    AreaPage, AreaSummary, DeliveryRow, ListEntry, Purge, QueueKey, QueueListing, QueuedMessage,
+    Refiled, Requeue, Requeued, StorageReport, Unresolved, User,
 };
 
 use std::path::Path;
@@ -1065,6 +1065,68 @@ mod tests {
             [(misc, 10), (misc, 7), (misc, 4), (misc, 1)],
             "newest first, across areas"
         );
+    }
+
+    /// The sysop's queue listing: waiting deliveries only, by partner, with
+    /// where each is filed (if anywhere live); one message's deliveries in
+    /// every state.
+    #[test]
+    fn the_queue_is_listed_for_the_sysop() {
+        let mut s = Store::open_in_memory().unwrap();
+        let (bulletin, passing, sent) = s
+            .transaction(|tx| {
+                let all = tx.ensure_area("all", None, AreaKind::Public, true)?;
+                let tech = tx.ensure_area("tech", None, AreaKind::Public, true)?;
+                let b = tx.insert_message(&NewMessage {
+                    to_addr: Some("TECH@WW".into()),
+                    from_addr: Some("Q1ABC".into()),
+                    subject: Some("Antennas".into()),
+                    ..msg("1_Q1ABC")
+                })?;
+                tx.add_to_area(b, tech, None)?;
+                tx.add_to_area(b, all, None)?;
+                tx.kill(all, 1)?;
+                tx.queue_forward(b, "Q2XYZ")?;
+                tx.queue_forward(b, "Q3DEF")?;
+                // Personal mail passing through: filed nowhere here.
+                let p = tx.insert_message(&NewMessage {
+                    kind: Some('P'),
+                    to_addr: Some("Q4GHI@Q2XYZ".into()),
+                    ..msg("2_Q1ABC")
+                })?;
+                tx.queue_forward(p, "Q2XYZ")?;
+                tx.set_delivery_state(&QueueKey::new(p, "Q2XYZ", None), "deferred", Some(9_000))?;
+                let gone = tx.insert_message(&msg("3_Q1ABC"))?;
+                tx.queue_forward(gone, "Q2XYZ")?;
+                tx.set_delivery_state(&QueueKey::new(gone, "Q2XYZ", None), "sent", None)?;
+                Ok((b, p, gone))
+            })
+            .unwrap();
+
+        let all = s.forward_listing(None, 100).unwrap();
+        let rows: Vec<_> = all.iter().map(|l| (l.partner.as_str(), l.message_id)).collect();
+        assert_eq!(rows, [("Q2XYZ", bulletin), ("Q2XYZ", passing), ("Q3DEF", bulletin)]);
+        let b = &all[0];
+        assert_eq!(
+            (b.to(), b.subject.as_deref(), b.kind),
+            ("TECH@WW", Some("Antennas"), Some('B'))
+        );
+        assert_eq!(b.filed, Some(("tech".into(), 1)), "the killed filing in all isn't offered");
+        assert!(b.size > 0);
+        let p = &all[1];
+        assert_eq!(
+            (p.state.as_str(), p.next_attempt_at, p.filed.clone()),
+            ("deferred", Some(9_000), None)
+        );
+
+        let one = s.forward_listing(Some("q3def"), 100).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(s.forward_listing(None, 1).unwrap().len(), 1);
+
+        let states: Vec<_> =
+            s.message_queue(sent).unwrap().into_iter().map(|l| (l.partner, l.state)).collect();
+        assert_eq!(states, [("Q2XYZ".to_string(), "sent".to_string())]);
+        assert!(s.message_queue(9999).unwrap().is_empty());
     }
 
     /// F97: queue keys in serving order without bodies; one delivery loaded

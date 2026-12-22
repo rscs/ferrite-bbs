@@ -110,10 +110,11 @@ pub(crate) async fn queue(State(web): State<Web>, headers: HeaderMap) -> Respons
     let Some(me) = web.session(&headers).await.filter(|m| m.sysop) else {
         return Redirect::to("/").into_response();
     };
-    let (counts, held, unresolved) = match web
+    let (counts, listing, held, unresolved) = match web
         .read_store(|s| {
             Ok((
                 s.forward_counts()?,
+                s.forward_listing(None, LISTED)?,
                 s.held_messages()?.len(),
                 s.forward_unresolved(ferrite_routing::SMTP_QUEUE)?,
             ))
@@ -132,6 +133,11 @@ pub(crate) async fn queue(State(web): State<Web>, headers: HeaderMap) -> Respons
             let _ = write!(body, "<tr><td>{}</td><td>{n}</td></tr>", esc(partner));
         }
         body.push_str("</table><p>To forward now: <code>ferrite-bbs forward kick</code>.</p>");
+        body.push_str(&listing_table(&listing));
+        let total: i64 = counts.iter().map(|(_, n)| n).sum();
+        if total > listing.len() as i64 {
+            let _ = write!(body, "<p>The first {} of {total} are shown.</p>", listing.len());
+        }
     }
     let _ = write!(body, "<p><a href=\"/sysop/held\">{held} held</a> for review.</p>");
     // Internet mail whose outcome nobody confirmed (F120): kept apart from
@@ -162,4 +168,106 @@ pub(crate) async fn queue(State(web): State<Web>, headers: HeaderMap) -> Respons
         );
     }
     page(&web, "Forward queue", Some(&me), &body).into_response()
+}
+
+/// How many waiting deliveries the queue page lists.
+const LISTED: i64 = 500;
+
+fn when(t: Option<i64>) -> String {
+    t.and_then(|t| jiff::Timestamp::from_second(t).ok())
+        .map(|t| t.strftime("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+/// When a waiting delivery goes next.
+fn next_try(l: &ferrite_store::QueueListing) -> String {
+    match (l.state.as_str(), l.next_attempt_at) {
+        ("deferred", Some(t)) => format!("after {}", when(Some(t))),
+        _ => "next round".into(),
+    }
+}
+
+/// The waiting deliveries, each linking to its message.
+fn listing_table(listing: &[ferrite_store::QueueListing]) -> String {
+    let mut t = String::from(
+        "<table><tr><th>Partner</th><th>#</th><th>Type</th><th>To</th><th>From</th>         <th>Subject</th><th>BID</th><th>Size</th><th>Received</th><th>Tries</th>         <th>Next</th></tr>",
+    );
+    for l in listing {
+        let subject = l.subject.as_deref().filter(|s| !s.is_empty()).unwrap_or("(no subject)");
+        let _ = write!(
+            t,
+            "<tr><td>{}</td><td>{id}</td><td>{}</td><td>{}</td><td>{}</td>             <td><a href=\"/sysop/queue/{id}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td>             <td>{}</td><td>{}</td></tr>",
+            esc(&l.partner),
+            l.kind.map(String::from).unwrap_or_default(),
+            esc(l.to()),
+            esc(l.from_addr.as_deref().unwrap_or("")),
+            esc(subject),
+            esc(l.bid.as_deref().unwrap_or("")),
+            l.size,
+            when(l.received_at),
+            l.attempts,
+            next_try(l),
+            id = l.message_id,
+        );
+    }
+    t.push_str("</table>");
+    t
+}
+
+/// One queued message: its deliveries in every state, where it's filed,
+/// and the message itself.
+pub(crate) async fn queued(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+) -> Response {
+    let Some(me) = web.session(&headers).await.filter(|m| m.sysop) else {
+        return Redirect::to("/").into_response();
+    };
+    let (deliveries, raw) =
+        match web.read_store(move |s| Ok((s.message_queue(id)?, s.message_raw(id)?))).await {
+            Ok(x) => x,
+            Err(r) => return r,
+        };
+    let (Some(first), Some(raw)) = (deliveries.first(), raw) else {
+        return (StatusCode::NOT_FOUND, "no such message in the forward queue").into_response();
+    };
+    let mut body = String::from(
+        "<div class=\"actions\"><a href=\"/sysop/queue\">Back to the forward queue</a></div>",
+    );
+    let _ = write!(
+        body,
+        "<p>From: {}<br>To: {}<br>BID: {}<br>Received: {}<br>Size: {} bytes<br>{}</p>",
+        esc(first.from_addr.as_deref().unwrap_or("")),
+        esc(first.to_addr.as_deref().unwrap_or("")),
+        esc(first.bid.as_deref().unwrap_or("")),
+        when(first.received_at),
+        first.size,
+        match &first.filed {
+            Some((area, uid)) =>
+                format!("Filed in <a href=\"/area/{}/{uid}\">{} #{uid}</a>", seg(area), esc(area)),
+            None => "Not filed in any area here: it's only passing through.".into(),
+        }
+    );
+    body.push_str(
+        "<table><tr><th>Partner</th><th>To</th><th>State</th><th>Tries</th><th>Last change</th>         <th>Next</th></tr>",
+    );
+    for d in &deliveries {
+        let waiting = matches!(d.state.as_str(), "pending" | "deferred");
+        let _ = write!(
+            body,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            esc(&d.partner),
+            esc(d.to()),
+            esc(&d.state),
+            d.attempts,
+            when(Some(d.updated_at)),
+            if waiting { next_try(d) } else { String::new() },
+        );
+    }
+    body.push_str("</table>");
+    let text = ferrite_core::message::decode_text(&raw);
+    let _ = write!(body, "<pre>{}</pre>", esc(&text));
+    let title = first.subject.as_deref().filter(|s| !s.is_empty()).unwrap_or("(no subject)");
+    page(&web, title, Some(&me), &body).into_response()
 }

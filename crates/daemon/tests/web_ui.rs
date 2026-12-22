@@ -248,6 +248,51 @@ async fn user_and_sysop_pages() {
     assert!(r.contains("no reply after the end of data"), "{r}");
 }
 
+/// The forward queue page lists each waiting message, and each has a page:
+/// its deliveries, where it's filed (if anywhere), and the message.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_forward_queue_shows_its_messages() {
+    let (addr, store) = server().await;
+    let (bulletin, passing) = store
+        .call(|s| {
+            let tech = s.area_id("tech")?.unwrap();
+            let b = s.list_area(tech, 0)?.into_iter().find(|e| e.uid == 1).unwrap().message_id;
+            s.transaction(|tx| {
+                tx.queue_forward(b, "Q2XYZ")?;
+                let p = tx.insert_message(&NewMessage {
+                    kind: Some('P'),
+                    from_addr: Some("Q3DEF@Q1ABC".into()),
+                    to_addr: Some("Q4GHI@Q2XYZ".into()),
+                    subject: Some("Sked <Tuesday>".into()),
+                    raw: b"Subject: Sked <Tuesday>\r\n\r\n2 m at 8 pm\r\n".to_vec(),
+                    origin: "test".into(),
+                    ..Default::default()
+                })?;
+                tx.queue_forward(p, "Q2XYZ")?;
+                Ok((b, p))
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let op = Http::login(addr, "q1abc").await;
+    let (_, r) = op.get("/sysop/queue").await;
+    assert!(r.contains(&format!("/sysop/queue/{bulletin}\">Ohms law</a>")), "{r}");
+    assert!(r.contains(&format!("/sysop/queue/{passing}\">Sked &lt;Tuesday&gt;</a>")), "{r}");
+    assert!(r.contains("Q4GHI@Q2XYZ") && r.contains("next round"), "{r}");
+
+    let (_, r) = op.get(&format!("/sysop/queue/{bulletin}")).await;
+    assert!(r.contains("Filed in <a href=\"/area/tech/1\">tech #1</a>"), "{r}");
+    assert!(r.contains("Ohms law text") && r.contains("pending"), "{r}");
+    let (_, r) = op.get(&format!("/sysop/queue/{passing}")).await;
+    assert!(r.contains("only passing through") && r.contains("2 m at 8 pm"), "{r}");
+    assert_eq!(op.get("/sysop/queue/9999").await.0, 404);
+
+    let me = Http::login(addr, "q3def").await;
+    assert_eq!(me.get(&format!("/sysop/queue/{passing}")).await.0, 303, "sysops only");
+}
+
 /// Holds (or releases, with `None`) tech's message `uid`.
 async fn hold(store: &StoreHandle, uid: i64, hold: Option<ferrite_store::Hold>) {
     let area = store.call(|s| s.area_id("tech")).await.unwrap().unwrap().unwrap();

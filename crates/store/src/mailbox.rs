@@ -310,6 +310,71 @@ pub struct DeliveryRow {
     pub state: String,
 }
 
+/// One delivery in the forward queue, for the sysop's listings: what the
+/// message is and where it stands, without its bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueListing {
+    pub message_id: i64,
+    pub partner: String,
+    /// Where this delivery goes when it isn't the message's own To.
+    pub recipient: Option<String>,
+    pub to_addr: Option<String>,
+    pub from_addr: Option<String>,
+    pub subject: Option<String>,
+    pub bid: Option<String>,
+    pub kind: Option<char>,
+    pub size: i64,
+    pub state: String,
+    pub attempts: i64,
+    pub received_at: Option<i64>,
+    pub updated_at: i64,
+    /// When a deferred delivery is next tried; `None` for the next round.
+    pub next_attempt_at: Option<i64>,
+    /// Where a sysop can read it at the BBS or on the web: an area and its
+    /// number there. `None` when it's filed nowhere (mail only passing
+    /// through), or killed everywhere.
+    pub filed: Option<(String, i64)>,
+}
+
+impl QueueListing {
+    /// The address this delivery goes to.
+    pub fn to(&self) -> &str {
+        self.recipient.as_deref().or(self.to_addr.as_deref()).unwrap_or("")
+    }
+}
+
+const LISTING: &str =
+    "SELECT q.message_id, q.partner, NULLIF(q.recipient, ''), m.to_addr, m.from_addr,
+        m.subject, m.bid, m.kind, length(m.raw), q.state, q.attempts, m.received_at,
+        q.updated_at, q.next_attempt_at, f.name, f.uid
+    FROM forward_queue q JOIN messages m ON m.id = q.message_id
+    LEFT JOIN (SELECT ma.message_id, a.name, ma.uid,
+                      row_number() OVER (PARTITION BY ma.message_id ORDER BY a.name) AS n
+               FROM message_areas ma JOIN areas a ON a.id = ma.area_id
+               WHERE ma.killed_at IS NULL) f ON f.message_id = q.message_id AND f.n = 1";
+
+fn queue_listing(r: &Row<'_>) -> rusqlite::Result<QueueListing> {
+    let area: Option<String> = r.get(14)?;
+    let uid: Option<i64> = r.get(15)?;
+    Ok(QueueListing {
+        message_id: r.get(0)?,
+        partner: r.get(1)?,
+        recipient: r.get(2)?,
+        to_addr: r.get(3)?,
+        from_addr: r.get(4)?,
+        subject: r.get(5)?,
+        bid: r.get(6)?,
+        kind: r.get::<_, Option<String>>(7)?.and_then(|k| k.chars().next()),
+        size: r.get(8)?,
+        state: r.get(9)?,
+        attempts: r.get(10)?,
+        received_at: r.get(11)?,
+        updated_at: r.get(12)?,
+        next_attempt_at: r.get(13)?,
+        filed: area.zip(uid),
+    })
+}
+
 /// A page of an area's listing, newest first, and the totals it's from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AreaPage {
@@ -685,6 +750,33 @@ impl Store {
              WHERE state IN ('pending', 'deferred') GROUP BY partner",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// What [`forward_counts`](Self::forward_counts) counts, one row per
+    /// delivery: pending or deferred, for one partner (any case) or all, by
+    /// partner and then oldest first, at most `limit`.
+    pub fn forward_listing(&self, partner: Option<&str>, limit: i64) -> Result<Vec<QueueListing>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{LISTING}
+             WHERE q.state IN ('pending', 'deferred')
+               AND (?1 IS NULL OR q.partner = ?1 COLLATE NOCASE)
+             ORDER BY q.partner, q.message_id, q.recipient
+             LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![partner, limit], queue_listing)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every delivery of one message, whatever its state (sent, refused, and
+    /// held included), by partner.
+    pub fn message_queue(&self, message_id: i64) -> Result<Vec<QueueListing>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{LISTING}
+             WHERE q.message_id = ?1
+             ORDER BY q.partner, q.recipient"
+        ))?;
+        let rows = stmt.query_map([message_id], queue_listing)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

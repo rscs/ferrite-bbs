@@ -513,6 +513,8 @@ impl<'a> Session<'a> {
             // Sysop commands.
             "MM" | "MC" if sysop => self.move_copy(t, rest, cmd == "MC").await?,
             "HOLD" if sysop => self.hold(t, rest).await?,
+            "LF" if sysop => self.list_queue(t, rest).await?,
+            "RF" if sysop => self.read_queued(t, rest).await?,
             "REL" | "RELEASE" if sysop => self.release(t, rest).await?,
             "USERS" if sysop => self.users(t).await?,
             "SETROLE" if sysop => self.set_role(t, rest).await?,
@@ -555,6 +557,7 @@ impl<'a> Session<'a> {
         if self.user.is_sysop() {
             h.push_str(
                 "Sysop: LH (held), HOLD n [reason], REL n|ALL [reason], MM/MC n area,\n\
+                 \x20      LF [partner] (forward queue), RF n (read from it),\n\
                  \x20      USERS, SETROLE call roles, PASSWD call\n",
             );
         }
@@ -1211,6 +1214,84 @@ impl<'a> Session<'a> {
         t.write_text(&format!("{done} of {n} released.\n")).await
     }
 
+    /// `LF [partner]`: what's waiting to be forwarded, by partner. Numbers
+    /// are the queue's own (one per message, across areas), for `RF`.
+    async fn list_queue<T: Terminal>(&self, t: &mut T, rest: &str) -> io::Result<()> {
+        let partner = rest.split_whitespace().next().map(str::to_uppercase);
+        let wanted = partner.clone();
+        let (counts, list) = self
+            .read_store(move |s| {
+                Ok((s.forward_counts()?, s.forward_listing(wanted.as_deref(), QUEUE_LISTED)?))
+            })
+            .await?;
+        if list.is_empty() {
+            let which = partner.map(|p| format!(" for {p}")).unwrap_or_default();
+            return t.write_text(&format!("Nothing is waiting to be forwarded{which}.\n")).await;
+        }
+        let mut out =
+            String::from("Queue# Partner   T  Size To           From       Received   Subject\n");
+        for l in &list {
+            out.push_str(&queue_line(l));
+            out.push('\n');
+            if l.state == "deferred" || l.attempts > 0 {
+                let next = match l.next_attempt_at {
+                    Some(n) if l.state == "deferred" => {
+                        format!(", next after {}", fmt_date(Some(n)))
+                    }
+                    _ => String::new(),
+                };
+                let _ = writeln!(out, "       {}, {} tries{next}", l.state, l.attempts);
+            }
+        }
+        let total: i64 = counts
+            .iter()
+            .filter(|(c, _)| partner.as_deref().is_none_or(|p| c.eq_ignore_ascii_case(p)))
+            .map(|(_, n)| n)
+            .sum();
+        if total > list.len() as i64 {
+            let _ = writeln!(out, "(the first {} of {total})", list.len());
+        }
+        out.push_str("RF n reads one. To forward now: ferrite-bbs forward kick.\n");
+        t.write_text(&out).await
+    }
+
+    /// `RF n`: one message from the forward queue, by its queue number:
+    /// where it's going, where it's filed, and the message. Reading it here
+    /// marks nothing read.
+    async fn read_queued<T: Terminal>(&self, t: &mut T, rest: &str) -> io::Result<()> {
+        let Some(id) = rest.split_whitespace().next().and_then(|n| n.parse::<i64>().ok()) else {
+            return t.write_text("Read which? (RF n, with n from LF)\n").await;
+        };
+        let (deliveries, raw) =
+            self.read_store(move |s| Ok((s.message_queue(id)?, s.message_raw(id)?))).await?;
+        let (Some(m), Some(raw)) = (deliveries.first(), raw) else {
+            return t.write_text(&format!("No message {id} in the forward queue.\n")).await;
+        };
+        let mut head = format!("Queued message #{id}\n");
+        for (label, v) in [
+            ("From", m.from_addr.clone().unwrap_or_default()),
+            ("To", m.to_addr.clone().unwrap_or_default()),
+            ("Subject", m.subject.clone().unwrap_or_default()),
+            ("BID", m.bid.clone().unwrap_or_default()),
+            ("Received", fmt_date(m.received_at)),
+        ] {
+            let _ = writeln!(head, "{label}: {v}");
+        }
+        let filed = match &m.filed {
+            Some((area, uid)) => format!("{area} #{uid}"),
+            None => "nowhere here (passing through)".into(),
+        };
+        let _ = writeln!(head, "Filed: {filed}");
+        for d in &deliveries {
+            let to = if d.recipient.is_some() { format!(" to {}", d.to()) } else { String::new() };
+            let _ = writeln!(head, "Forward: {}{to}, {}, {} tries", d.partner, d.state, d.attempts);
+        }
+        head.push('\n');
+        t.write_text(&head).await?;
+        t.write_raw(ferrite_core::message::body_of(&raw)).await?;
+        t.write_text("\n").await
+    }
+
     async fn users<T: Terminal>(&self, t: &mut T) -> io::Result<()> {
         let users = self.read_store(|s| s.users()).await?;
         let mut out = String::from("Login      Roles                 Name / home BBS\n");
@@ -1451,6 +1532,30 @@ fn list_line(e: &ListEntry) -> String {
         e.uid,
         e.size,
         short(e.from_addr.as_deref(), 10)
+    )
+}
+
+/// How many waiting deliveries `LF` lists.
+const QUEUE_LISTED: i64 = 200;
+
+fn queue_line(l: &ferrite_store::QueueListing) -> String {
+    let date = l
+        .received_at
+        .and_then(|s| jiff::Timestamp::from_second(s).ok())
+        .map(|t| t.strftime("%m%d/%H%M").to_string())
+        .unwrap_or_else(|| "    /    ".into());
+    let cut = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+    let from = l.from_addr.as_deref().unwrap_or_default();
+    let from = from.split('@').next().unwrap_or(from);
+    format!(
+        "{:>6} {:<9} {}  {:>5} {:<12} {:<10} {date}  {}",
+        l.message_id,
+        cut(&l.partner, 9),
+        l.kind.unwrap_or('?'),
+        l.size,
+        cut(l.to(), 12),
+        cut(from, 10),
+        cut(l.subject.as_deref().unwrap_or_default(), 30)
     )
 }
 
