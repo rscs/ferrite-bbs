@@ -104,6 +104,8 @@ async fn irc_bbs_and_the_host_link() {
         hub: chat.clone(),
         store: store.clone(),
         hostname: "q1abc.example.org".into(),
+        tls_offered: false,
+        plaintext_auth: false,
     });
     let irc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let irc_addr = irc_listener.local_addr().unwrap();

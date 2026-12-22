@@ -172,8 +172,8 @@ pub struct Listener {
     pub listen_tls: Vec<std::net::SocketAddr>,
     #[serde(default)]
     pub permit: Option<Vec<Cidr>>,
-    /// IMAP and NNTP: accept passwords without TLS even when [tls] is set
-    /// (without [tls] they're accepted anyway). For clients that can't do
+    /// IMAP, NNTP, and IRC: accept passwords without TLS even when [tls] is
+    /// set (without [tls] they're accepted anyway). For clients that can't do
     /// TLS, on a trusted network.
     #[serde(default)]
     pub plaintext_auth: bool,

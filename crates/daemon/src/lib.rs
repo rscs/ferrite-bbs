@@ -563,6 +563,8 @@ pub async fn run_until(
     }
 
     let irc = Arc::new(ferrite_irc::Server {
+        tls_offered: tls.is_some(),
+        plaintext_auth: config.irc.plaintext_auth,
         hub: chat.clone(),
         store: mailbox.store.clone(),
         hostname: hostname.clone(),
@@ -599,7 +601,7 @@ pub async fn run_until(
                 async move {
                     match tls.accept(stream).await {
                         Ok(s) => {
-                            if let Err(e) = server.session(s, peer).await {
+                            if let Err(e) = server.session_tls(s, peer).await {
                                 tracing::debug!(%peer, error = %e, "ircs session ended with an error");
                             }
                         }

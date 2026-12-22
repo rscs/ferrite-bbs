@@ -42,6 +42,11 @@ pub struct Server {
     pub store: StoreHandle,
     /// The server name shown to clients.
     pub hostname: String,
+    /// Whether a TLS port is offered ([tls] is set). IRC has no STARTTLS,
+    /// so with one, plain-port logins are refused unless `plaintext_auth`
+    /// (the rule in `ferrite_mailbox::auth::password_allowed`).
+    pub tls_offered: bool,
+    pub plaintext_auth: bool,
 }
 
 #[derive(Debug, Default)]
@@ -60,6 +65,8 @@ struct Conn<'a, S> {
     server: &'a Server,
     out: WriteHalf<S>,
     peer: SocketAddr,
+    /// Came in on a TLS port.
+    secure: bool,
     caps: Caps,
     /// CAP LS or REQ seen and END not yet: registration waits.
     negotiating: bool,
@@ -112,7 +119,23 @@ fn ctcp(text: &str) -> Text<'_> {
 
 impl Server {
     /// Serves one connection (plain or already inside TLS).
+    /// Serves one connection on a plain port.
     pub async fn session<S>(&self, stream: S, peer: SocketAddr) -> io::Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        self.serve(stream, peer, false).await
+    }
+
+    /// Serves one connection that is already TLS (`listen_tls`).
+    pub async fn session_tls<S>(&self, stream: S, peer: SocketAddr) -> io::Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        self.serve(stream, peer, true).await
+    }
+
+    async fn serve<S>(&self, stream: S, peer: SocketAddr, secure: bool) -> io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
@@ -122,6 +145,7 @@ impl Server {
             server: self,
             out,
             peer,
+            secure,
             caps: Caps::default(),
             negotiating: false,
             nick: None,
@@ -503,6 +527,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Conn<'_, S> {
         Ok(())
     }
 
+    /// Whether this connection may log in with a password (see
+    /// `ferrite_mailbox::auth::password_allowed`).
+    fn password_allowed(&self) -> bool {
+        ferrite_mailbox::auth::password_allowed(
+            self.secure,
+            self.server.tls_offered,
+            self.server.plaintext_auth,
+        )
+    }
+
+    async fn notice_tls_needed(&mut self) -> io::Result<()> {
+        let host = self.server.hostname.clone();
+        self.send(&format!(
+            ":{host} NOTICE * :Logins need TLS on this server: connect to its TLS port"
+        ))
+        .await
+    }
+
     async fn authenticate(&mut self, msg: &Message) -> io::Result<()> {
         if self.session.is_some() || self.account.is_some() {
             return self.numeric("907", &["You have already authenticated"]).await;
@@ -511,6 +553,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Conn<'_, S> {
         if arg == "*" {
             self.sasl = None;
             return self.numeric("906", &["SASL authentication aborted"]).await;
+        }
+        if !self.password_allowed() {
+            self.sasl = None;
+            self.notice_tls_needed().await?;
+            return self.numeric("904", &["SASL authentication failed"]).await;
         }
         let Some(so_far) = self.sasl.as_mut() else {
             if arg.eq_ignore_ascii_case("PLAIN") {
@@ -568,6 +615,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Conn<'_, S> {
             return Ok(Flow::Continue);
         }
         let Some(nick) = self.nick.clone() else { return Ok(Flow::Continue) };
+        if self.account.is_none() && !self.password_allowed() {
+            self.notice_tls_needed().await?;
+            self.numeric("464", &["Logins need TLS here: use the TLS port"]).await?;
+            self.send("ERROR :Closing link: login needs TLS").await?;
+            return Ok(Flow::Close);
+        }
         if self.account.is_none() {
             let Some(pass) = self.pass.take() else {
                 self.numeric(

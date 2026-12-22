@@ -14,6 +14,10 @@ fn hub() -> Arc<Hub> {
 }
 
 fn server(h: &Arc<Hub>) -> Arc<ferrite_irc::Server> {
+    server_with(h, false, false)
+}
+
+fn server_with(h: &Arc<Hub>, tls_offered: bool, plaintext_auth: bool) -> Arc<ferrite_irc::Server> {
     let mut s = Store::open_in_memory().unwrap();
     let hash = ferrite_store::auth::hash_password("chat-pass").unwrap();
     s.transaction(|tx| {
@@ -29,6 +33,8 @@ fn server(h: &Arc<Hub>) -> Arc<ferrite_irc::Server> {
         store: StoreHandle::spawn(s),
         hub: h.clone(),
         hostname: "q1abc.example.org".into(),
+        tls_offered,
+        plaintext_auth,
     })
 }
 
@@ -272,4 +278,70 @@ async fn aprs_login_state_resets_on_reconnect() {
         aprs_session(&listener, "unverified", Duration::ZERO, Duration::from_secs(7)).await;
     task.abort();
     assert_eq!(second, None, "the new connection isn't verified");
+}
+
+/// The one rule for passwords in the clear, on IRC (which has no STARTTLS):
+/// with a TLS port offered, a plain-port login is refused with a pointer to
+/// it, by PASS and by SASL alike, unless `plaintext_auth`; a TLS session (or
+/// a server with no TLS at all) logs in as ever.
+#[tokio::test]
+async fn irc_logins_follow_the_one_rule() {
+    let h = hub();
+    let attempt = |s: Arc<ferrite_irc::Server>, secure: bool, sasl: bool| async move {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            let peer = "192.0.2.9:4000".parse().unwrap();
+            let _ = if secure { s.session_tls(a, peer).await } else { s.session(a, peer).await };
+        });
+        let mut c = BufReader::new(b);
+        let hello = if sasl {
+            format!(
+                "CAP REQ :sasl
+AUTHENTICATE PLAIN
+AUTHENTICATE {}
+",
+                ferrite_core::base64::encode(b"pat pat chat-pass")
+            )
+        } else {
+            "PASS pat:chat-pass
+"
+            .into()
+        };
+        c.write_all(
+            format!(
+                "{hello}NICK pat
+USER pat 0 * :Test
+CAP END
+"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        // The welcome, or a refusal.
+        let line = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let mut s = String::new();
+                if c.read_line(&mut s).await.unwrap() == 0 {
+                    return "closed".to_string();
+                }
+                if s.contains(" 001 ") || s.contains(" 464 ") || s.contains(" 904 ") {
+                    return s;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        line.contains(" 001 ")
+    };
+    for sasl in [false, true] {
+        let how = if sasl { "SASL" } else { "PASS" };
+        assert!(
+            !attempt(server_with(&h, true, false), false, sasl).await,
+            "{how}: plain port, TLS offered"
+        );
+        assert!(attempt(server_with(&h, true, false), true, sasl).await, "{how}: the TLS port");
+        assert!(attempt(server_with(&h, true, true), false, sasl).await, "{how}: plaintext_auth");
+        assert!(attempt(server_with(&h, false, false), false, sasl).await, "{how}: no TLS at all");
+    }
 }

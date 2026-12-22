@@ -115,9 +115,11 @@ guest_login = true
 
 [irc]
 # IRC for chat clients. #9090 is convers channel 9090. Log in with a BBS
-# account: SASL PLAIN, or a server password of login:password.
+# account: SASL PLAIN, or a server password of login:password. IRC has no
+# STARTTLS: with [tls], logins need `listen_tls` unless plaintext_auth = true.
 # listen = ["0.0.0.0:6667"]
 # listen_tls = ["0.0.0.0:6697"]
+# plaintext_auth = false
 
 [nntp]
 # NNTP for newsreaders: the public areas as newsgroups. Log in with a BBS
