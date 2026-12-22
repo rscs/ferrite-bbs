@@ -182,6 +182,7 @@ pub async fn run_until(
         hold_older_than: Live::new(reload::hold_older_than(config)),
         sessions: Default::default(),
     });
+    registry.set_forward_sessions(forwarder.sessions.clone());
     let node = if isolated {
         None
     } else {

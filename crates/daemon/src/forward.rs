@@ -675,6 +675,7 @@ mod tests {
             source: None,
         };
         let registry = std::sync::Arc::new(crate::registry::Registry::new("t".into(), &config));
+        registry.set_forward_sessions(fwd.sessions.clone());
         let sched = super::Scheduler {
             fwd: fwd.clone(),
             node: None,
@@ -736,9 +737,15 @@ mod tests {
         assert_eq!(two.result("Q3DEF").as_deref(), Some("sent 0, received 0"));
         assert_eq!(two.result("Q2XYZ"), None, "the silent one is still waiting");
         assert!(two.fwd.sessions.contains("Q2XYZ") && !two.fwd.sessions.contains("Q3DEF"));
+        // status says which is in session now.
+        let in_session = |call: &str| {
+            two.registry.status().partners.iter().find(|p| p.call == call).unwrap().in_session
+        };
+        assert!(in_session("Q2XYZ") && !in_session("Q3DEF"));
         two.stop.send(true).unwrap();
         two.running.await.unwrap();
         assert!(!two.fwd.sessions.contains("Q2XYZ"), "stopping ended the silent call");
+        assert!(!in_session("Q2XYZ"), "and status says so");
     }
 
     /// A session past its limit is ended and reported, and frees its slot.

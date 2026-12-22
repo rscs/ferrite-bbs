@@ -145,6 +145,10 @@ pub struct PartnerInfo {
     pub queued: i64,
     pub last_session: Option<jiff::Timestamp>,
     pub last_result: Option<String>,
+    /// In a forwarding session with us now, either way (called or calling).
+    /// Absent from an older daemon's answer: not shown.
+    #[serde(default)]
+    pub in_session: bool,
 }
 
 /// Ways to prod running services from the admin socket.
@@ -209,6 +213,8 @@ pub struct Registry {
     next_session: std::sync::atomic::AtomicU64,
     links: RwLock<Vec<LinkInfo>>,
     partners: RwLock<std::collections::BTreeMap<String, PartnerInfo>>,
+    /// Which partners are in session now, from the forwarder.
+    forward_sessions: RwLock<Option<ferrite_fwd::Sessions>>,
     controls: std::sync::Mutex<Controls>,
     isolated: bool,
     /// Workers that ended while serving (A34.2).
@@ -244,6 +250,7 @@ impl Registry {
             next_session: std::sync::atomic::AtomicU64::new(1),
             links: RwLock::new(Vec::new()),
             partners: RwLock::new(std::collections::BTreeMap::new()),
+            forward_sessions: RwLock::new(None),
             controls: std::sync::Mutex::new(Controls::default()),
             isolated: config.station.isolated,
             stopped_workers: RwLock::new(Vec::new()),
@@ -380,6 +387,11 @@ impl Registry {
     }
 
     /// The store readiness depends on.
+    /// Where `status` learns which partners are in session now.
+    pub fn set_forward_sessions(&self, sessions: ferrite_fwd::Sessions) {
+        *self.forward_sessions.write().unwrap_or_else(|e| e.into_inner()) = Some(sessions);
+    }
+
     pub fn set_store(&self, store: ferrite_store::StoreHandle) {
         *self.store.write().unwrap_or_else(|e| e.into_inner()) = Some(store);
     }
@@ -514,13 +526,18 @@ impl Registry {
             forward_generation: *self.forward_generation.read().unwrap_or_else(|e| e.into_inner()),
             listeners,
             links: self.links.read().unwrap_or_else(|e| e.into_inner()).clone(),
-            partners: self
-                .partners
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .values()
-                .cloned()
-                .collect(),
+            partners: {
+                let in_session = self.forward_sessions.read().unwrap_or_else(|e| e.into_inner());
+                self.partners
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .map(|p| PartnerInfo {
+                        in_session: in_session.as_ref().is_some_and(|s| s.contains(&p.call)),
+                        ..p.clone()
+                    })
+                    .collect()
+            },
             partners_refreshed_at: self
                 .partners_refresh
                 .read()

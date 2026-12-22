@@ -1103,6 +1103,7 @@ fn print_status(r: &StatusReport) {
                 (Some(t), Some(res)) => format!("last {t}: {res}"),
                 _ => "no session yet".into(),
             };
+            let last = if p.in_session { format!("IN SESSION now; {last}") } else { last };
             println!("  {:<8} queued {:>4}  {:<28} {last}", p.call, p.queued, p.connect);
         }
     }
