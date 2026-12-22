@@ -115,3 +115,31 @@ fn check_config_says_how_each_partner_is_reached() {
     let (_, err) = write("", "[[partner]]\ncall = 'Q2XYZ'\nconnect = 'telnet a b c'\n");
     assert!(err.contains("isn't understood"), "{err}");
 }
+
+/// A lost phone: the operator removes an account's one-time codes, and
+/// `user list` shows who has them.
+#[test]
+fn one_time_codes_are_listed_and_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = ["--db", "station.db"];
+    let run = |args: &[&str]| cli(d, &[args, &db[..]].concat());
+    assert!(run(&["user", "add", "Q1ABC", "--roles", "user,sysop"]).status.success());
+    {
+        let mut store = ferrite_store::Store::open(&d.join("station.db")).unwrap();
+        let id = store.user_by_login("Q1ABC").unwrap().unwrap().id;
+        store
+            .transaction(|tx| {
+                tx.totp_begin(id, b"12345678901234567890")?;
+                tx.totp_confirm(id, 1, 30).map(|_| ())
+            })
+            .unwrap();
+    }
+    let (out, _) = text(&run(&["user", "list"]));
+    let row = out.lines().find(|l| l.starts_with("Q1ABC")).unwrap_or_default();
+    assert!(out.contains("codes") && row.split_whitespace().nth(3) == Some("set"), "{out}");
+    let (out, _) = text(&run(&["user", "totp", "remove", "Q1ABC"]));
+    assert!(out.contains("one-time codes removed for Q1ABC"), "{out}");
+    let (out, _) = text(&run(&["user", "totp", "remove", "Q1ABC"]));
+    assert!(out.contains("Q1ABC has no one-time codes"), "{out}");
+}

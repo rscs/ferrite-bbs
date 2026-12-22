@@ -11,6 +11,7 @@ pub mod deliver;
 pub mod paging;
 pub mod session;
 pub mod terminal;
+pub mod totp;
 pub mod wp;
 
 pub use deliver::{Filed, Post, PostError, PostRules, Posted, post, post_all};

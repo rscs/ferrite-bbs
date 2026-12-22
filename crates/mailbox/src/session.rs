@@ -94,7 +94,8 @@ impl Context {
         self
     }
 
-    fn own(&self) -> String {
+    /// The station's callsign, without SSID.
+    pub fn own(&self) -> String {
         self.station.callsign.base().to_string()
     }
 
@@ -149,6 +150,11 @@ pub enum Ended {
 pub async fn run<T: Terminal>(t: &mut T, cx: &Context, identity: Identity) -> io::Result<Ended> {
     t.write_text(&format!("{} mailbox (ferrite-bbs {})\n", cx.own(), env!("CARGO_PKG_VERSION")))
         .await?;
+    let via = match &identity {
+        Identity::Password => Via::Telnet,
+        Identity::Callsign(_) => Via::Radio,
+        Identity::Account(_) => Via::Ssh,
+    };
     let user = match login(t, cx, identity).await? {
         Ok(u) => u,
         Err(ended) => return Ok(ended),
@@ -163,7 +169,7 @@ pub async fn run<T: Terminal>(t: &mut T, cx: &Context, identity: Identity) -> io
         user.page_lines.map(|n| u16::try_from(n.max(0)).unwrap_or(u16::MAX))
     };
     let mut paged = crate::paging::Paged::new(t, setting, cx.idle_timeout);
-    let result = Session::new(cx, user).run(&mut paged).await;
+    let result = Session::new(cx, user, via).run(&mut paged).await;
     lock(&cx.online).remove(&id);
     result
 }
@@ -329,12 +335,58 @@ struct Session<'a> {
     /// The message last read, as (area id, number): `SR` without a number
     /// replies to it, but only in that area (F33).
     last_read: Option<(i64, i64)>,
+    /// How the session logged in.
+    via: Via,
+    /// The account holds the sysop role. Over radio, `user` doesn't show it
+    /// until a one-time code unlocks it (see [`crate::totp`]).
+    holds_sysop: bool,
+    unlocked: bool,
+    /// Wrong codes given to `SYSOP` in this session.
+    wrong_codes: u8,
+}
+
+/// Wrong codes to `SYSOP` before the session ends.
+const WRONG_CODES_PER_SESSION: u8 = 3;
+
+/// The account as a session may use it: over radio, without sysop until a
+/// one-time code unlocks it. Every check reads the session's `user`, so
+/// this is the one place the difference is made.
+fn effective(mut user: User, via: Via, unlocked: bool) -> User {
+    if via == Via::Radio && !unlocked && user.is_sysop() {
+        user.roles =
+            user.roles.split(',').filter(|r| r.trim() != "sysop").collect::<Vec<_>>().join(",");
+    }
+    user
+}
+
+/// How a session logged in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Via {
+    /// A password, over telnet.
+    Telnet,
+    /// The link layer's callsign alone (AX.25, NET/ROM): sysop commands
+    /// wait for a one-time code.
+    Radio,
+    /// SSH, by password or key, over an encrypted connection.
+    Ssh,
 }
 
 impl<'a> Session<'a> {
-    fn new(cx: &'a Context, user: User) -> Self {
+    fn new(cx: &'a Context, user: User, via: Via) -> Self {
         let area = user.login.to_ascii_lowercase();
-        Self { cx, user, area, area_id: None, last_read: None }
+        let holds_sysop = user.is_sysop();
+        let user = effective(user, via, false);
+        Self {
+            cx,
+            user,
+            area,
+            area_id: None,
+            last_read: None,
+            via,
+            holds_sysop,
+            unlocked: false,
+            wrong_codes: 0,
+        }
     }
 
     async fn store<R: Send + 'static>(
@@ -363,6 +415,12 @@ impl<'a> Session<'a> {
                 write!(hello, ", you have {mine} new message{}", if mine == 1 { "" } else { "s" });
         }
         t.write_text(&format!("{hello}.\n")).await?;
+        if self.via == Via::Radio && self.holds_sysop {
+            t.write_text(
+                "Sysop commands are locked over radio: SYSOP and a one-time code unlock them.\n",
+            )
+            .await?;
+        }
         if self.user.name.is_none() || self.user.home_bbs.is_none() {
             t.write_text("Please register: N <your name>, then NH <your home BBS>.\n").await?;
         }
@@ -405,6 +463,8 @@ impl<'a> Session<'a> {
     async fn refresh_account<T: Terminal>(&mut self, t: &mut T) -> io::Result<Option<Flow>> {
         match crate::auth::current(&self.cx.store, &self.user).await {
             Ok(Some(fresh)) => {
+                self.holds_sysop = fresh.is_sysop();
+                let fresh = effective(fresh, self.via, self.unlocked);
                 let changed = fresh.roles != self.user.roles;
                 self.user = fresh;
                 if changed {
@@ -528,6 +588,12 @@ impl<'a> Session<'a> {
             "USERS" if sysop => self.users(t).await?,
             "SETROLE" if sysop => self.set_role(t, rest).await?,
             "PASSWD" => self.passwd(t, rest).await?,
+            "SYSOP" => {
+                if let Some(flow) = self.unlock(t, rest).await? {
+                    return Ok(flow);
+                }
+            }
+            "TOTP" if sysop && self.via == Via::Ssh => self.totp(t, rest).await?,
             // OP is FBB's name for it.
             "PAGE" | "OP" => self.page(t, rest).await?,
             _ => t.write_text(&format!("Unknown command {cmd}. Type ? for help.\n")).await?,
@@ -569,6 +635,13 @@ impl<'a> Session<'a> {
                  \x20      LF [partner] (forward queue), RF n (read from it),\n\
                  \x20      USERS, SETROLE call roles, PASSWD call\n",
             );
+            if self.via == Via::Ssh {
+                h.push_str(
+                    "       TOTP [NEW | code | OFF code]  one-time codes for SYSOP over radio\n",
+                );
+            }
+        } else if self.holds_sysop && self.via == Via::Radio {
+            h.push_str("SYSOP [code]    unlock sysop commands with a one-time code\n");
         }
         t.write_text(&h).await
     }
@@ -1299,6 +1372,171 @@ impl<'a> Session<'a> {
         t.write_text(&head).await?;
         t.write_raw(ferrite_core::message::body_of(&raw)).await?;
         t.write_text("\n").await
+    }
+
+    /// `SYSOP [code]`: over radio, a one-time code unlocks sysop commands
+    /// for the rest of the session. Too many wrong codes end the session.
+    async fn unlock<T: Terminal>(&mut self, t: &mut T, rest: &str) -> io::Result<Option<Flow>> {
+        if !self.holds_sysop {
+            t.write_text("SYSOP is for sysop accounts.\n").await?;
+            return Ok(None);
+        }
+        if self.via != Via::Radio || self.unlocked {
+            t.write_text("Sysop commands are already yours in this session.\n").await?;
+            return Ok(None);
+        }
+        let code = if rest.is_empty() {
+            t.write_text("One-time code: ").await?;
+            match read(t, self.cx).await? {
+                Ok(l) => l,
+                Err(ended) => return Ok(Some(Flow::End(ended))),
+            }
+        } else {
+            rest.to_string()
+        };
+        let now = jiff::Timestamp::now().as_second();
+        let (login, peer) = (self.user.login.clone(), t.peer());
+        match crate::totp::check(&self.cx.store, self.user.id, &code, now).await {
+            Ok(crate::totp::Checked::Accepted) => {
+                self.unlocked = true;
+                tracing::info!(user = %login, %peer, "mailbox: sysop commands unlocked by one-time code");
+                t.write_text("Sysop commands unlocked for this session.\n").await?;
+                // Take the account with sysop now, so the next prompt shows it.
+                return self.refresh_account(t).await;
+            }
+            Ok(crate::totp::Checked::Refused) => {
+                self.wrong_codes += 1;
+                tracing::warn!(user = %login, %peer, "mailbox: wrong one-time code for SYSOP");
+                if self.wrong_codes >= WRONG_CODES_PER_SESSION {
+                    t.write_text("Too many wrong codes. 73.\n").await?;
+                    return Ok(Some(Flow::End(Ended::LoginFailed)));
+                }
+                t.write_text("That code isn't right.\n").await?;
+            }
+            Ok(crate::totp::Checked::Locked(until)) => {
+                tracing::warn!(user = %login, %peer, until, "mailbox: one-time codes locked for SYSOP");
+                t.write_text(&format!(
+                    "Too many wrong codes: they're refused for this account until {}.\n",
+                    fmt_date(Some(until))
+                ))
+                .await?;
+                return Ok(Some(Flow::End(Ended::LoginFailed)));
+            }
+            Ok(crate::totp::Checked::NotSetUp) => {
+                t.write_text(
+                    "No one-time code is set up for this account. Set one up in the web's \
+                     settings, or with TOTP at the prompt over SSH.\n",
+                )
+                .await?;
+            }
+            Err(_) => {
+                t.write_text("Codes can't be checked just now; try again shortly.\n").await?;
+            }
+        }
+        Ok(None)
+    }
+
+    /// `TOTP [NEW | code | OFF code]`, over SSH only: set up, confirm, or
+    /// remove the one-time codes that unlock sysop commands over radio.
+    async fn totp<T: Terminal>(&self, t: &mut T, rest: &str) -> io::Result<()> {
+        use crate::totp;
+        let id = self.user.id;
+        let now = jiff::Timestamp::now().as_second();
+        let mut words = rest.split_whitespace();
+        let first = words.next().map(str::to_ascii_uppercase);
+        match first.as_deref() {
+            None => {
+                let state = self.read_store(move |s| s.totp(id)).await?;
+                let text = match state
+                    .as_ref()
+                    .and_then(|s| s.confirmed_at.filter(|_| s.secret.is_some()))
+                {
+                    Some(at) => format!(
+                        "One-time codes are set up (since {}). TOTP NEW replaces them; \
+                         TOTP OFF code removes them.\n",
+                        fmt_date(Some(at))
+                    ),
+                    None => "One-time codes aren't set up. TOTP NEW sets them up.\n".to_string(),
+                };
+                t.write_text(&text).await
+            }
+            Some("NEW") => {
+                let Ok(secret) = totp::begin(&self.cx.store, id).await else {
+                    return t
+                        .write_text("Codes can't be set up just now; try again shortly.\n")
+                        .await;
+                };
+                let uri = totp::uri(&secret, &self.user.login, &self.cx.own());
+                let mut out = String::from(
+                    "Scan this with an authenticator app, or type in the key below it.\n\n",
+                );
+                out.push_str(&totp::qr_text(&uri).unwrap_or_default());
+                let _ = write!(
+                    out,
+                    "\nKey: {}\n(time-based, 6 digits, every 30 seconds)\n\
+                     Then type TOTP and the code the app shows, to finish.\n",
+                    totp::grouped(&totp::base32(&secret))
+                );
+                tracing::info!(user = %self.user.login, "mailbox: one-time code setup started");
+                // All at once: a more-prompt part way would split the code.
+                t.suspend_paging(true);
+                let written = t.write_text(&out).await;
+                t.suspend_paging(false);
+                written
+            }
+            Some("OFF") => {
+                let code = words.collect::<Vec<_>>().join("");
+                if code.is_empty() {
+                    return t
+                        .write_text(
+                            "TOTP OFF and a current code. Lost the app? The station's \
+                             operator can remove it: ferrite-bbs user totp remove.\n",
+                        )
+                        .await;
+                }
+                match totp::check(&self.cx.store, id, &code, now).await {
+                    Ok(totp::Checked::Accepted) => {
+                        self.store(move |s| s.transaction(|tx| tx.totp_remove(id))).await?;
+                        tracing::info!(user = %self.user.login, "mailbox: one-time codes removed");
+                        t.write_text("One-time codes removed: sysop commands over radio are off.\n")
+                            .await
+                    }
+                    Ok(totp::Checked::NotSetUp) => {
+                        t.write_text("One-time codes aren't set up.\n").await
+                    }
+                    Ok(totp::Checked::Locked(until)) => {
+                        t.write_text(&format!(
+                            "Too many wrong codes: refused until {}.\n",
+                            fmt_date(Some(until))
+                        ))
+                        .await
+                    }
+                    Ok(totp::Checked::Refused) => t.write_text("That code isn't right.\n").await,
+                    Err(_) => t.write_text("Codes can't be checked just now.\n").await,
+                }
+            }
+            Some(_) => match totp::confirm(&self.cx.store, id, rest, now).await {
+                Ok(totp::Confirmed::Done) => {
+                    tracing::info!(user = %self.user.login, "mailbox: one-time codes set up");
+                    t.write_text(
+                        "One-time codes are set up. Over radio, SYSOP and a code unlock sysop \
+                         commands.\n",
+                    )
+                    .await
+                }
+                Ok(totp::Confirmed::Wrong) => {
+                    t.write_text(
+                        "That code doesn't match. Check the phone's clock, or TOTP NEW to start \
+                         again.\n",
+                    )
+                    .await
+                }
+                Ok(totp::Confirmed::NothingPending) => {
+                    t.write_text("Nothing to confirm: TOTP NEW first.\n").await
+                }
+                Err(_) => t.write_text("Codes can't be set up just now.\n").await,
+            },
+        }
     }
 
     async fn users<T: Terminal>(&self, t: &mut T) -> io::Result<()> {

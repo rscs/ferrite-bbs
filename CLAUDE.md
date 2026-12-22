@@ -14,7 +14,7 @@ Cargo workspace; crates live in `crates/`:
 | `config` | `ferrite-config` | TOML schema, strict parsing with file:line:column errors, secrets file. |
 | `store` | `ferrite-store` | SQLite schema and migrations. Messages are stored byte for byte; per-area UIDs, holds, and kills; read marks; BID history; White Pages. Synchronous API, and an async handle with bounded admission (`read` jobs are skipped once abandoned; `call` jobs always finish). |
 | `routing` | `ferrite-routing` | Routing engine (classify, then per-class rule sections; aliases; partner queues; forward sets; trace), `routes.toml` schema, JNOS `rewrite`/`alias`/`forward.bbs` translator. |
-| `mailbox` | `ferrite-mailbox` | BBS session (login, MBL/JNOS-style commands, sysop commands, gateways, `CONV` chat) over a transport-neutral `Terminal`; `deliver::post`, the one path for posting (route, file, forward queue, BID). |
+| `mailbox` | `ferrite-mailbox` | BBS session (login, MBL/JNOS-style commands, sysop commands, gateways, `CONV` chat) over a transport-neutral `Terminal`; over radio, sysop commands wait for `SYSOP` and a one-time code (`totp.rs`, RFC 6238); `deliver::post`, the one path for posting (route, file, forward queue, BID). |
 | `telnet` | `ferrite-telnet` | RFC 854 transport implementing `Terminal`. |
 | `ssh` | `ferrite-ssh` | SSH server (russh with ring): the mailbox by BBS password or Ed25519 key (`user key add`), pty line editing; host key made on first start. |
 | `smtp` | `ferrite-smtp` | SMTP server (local delivery, `%` source routes, relay list, per-RCPT routing) and the client that drains the `SMTP` forward queue (MX via hickory-resolver, or a smarthost). A message's recipients are stored all or nothing (`deliver::post_all`). |
@@ -25,13 +25,13 @@ Cargo workspace; crates live in `crates/`:
 | `irc` | `ferrite-irc` | IRC server for the hub: `#9090` is convers channel 9090; BBS logins by SASL PLAIN or `PASS`; IRCv3 `sasl`, `server-time`, `echo-message`, `multi-prefix`. |
 | `pop3` | `ferrite-pop3` | POP3 for a user's personal mailbox; deletions kill in the BBS. STLS and port 995; one session per mailbox. Passwords in the clear (SMTP, POP3, IMAP, NNTP) follow `mailbox::auth::password_allowed`: always without `[tls]`, otherwise only with the service's `plaintext_auth`. |
 | `aprs` | `ferrite-aprs` | APRS-IS client: login with filter, position (with ambiguity) and status beacons, rotated packet log, reconnect backoff. |
-| `web` | `ferrite-web` | axum web UI: login (BBS accounts, cookie sessions), areas (filter, pages, mark read), search, read (reply, kill, prev/next), send, settings (registration, password, SSH keys), sysop hold queue, users and roles, forward queue, `/health`, Atom feeds (`/feed/{area}`, Basic auth too); HTTPS. |
+| `web` | `ferrite-web` | axum web UI: login (BBS accounts, cookie sessions), areas (filter, pages, mark read), search, read (reply, kill, prev/next), send, settings (registration, password, SSH keys, one-time codes over HTTPS), sysop hold queue, users and roles, forward queue, `/health`, Atom feeds (`/feed/{area}`, Basic auth too); HTTPS. |
 | `ax25` | `ferrite-ax25` | AX.25 frames (address, control, PID, FCS) and the sans-IO connected-mode link (window, T1/N2, REJ, RNR). |
 | `axip` | `ferrite-axip` | AXIP (raw IP protocol 93) and AXUDP transports, plus the `axip-bridge` binary. |
 | `netrom` | `ferrite-netrom` | Sans-IO NET/ROM: NODES encode/decode, node table (quality, min quality, obsolescence, split horizon), L4 circuits. |
 | `fwd` | `ferrite-fwd` | BBS forwarding over any `Terminal`: SID, MBL/RLI ASCII and FBB B1 compressed (`fbb.rs`, on binary-clean NET/ROM circuits only) both directions, R: lines, BID/loop/age checks. |
 | `import` | `ferrite-import` | JNOS importer (areas, history, users.dat, WP) with a byte-for-byte check of every area file. |
-| `daemon` | `ferrite-daemon` | Binary `ferrite-bbs`: `run`, `check-config` (and `--database`), `status`, `ready`, `import-jnos`, `translate-jnos`, `convert-jnos-config`, `route simulate`, `user` (and `user key`), `forward kick`, `forward requeue` (by delivery: `--to`, `--all`), `forward unresolved`, `storage` (visible vs retained; purge), `nodes broadcast`, `reload` (also SIGHUP; `reload.rs` says what's live); the telnet listener; logging; admin socket or pipe; listener registry. |
+| `daemon` | `ferrite-daemon` | Binary `ferrite-bbs`: `run`, `check-config` (and `--database`), `status`, `ready`, `import-jnos`, `translate-jnos`, `convert-jnos-config`, `route simulate`, `user` (and `user key`, `user totp`), `forward kick`, `forward requeue` (by delivery: `--to`, `--all`), `forward unresolved`, `storage` (visible vs retained; purge), `nodes broadcast`, `reload` (also SIGHUP; `reload.rs` says what's live); the telnet listener; logging; admin socket or pipe; listener registry. |
 
 Layers, each depending only on the ones above it:
 1. `core`, `store`, `tls`, `ax25`

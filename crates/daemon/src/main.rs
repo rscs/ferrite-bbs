@@ -165,6 +165,19 @@ enum UserCommand {
         #[command(subcommand)]
         command: KeyCommand,
     },
+    /// One-time codes, which unlock sysop commands over radio. They're set
+    /// up on the web or with TOTP at the BBS prompt over SSH.
+    Totp {
+        #[command(subcommand)]
+        command: TotpCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TotpCommand {
+    /// Remove an account's codes (a lost phone): sysop commands over radio
+    /// are off until it sets up new ones.
+    Remove { call: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -730,6 +743,9 @@ fn user(
             KeyCommand::List { call } => user_cmd::key_list(&db, &call)?,
             KeyCommand::Remove { call, key } => user_cmd::key_remove(&db, &call, &key)?,
         },
+        UserCommand::Totp { command: TotpCommand::Remove { call } } => {
+            user_cmd::totp_remove(&db, &call)?
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

@@ -20,6 +20,11 @@ thiserror = "2.0.21"
 ssh-key = { version = "0.7.1", default-features = false, features = ["std", "sha2"] }
 tracing = "0.1.45"
 jiff = "1.1.1"
+# One-time codes: HMAC-SHA1 (ring, as TLS and SSH use), random secrets, and
+# the setup QR code (no default features: no image crates).
+ring = "0.17"
+getrandom = "0.4.4"
+qrcode = { version = "0.15.0", default-features = false }
 
 [dev-dependencies]
 ferrite-config.workspace = true

@@ -109,6 +109,21 @@ pub fn key_list(db: &Path, call: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Removes an account's one-time codes, pending setup included.
+pub fn totp_remove(db: &Path, call: &str) -> anyhow::Result<()> {
+    let login = login(call)?;
+    let mut store = Store::open(db)?;
+    let Some(user) = store.user_by_login(&login)? else { bail!("no such user {login}") };
+    if store.transaction(|tx| tx.totp_remove(user.id))? {
+        println!(
+            "one-time codes removed for {login}: sysop commands over radio are off until new ones are set up"
+        );
+    } else {
+        println!("{login} has no one-time codes");
+    }
+    Ok(())
+}
+
 /// `key` is a fingerprint (`SHA256:...`) or the public key itself.
 pub fn key_remove(db: &Path, call: &str, key: &str) -> anyhow::Result<()> {
     let login = login(call)?;
@@ -133,13 +148,15 @@ pub fn key_remove(db: &Path, call: &str, key: &str) -> anyhow::Result<()> {
 /// mistyped path is an error, not a new empty station (F104).
 pub fn list(db: &Path) -> anyhow::Result<()> {
     let store = Store::open_existing(db)?;
-    println!("{:<10} {:<24} {:<9} name / home BBS", "login", "roles", "password");
+    let codes = store.totp_users()?;
+    println!("{:<10} {:<24} {:<9} {:<5} name / home BBS", "login", "roles", "password", "codes");
     for u in store.users()? {
         println!(
-            "{:<10} {:<24} {:<9} {} {}",
+            "{:<10} {:<24} {:<9} {:<5} {} {}",
             u.login,
             u.roles,
             if u.password_hash.is_some() { "set" } else { "-" },
+            if codes.contains(&u.id) { "set" } else { "-" },
             u.name.as_deref().unwrap_or("-"),
             u.home_bbs.as_deref().unwrap_or("")
         );

@@ -120,6 +120,9 @@ impl Web {
             .route("/settings/password", post(account::password))
             .route("/settings/keys/add", post(account::key_add))
             .route("/settings/keys/remove", post(account::key_remove))
+            .route("/settings/totp/new", post(account::totp_new))
+            .route("/settings/totp/confirm", post(account::totp_confirm))
+            .route("/settings/totp/remove", post(account::totp_remove))
             .route("/sysop/users", get(sysop::users).post(sysop::set_roles))
             .route("/sysop/queue", get(sysop::queue))
             .route("/sysop/queue/{id}", get(sysop::queued))
@@ -146,7 +149,9 @@ impl Web {
         let places = self.connections.clone();
         axum::serve(
             PlainListener { inner: listener, places },
-            self.router().into_make_service_with_connect_info::<Peer>(),
+            self.router()
+                .layer(axum::Extension(Https(false)))
+                .into_make_service_with_connect_info::<Peer>(),
         )
         .with_graceful_shutdown(stop)
         .await
@@ -286,7 +291,9 @@ impl Web {
         };
         let serving = axum::serve(
             TlsListener { rx, local },
-            self.router().into_make_service_with_connect_info::<Peer>(),
+            self.router()
+                .layer(axum::Extension(Https(true)))
+                .into_make_service_with_connect_info::<Peer>(),
         )
         .with_graceful_shutdown(stop);
         tokio::select! {
@@ -295,6 +302,11 @@ impl Web {
         }
     }
 }
+
+/// Whether a request came in over HTTPS: set by the listener it arrived on.
+/// One-time code secrets are shown only over HTTPS.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Https(pub bool);
 
 /// The client's address, for the access check, from either listener.
 #[derive(Debug, Clone, Copy)]

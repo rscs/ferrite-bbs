@@ -238,4 +238,22 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE forward_queue ADD COLUMN eligible_at INTEGER;
     UPDATE forward_queue SET eligible_at = updated_at WHERE state <> 'held';
     "#,
+    // 13: one-time codes (TOTP, RFC 6238) that let a sysop who connected by
+    // callsign alone use sysop commands. The secret has to be kept as it is:
+    // the codes are made from it.
+    r#"
+    CREATE TABLE totp (
+        user_id      INTEGER PRIMARY KEY REFERENCES users (id),
+        -- In use; NULL while only a setup is pending.
+        secret       BLOB,
+        confirmed_at INTEGER,
+        -- A setup waiting for its first code.
+        pending      BLOB,
+        -- The last time step accepted, so each code works once.
+        last_step    INTEGER NOT NULL DEFAULT 0,
+        -- Wrong codes in a row, and the lockout they led to.
+        failures     INTEGER NOT NULL DEFAULT 0,
+        locked_until INTEGER
+    );
+    "#,
 ];

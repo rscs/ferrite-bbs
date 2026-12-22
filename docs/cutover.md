@@ -434,6 +434,17 @@ against JNOS on the air.
      `forward kick Q2XYZ`. The journal should show the call going out over
      NET/ROM, and Q2XYZ's sysop should confirm exactly one copy arrived,
      with Q1ABC in its trail once.
+7. **Sysop access over radio.** Once the node takes AX.25 and NET/ROM
+   connects, anyone can send any callsign, so a login over radio is the
+   callsign alone. That's fine for reading mail, but not for sysop commands
+   (`PASSWD call`, `SETROLE`), which reach every other service. A sysop who
+   connects over radio gets an ordinary session; `SYSOP` and a one-time
+   code from an authenticator app unlock sysop commands for that session.
+   Set the code up beforehand, on the web's settings page over HTTPS or
+   with `TOTP NEW` at the BBS prompt over SSH. Each code works once. Three
+   wrong ones end the session, and five in a row lock codes out for 15
+   minutes. The server's clock must be right (chrony). A lost phone:
+   `ferrite-bbs user totp remove Q1ABC`. `user list` shows who has codes.
 
 **Rollback (Stage B).**
 1. `sudo systemctl stop ferrite-bbs`.

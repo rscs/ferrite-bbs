@@ -701,3 +701,134 @@ async fn mm_onto_a_copy_held_differently_is_refused() {
     assert!(out.contains(&format!("Message {uid} not moved: review already has it")), "{out}");
     assert!(out.contains("Twice filed"), "still listed in tech: {out}");
 }
+
+/// A session that logged in as `identity`, with `lines` typed.
+async fn session_as(cx: &Context, identity: Identity, lines: &[&str]) -> (Ended, String) {
+    let mut t = Script::new(lines);
+    let ended = run(&mut t, cx, identity).await.unwrap();
+    (ended, t.output)
+}
+
+fn radio(call: &str) -> Identity {
+    Identity::Callsign(call.parse().unwrap())
+}
+
+async fn ssh(store: &StoreHandle, login: &'static str) -> Identity {
+    Identity::Account(store.call(move |s| s.user_by_login(login)).await.unwrap().unwrap().unwrap())
+}
+
+/// The current time step, after waiting out the end of one that has less
+/// than five seconds left, so a test's codes stay within the window.
+async fn fresh_step() -> i64 {
+    use ferrite_mailbox::totp::{STEP, step_at};
+    let now = jiff::Timestamp::now().as_second();
+    if now.rem_euclid(STEP) > STEP - 5 {
+        tokio::time::sleep(std::time::Duration::from_secs(
+            (STEP - now.rem_euclid(STEP) + 1) as u64,
+        ))
+        .await;
+    }
+    step_at(jiff::Timestamp::now().as_second())
+}
+
+/// The code for `step` from Q1ABC's secret in use, or its pending one.
+async fn code(store: &StoreHandle, step: i64, pending: bool) -> String {
+    let t = store
+        .call(|s| {
+            let id = s.user_by_login("Q1ABC")?.unwrap().id;
+            s.totp(id)
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let secret = if pending { t.pending } else { t.secret }.unwrap();
+    format!("{:06}", ferrite_mailbox::totp::hotp(&secret, step as u64))
+}
+
+/// Over radio, a sysop's callsign gets an ordinary session; a one-time code
+/// set up over SSH unlocks sysop commands, once per code. Telnet (by
+/// password) is as before, and TOTP is offered only over SSH.
+#[tokio::test]
+async fn sysop_over_radio_needs_a_one_time_code() {
+    let (cx, store) = context(vec![]);
+    let (_, out) = session_as(&cx, radio("Q1ABC-3"), &["USERS", "?", "SYSOP 123456", "B"]).await;
+    assert!(out.contains("Sysop commands are locked over radio"), "{out}");
+    assert!(out.contains("Unknown command USERS"), "{out}");
+    assert!(out.contains("SYSOP [code]") && !out.contains("Sysop: LH"), "help: {out}");
+    assert!(out.contains("No one-time code is set up"), "{out}");
+    // By password over telnet, nothing changes; TOTP isn't offered there.
+    let (_, out) = session(&cx, &["q1abc", "sysop-pw", "USERS", "TOTP NEW", "B"]).await;
+    assert!(out.contains("Q3DEF") && out.contains("Unknown command TOTP"), "{out}");
+
+    // Set up over SSH: the key and QR code, then a code to confirm.
+    let s = fresh_step().await;
+    let (_, out) =
+        session_as(&cx, ssh(&store, "Q1ABC").await, &["?", "TOTP", "TOTP NEW", "B"]).await;
+    assert!(out.contains("TOTP [NEW | code | OFF code]"), "help: {out}");
+    assert!(
+        out.contains("aren't set up") && out.contains("Key: ") && out.contains('\u{2588}'),
+        "{out}"
+    );
+    let wrong =
+        format!("{:06}", (code(&store, s - 1, true).await.parse::<u32>().unwrap() + 1) % 1_000_000);
+    let confirm = format!("TOTP {}", code(&store, s - 1, true).await);
+    let (_, out) = session_as(
+        &cx,
+        ssh(&store, "Q1ABC").await,
+        &[&format!("TOTP {wrong}"), &confirm, "TOTP", "B"],
+    )
+    .await;
+    assert!(out.contains("doesn't match") && out.contains("are set up (since"), "{out}");
+
+    // Over radio: the code unlocks, once.
+    let now = code(&store, s, false).await;
+    let (_, out) = session_as(&cx, radio("Q1ABC"), &["SYSOP", &now, "USERS", "SYSOP", "B"]).await;
+    assert!(out.contains("One-time code: ") && out.contains("unlocked for this session"), "{out}");
+    assert!(out.contains("Q3DEF") && out.contains("already yours"), "{out}");
+    let (ended, out) = session_as(
+        &cx,
+        radio("Q1ABC"),
+        &[&format!("SYSOP {now}"), &format!("SYSOP {now}"), &format!("SYSOP {wrong}"), "USERS"],
+    )
+    .await;
+    assert_eq!(ended, Ended::LoginFailed, "three wrong codes end it: {out}");
+    assert_eq!(out.matches("That code isn't right.").count(), 2, "a used code is wrong: {out}");
+    assert!(out.contains("Too many wrong codes. 73."), "{out}");
+
+    // Not for anyone else, and removed with a current code.
+    let (_, out) = session_as(&cx, radio("Q3DEF"), &["SYSOP 123456", "B"]).await;
+    assert!(
+        out.contains("SYSOP is for sysop accounts.") && !out.contains("locked over radio"),
+        "{out}"
+    );
+    let off = format!("TOTP OFF {}", code(&store, s + 1, false).await);
+    let (_, out) = session_as(&cx, ssh(&store, "Q1ABC").await, &["TOTP OFF", &off, "B"]).await;
+    assert!(out.contains("ferrite-bbs user totp remove") && out.contains("codes removed"), "{out}");
+    let (_, out) = session_as(&cx, radio("Q1ABC"), &["SYSOP 123456", "B"]).await;
+    assert!(out.contains("No one-time code is set up"), "{out}");
+}
+
+/// Wrong codes across sessions lead to a lockout, which ends the session
+/// that hits it; even the right code is refused until it passes.
+#[tokio::test]
+async fn wrong_codes_lock_sysop_out_for_a_while() {
+    let (cx, store) = context(vec![]);
+    let s = fresh_step().await;
+    session_as(&cx, ssh(&store, "Q1ABC").await, &["TOTP NEW", "B"]).await;
+    let confirm = format!("TOTP {}", code(&store, s - 1, true).await);
+    session_as(&cx, ssh(&store, "Q1ABC").await, &[&confirm, "B"]).await;
+    let right = code(&store, s, false).await;
+    let wrong = format!("{:06}", (right.parse::<u32>().unwrap() + 1) % 1_000_000);
+    let attempt = format!("SYSOP {wrong}");
+    // Two sessions of two wrong codes each, then the fifth locks.
+    for _ in 0..2 {
+        session_as(&cx, radio("Q1ABC"), &[&attempt, &attempt, "B"]).await;
+    }
+    let (ended, out) = session_as(&cx, radio("Q1ABC"), &[&attempt, "B"]).await;
+    assert_eq!(ended, Ended::LoginFailed);
+    assert!(out.contains("refused for this account until"), "{out}");
+    let (_, out) =
+        session_as(&cx, radio("Q1ABC"), &[&format!("SYSOP {right}"), "USERS", "B"]).await;
+    assert!(out.contains("refused for this account until") && !out.contains("Q3DEF"), "{out}");
+}
