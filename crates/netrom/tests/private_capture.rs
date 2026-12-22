@@ -199,12 +199,38 @@ fn ferrite_receives_the_reordered_link_without_rej_storms() {
             }
         }
     };
-    for (t, f) in frames.iter().filter(|(_, f)| f.source == them && f.dest == us) {
+    // The neighbor's frames go to ferrite. The local station's own choices
+    // to bring the link up or take it down (a JNOS idle timer, a call it
+    // made) are made the same way at the same moment, so a capture spanning
+    // several link sessions replays as it happened. Its other frames are its
+    // answers, which ferrite makes for itself.
+    let (mut calls, mut hangups) = (0, 0);
+    for (t, f) in frames.iter() {
+        let from_them = f.source == them && f.dest == us;
+        let from_us = f.source == us && f.dest == them;
+        if !from_them && !from_us {
+            continue;
+        }
         while let Some(d) = link.next_deadline().filter(|d| *d <= at(*t)) {
             count(link.tick(d), &mut delivered);
         }
-        count(link.receive(f, at(*t)), &mut delivered);
+        if from_them {
+            count(link.receive(f, at(*t)), &mut delivered);
+        } else if let Control::U { kind, .. } = f.control {
+            match kind {
+                Unnumbered::Sabm => {
+                    calls += 1;
+                    count(link.connect(at(*t)), &mut delivered);
+                }
+                Unnumbered::Disc => {
+                    hangups += 1;
+                    count(link.disconnect(at(*t)), &mut delivered);
+                }
+                _ => {}
+            }
+        }
     }
+    eprintln!("the local station called {calls} times and disconnected {hangups} times");
 
     // Every NET/ROM packet the neighbor sent got through, and none twice at
     // the link layer.
@@ -220,9 +246,16 @@ fn ferrite_receives_the_reordered_link_without_rej_storms() {
     // a new N(S) is NET/ROM resending, which the link must deliver.)
     let mut last: [Option<Vec<u8>>; 8] = Default::default();
     let mut new = 0;
-    for (_, f) in frames.iter().filter(|(_, f)| f.source == them && f.dest == us) {
+    for (_, f) in frames
+        .iter()
+        .filter(|(_, f)| (f.source == them && f.dest == us) || (f.source == us && f.dest == them))
+    {
+        // A new link session, whichever side set it up, starts N(S) again.
         if matches!(f.control, Control::U { kind: Unnumbered::Sabm, .. }) {
             last = Default::default();
+        }
+        if f.source != them {
+            continue;
         }
         if let Control::I { ns, .. } = f.control
             && last[usize::from(ns)].as_ref() != Some(&f.info)

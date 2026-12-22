@@ -519,16 +519,19 @@ impl Forwarder {
         let mut answers = Vec::new();
         let mut batch_bids: HashSet<String> = HashSet::new();
         for p in &props {
+            // Declining comes first: a message already here is refused every
+            // time it's offered, repeats included. Only one that would be taken
+            // is deferred when the batch offers it again: take the first, ask
+            // for the other later. JNOS answers the same (`+=` for a new one
+            // offered twice, `--` for one it has), as the live link showed.
             let a = if p.mode != 'A' {
                 Answer::Reject
-            } else if !batch_bids.insert(p.bid.to_ascii_uppercase()) {
-                // The same BID twice in one batch: take the first, ask for the
-                // other later (JNOS does the same).
-                Answer::Defer
             } else if let Some(why) = self.decline(&p.as_proposal(), partner).await? {
                 tracing::debug!(%partner, bid = %p.bid, %why, "forwarding: declining");
                 summary.declined_by_us += 1;
                 Answer::Reject
+            } else if !batch_bids.insert(p.bid.to_ascii_uppercase()) {
+                Answer::Defer
             } else {
                 Answer::Accept
             };

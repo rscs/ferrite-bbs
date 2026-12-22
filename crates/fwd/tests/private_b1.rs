@@ -218,13 +218,15 @@ async fn ferrite_answers_a_real_b1_partner_as_jnos_did() {
         messages += caller_msgs.len();
     }
 
-    // Every message JNOS accepted is filed here with its text intact.
+    // Every message JNOS accepted is stored here with its text intact: in an
+    // area, or (White Pages updates, which are read rather than filed) in no
+    // area at all, so every stored message counts, not just filed ones.
     let stored: Vec<Vec<u8>> = fwd
         .store
         .call(|s| -> ferrite_store::Result<Vec<Vec<u8>>> {
             let mut out = Vec::new();
-            for c in s.corpus()? {
-                out.extend(s.message_raw(c.id)?);
+            for id in 1..s.sent_next_uid()? {
+                out.extend(s.message_raw(id)?);
             }
             Ok(out)
         })

@@ -104,7 +104,9 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
   `FERRITE_PRIVATE_FBB_BLOCKS`) are `#[ignore]`d: run them on purpose with
   `-- --ignored`, and they fail if their input is missing. The 9.5-hour
   capture behind the B1 and LZHUF verification is gone (replaced
-  2026-12-21); its nine compressed messages survive in the blocks directory.
+  2026-12-21); its nine compressed messages survive in the blocks directory,
+  with 8 more from the 2026-12-22 capture (12 hours, six link sessions),
+  which the capture tests now run on.
 - **M4 (telnet BBS and accounts): done.** `ftpusers` accounts import with
   Argon2id passwords and roles. `ferrite-bbs user add|passwd|roles|list`
   bootstraps accounts. The mailbox runs over telnet, with access control by

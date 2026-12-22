@@ -244,6 +244,26 @@ async fn a_corrupt_block_ends_the_session_without_storing() {
     assert_eq!(b.store.call(|s| s.count(Table::Messages)).await.unwrap().unwrap(), 0);
 }
 
+/// One BID offered twice in a batch: a new one is taken once and the repeat
+/// deferred (`+=`); offered twice again once it's here, both are refused
+/// (`--`), not one refused and one deferred. JNOS answered both ways on the
+/// live link.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bid_offered_twice_is_deferred_only_while_new() {
+    use ferrite_fwd::fbb;
+    let b = station("Q2XYZ", "Q1ABC");
+    let offer = "FA B Q1ABC WW TECH 78_Q1ABC 20\rFA B Q1ABC WW TECH 78_Q1ABC 20\rF>\r";
+    let mut input = offer.as_bytes().to_vec();
+    input.extend(fbb::encode_message("Twice", b"R:x\r\n\r\nOffered twice.\r\n"));
+    input.extend(offer.as_bytes());
+    input.extend(b"FQ\r");
+    let mut t = support::Script::new(&input);
+    let summary = b.answer(&mut t, "Q1ABC", &Sid::parse("[JNOS-2.0-B1FHIM$]").unwrap()).await;
+    let fs: Vec<String> = lines(&t.written).into_iter().filter(|l| l.starts_with("FS ")).collect();
+    assert_eq!(fs, ["FS +=", "FS --"], "{summary:?}");
+    assert_eq!(b.store.call(|s| s.count(Table::Messages)).await.unwrap().unwrap(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn review_b1_abort_after_accept() {
     let a = station("Q1ABC", "Q2XYZ");
