@@ -350,6 +350,11 @@ fn check_config(config_path: PathBuf, database: bool) -> anyhow::Result<ExitCode
                 println!("  isolated  yes: nothing goes out");
             }
             println!("  data dir  {}", loaded.config.paths.data_dir.display());
+            let c = &loaded.config;
+            if !c.nntp.listen.is_empty() || !c.nntp.listen_tls.is_empty() {
+                // NNTP has no limit of its own: it takes SMTP's (A35.3).
+                println!("  articles  NNTP POST up to {} bytes ([smtp] max_size)", c.smtp.max_size);
+            }
             println!("  admin     {}", loaded.admin_socket().display());
             let routes = &loaded.config.paths.routes_file;
             if !routes.exists() {

@@ -101,3 +101,73 @@ fn a_stopped_worker_is_listed_and_not_ready() {
     let back: ferrite_daemon::registry::StatusReport = serde_json::from_value(old).unwrap();
     assert!(back.stopped_workers.is_empty());
 }
+
+/// The reloader over a temporary telnet config, with an in-memory permit
+/// list: what a reload reports, and what it changed.
+fn reload_telnet(
+    start: (u16, &str),
+    next: (u16, &str),
+) -> (String, ferrite_daemon::registry::StatusReport, ferrite_core::Live<Vec<ferrite_config::Cidr>>)
+{
+    use ferrite_core::Live;
+    use ferrite_daemon::reload::{ForwardSettings, PermitOf, Reloader};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("station.toml");
+    let write = |(port, permit): (u16, &str)| {
+        std::fs::write(
+            &path,
+            format!(
+                "[station]\ncallsign = 'Q1ABC'\nisolated = true\n[paths]\ndata_dir = '.'\n\
+                 [telnet]\nlisten = ['127.0.0.1:{port}']\npermit = ['{permit}']\n"
+            ),
+        )
+        .unwrap();
+    };
+    write(start);
+    let loaded = ferrite_config::load(&path).unwrap();
+    let c = loaded.config;
+    let r = Arc::new(Registry::new("review".into(), &c));
+    let routes = Default::default();
+    let settings = ForwardSettings::initial(&c, &loaded.secrets, &routes);
+    let of: PermitOf = |c| c.telnet.permit.clone();
+    let live = Live::new(of(&c).unwrap());
+    let reload = Reloader::new(
+        path.clone(),
+        c.clone(),
+        loaded.secrets,
+        Live::new(routes),
+        Live::new(c.mailbox),
+        Live::new(None),
+        Live::new(settings),
+        Live::new(c.expire),
+        vec![(live.clone(), of)],
+        r.clone(),
+    );
+    write(next);
+    let message = reload.reload().unwrap();
+    (message, r.status(), live)
+}
+
+/// A35.1: one edit that moves a port and changes its access list. The list
+/// applies at once on the old port, and the reply says so as well as the
+/// restart; port-only and permit-only edits report as before. (The mixed
+/// case is the review's test.)
+#[test]
+fn a_mixed_listener_edit_reports_both_effects() {
+    let (message, status, live) = reload_telnet((2300, "127.0.0.0/8"), (2323, "192.0.2.0/24"));
+    assert_eq!(status.pending_restart, ["[telnet]"]);
+    assert_eq!(status.config["telnet"]["listen"][0], "127.0.0.1:2300");
+    assert_eq!(status.proposed.unwrap()["telnet"]["listen"][0], "127.0.0.1:2323");
+    assert!(!ferrite_config::permits(&live.get(), "127.0.0.1".parse().unwrap()));
+    assert!(message.contains("needs a restart: [telnet]"), "{message}");
+    assert!(message.contains("applied [telnet] permit"), "{message}");
+
+    let (message, _, _) = reload_telnet((2300, "127.0.0.0/8"), (2323, "127.0.0.0/8"));
+    assert!(message.contains("needs a restart: [telnet]"), "{message}");
+    assert!(!message.contains("permit"), "port only: {message}");
+
+    let (message, status, _) = reload_telnet((2300, "127.0.0.0/8"), (2300, "192.0.2.0/24"));
+    assert!(message.contains("applied [telnet] permit"), "{message}");
+    assert!(!message.contains("restart"), "permit only: {message}");
+    assert!(status.pending_restart.is_empty());
+}

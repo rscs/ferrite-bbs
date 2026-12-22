@@ -174,9 +174,17 @@ pub struct Listener {
     pub permit: Option<Vec<Cidr>>,
     /// IMAP, NNTP, and IRC: accept passwords without TLS even when [tls] is
     /// set (without [tls] they're accepted anyway). For clients that can't do
-    /// TLS, on a trusted network.
-    #[serde(default)]
-    pub plaintext_auth: bool,
+    /// TLS, on a trusted network. Optional so that setting it where nothing
+    /// reads it ([web], [finger]) can be warned about (A35.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plaintext_auth: Option<bool>,
+}
+
+impl Listener {
+    /// `plaintext_auth`, false when it isn't set.
+    pub fn plaintext_auth(&self) -> bool {
+        self.plaintext_auth.unwrap_or(false)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1099,6 +1107,16 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
     }
 
     let mut warnings = Vec::new();
+    // Settings their section accepts but its service never reads (A35.2):
+    // said, whatever their value, rather than silently ignored.
+    for (name, section, why) in [
+        ("web", &config.web, "the web takes passwords on its login page; use [tls] for HTTPS"),
+        ("finger", &config.finger, "finger has no logins"),
+    ] {
+        if let Some(v) = section.plaintext_auth {
+            warnings.push(format!("[{name}] plaintext_auth = {v} does nothing: {why}"));
+        }
+    }
     let secrets = match &config.paths.secrets_file {
         None => Secrets::default(),
         Some(sp) => {
@@ -1193,6 +1211,37 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = write(dir.path(), "ferrite.toml", text);
         load(&p).unwrap_err()
+    }
+
+    /// A35.2: `plaintext_auth` where nothing reads it is warned about,
+    /// whether true or false; where it's read, it isn't; left out, it's
+    /// false.
+    #[test]
+    fn plaintext_auth_where_it_does_nothing_is_warned() {
+        let dir = tempfile::tempdir().unwrap();
+        for section in ["web", "finger"] {
+            for v in [true, false] {
+                let text =
+                    format!("[station]\ncallsign = 'Q1ABC'\n[{section}]\nplaintext_auth = {v}\n");
+                let loaded = load(&write(dir.path(), "ferrite.toml", &text)).unwrap();
+                assert_eq!(loaded.warnings.len(), 1, "{section} {v}: {:?}", loaded.warnings);
+                assert!(
+                    loaded.warnings[0]
+                        .contains(&format!("[{section}] plaintext_auth = {v} does nothing")),
+                    "{:?}",
+                    loaded.warnings
+                );
+            }
+        }
+        for section in ["imap", "nntp", "irc"] {
+            let text =
+                format!("[station]\ncallsign = 'Q1ABC'\n[{section}]\nplaintext_auth = true\n");
+            let loaded = load(&write(dir.path(), "ferrite.toml", &text)).unwrap();
+            assert!(loaded.warnings.is_empty(), "{section}: {:?}", loaded.warnings);
+        }
+        let loaded =
+            load(&write(dir.path(), "ferrite.toml", "[station]\ncallsign = 'Q1ABC'\n")).unwrap();
+        assert!(!loaded.config.imap.plaintext_auth() && !loaded.config.irc.plaintext_auth());
     }
 
     #[test]

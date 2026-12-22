@@ -239,15 +239,16 @@ fn diff(
         if LIVE.contains(&k.as_str()) {
             applied.push(name);
         } else if LISTENERS.contains(&k.as_str()) {
+            if x.and_then(|v| v.get("permit")) != y.and_then(|v| v.get("permit")) {
+                applied.push(format!("{name} permit"));
+            }
             let (mut x, mut y) = (x.cloned(), y.cloned());
             for v in [&mut x, &mut y].into_iter().flatten() {
                 if let Some(o) = v.as_object_mut() {
                     o.remove("permit");
                 }
             }
-            if x == y {
-                applied.push(format!("{name} permit"));
-            } else {
+            if x != y {
                 restart.push(name);
             }
         } else {

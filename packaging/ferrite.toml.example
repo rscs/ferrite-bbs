@@ -74,7 +74,7 @@ guest_login = true
 # listen_tls = ["0.0.0.0:465"]   # TLS from the first byte
 # plaintext_auth = false
 # relay = ["44.0.0.0/9", "44.128.0.0/10"]
-# max_size = 2097152
+# max_size = 2097152   # also the largest NNTP POST
 # Mail out: routing rules that deliver to "!smtp" queue internet mail, sent by
 # MX lookup, or through a smarthost if set.
 # smarthost = "mail.example.org:25"
@@ -125,7 +125,8 @@ guest_login = true
 # NNTP for newsreaders: the public areas as newsgroups. Log in with a BBS
 # account; posting files a bulletin (add a Distribution header, e.g. "ww", for
 # TECH@WW). With [tls], logins wait for STARTTLS on `listen` (unless
-# plaintext_auth = true).
+# plaintext_auth = true). A posted article may be up to [smtp] max_size
+# bytes; check-config shows the limit in effect.
 # listen = ["0.0.0.0:119"]
 # listen_tls = ["0.0.0.0:563"]
 # plaintext_auth = false
