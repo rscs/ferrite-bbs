@@ -157,3 +157,6 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
 - Slack notifications for new NTS traffic and personal mail. Each user chooses which
   mailboxes and areas notify them. Webhook URL in the secrets file.
 - NTS traffic desk: outstanding traffic by ZIP and age, and marking it handled.
+- Telnet character mode (server echo and line editing), so backspace shows right in
+  any client. Only after login, for sessions that aren't forwarding partners: test
+  it against a JNOS forward session first.
