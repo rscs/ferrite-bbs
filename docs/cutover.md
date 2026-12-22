@@ -537,3 +537,23 @@ sudo -u ferrite sqlite3 /var/lib/ferrite-bbs/ferrite.db \
 
 Keep copies off the host, along with `/etc/ferrite-bbs/`. The secrets file is
 in there, so store it accordingly.
+
+**Disk use.** Expiry and kills hide messages, but they stay in the database
+(and in every backup) until purged, so the file grows with everything that
+ever arrived, not with what's visible. `ferrite-bbs storage` shows both,
+visible against retained, with bytes. To reclaim the space:
+
+```sh
+sudo -u ferrite ferrite-bbs storage --purge-older-than 90           # says what would go
+sudo -u ferrite ferrite-bbs storage --purge-older-than 90 --apply   # keeps a copy, then purges
+```
+
+A purge takes only messages killed everywhere more than that long ago that
+nothing needs. A message still filed anywhere or held is kept. So is one in
+its sender's Sent view, and one with a delivery waiting, in flight, or
+unconfirmed. BIDs are remembered, so a purged bulletin offered again is
+still refused, and message numbers never go back. `[expire]
+purge_after_days` does the same every day; it's off (0) unless you set it.
+The file then stops growing, except for BID history (about 70 bytes a
+bulletin), and reuses the freed space. To shrink the file itself, stop the
+daemon and run `sqlite3 ferrite.db VACUUM`.

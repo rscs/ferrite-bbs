@@ -219,6 +219,55 @@ pub struct Unresolved {
     pub unconfirmed_at: Option<i64>,
 }
 
+/// What the database holds, visible and retained (F138).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StorageReport {
+    /// Every stored message, and their raw bytes.
+    pub messages: i64,
+    pub raw_bytes: i64,
+    /// Filings readers can see (or a sysop, if held), and killed ones kept.
+    pub live_filings: i64,
+    pub killed_filings: i64,
+    /// Messages with no live filing (killed everywhere, or filed nowhere),
+    /// and their raw bytes: kept, but nobody can read them in an area.
+    pub retained_messages: i64,
+    pub retained_bytes: i64,
+    /// Delivery rows finished (sent or rejected), kept as history.
+    pub finished_deliveries: i64,
+    /// BIDs remembered for refusing duplicates (never purged).
+    pub bid_history: i64,
+}
+
+/// What a purge would take, or took: messages and their bytes, and the
+/// filings and finished deliveries that go with them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Purge {
+    pub messages: i64,
+    pub raw_bytes: i64,
+    pub filings: i64,
+    pub deliveries: i64,
+}
+
+/// The messages a purge may take (F138): killed in every area they were
+/// filed in, the last kill at or before `?1`, and needed by nothing: not in their
+/// sender's Sent view (unless the sender removed them there), with no
+/// delivery waiting, in flight, held, or unconfirmed, and no White Pages
+/// update pending. Held filings are live, so held mail never qualifies.
+const PURGEABLE: &str = "
+    SELECT m.id FROM messages m
+    WHERE EXISTS (SELECT 1 FROM message_areas ma WHERE ma.message_id = m.id)
+      AND NOT EXISTS (SELECT 1 FROM message_areas ma
+                      WHERE ma.message_id = m.id AND ma.killed_at IS NULL)
+      AND (SELECT MAX(ma.killed_at) FROM message_areas ma WHERE ma.message_id = m.id) <= ?1
+      AND (m.origin NOT LIKE 'mailbox:%' AND m.origin NOT LIKE 'web:%'
+           AND m.origin NOT LIKE 'nntp:%' AND m.origin NOT LIKE 'smtp:%'
+           AND m.origin NOT LIKE 'imap:%'
+           OR EXISTS (SELECT 1 FROM sent_hidden h WHERE h.message_id = m.id))
+      AND NOT EXISTS (SELECT 1 FROM forward_queue q WHERE q.message_id = m.id
+                      AND (q.state NOT IN ('sent', 'rejected')
+                           OR (q.unconfirmed IS NOT NULL AND q.state <> 'sent')))
+      AND NOT EXISTS (SELECT 1 FROM wp_pending w WHERE w.message_id = m.id)";
+
 /// One of a message's deliveries in a requeue: where it goes, the state it
 /// was in, and whether it was put back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -569,6 +618,61 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// What the database holds, visible against retained (F138).
+    pub fn storage_report(&self) -> Result<StorageReport> {
+        Ok(self.conn.query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM messages),
+                (SELECT COALESCE(SUM(LENGTH(raw)), 0) FROM messages),
+                (SELECT COUNT(*) FROM message_areas WHERE killed_at IS NULL),
+                (SELECT COUNT(*) FROM message_areas WHERE killed_at IS NOT NULL),
+                (SELECT COUNT(*) FROM messages m WHERE NOT EXISTS
+                    (SELECT 1 FROM message_areas ma
+                     WHERE ma.message_id = m.id AND ma.killed_at IS NULL)),
+                (SELECT COALESCE(SUM(LENGTH(raw)), 0) FROM messages m WHERE NOT EXISTS
+                    (SELECT 1 FROM message_areas ma
+                     WHERE ma.message_id = m.id AND ma.killed_at IS NULL)),
+                (SELECT COUNT(*) FROM forward_queue WHERE state IN ('sent', 'rejected')),
+                (SELECT COUNT(*) FROM bid_history)",
+            [],
+            |r| {
+                Ok(StorageReport {
+                    messages: r.get(0)?,
+                    raw_bytes: r.get(1)?,
+                    live_filings: r.get(2)?,
+                    killed_filings: r.get(3)?,
+                    retained_messages: r.get(4)?,
+                    retained_bytes: r.get(5)?,
+                    finished_deliveries: r.get(6)?,
+                    bid_history: r.get(7)?,
+                })
+            },
+        )?)
+    }
+
+    /// What [`Tx::purge`] would take now for this `cutoff`, changing
+    /// nothing: a preview.
+    pub fn purgeable(&self, cutoff: i64) -> Result<Purge> {
+        Ok(self.conn.query_row(
+            &format!(
+                "WITH p(id) AS ({PURGEABLE}) SELECT
+                    (SELECT COUNT(*) FROM p),
+                    (SELECT COALESCE(SUM(LENGTH(raw)), 0) FROM messages WHERE id IN p),
+                    (SELECT COUNT(*) FROM message_areas WHERE message_id IN p),
+                    (SELECT COUNT(*) FROM forward_queue WHERE message_id IN p)"
+            ),
+            [cutoff],
+            |r| {
+                Ok(Purge {
+                    messages: r.get(0)?,
+                    raw_bytes: r.get(1)?,
+                    filings: r.get(2)?,
+                    deliveries: r.get(3)?,
+                })
+            },
+        )?)
     }
 
     /// Messages waiting per partner (pending or deferred).
@@ -1000,6 +1104,52 @@ impl Tx<'_> {
             )?;
         }
         Ok(result)
+    }
+
+    /// Deletes the messages killed everywhere before `cutoff` that nothing
+    /// needs (see the rule above `PURGEABLE`), with their filings, read
+    /// exceptions, finished deliveries, and Sent removals (F138). BID
+    /// history stays, so their BIDs are still refused as duplicates, and no
+    /// area's numbering goes back, so no UID is used twice.
+    pub fn purge(&self, cutoff: i64) -> Result<Purge> {
+        self.tx.execute("CREATE TEMP TABLE IF NOT EXISTS purging (id INTEGER PRIMARY KEY)", [])?;
+        self.tx.execute("DELETE FROM purging", [])?;
+        self.tx.execute(&format!("INSERT INTO purging (id) {PURGEABLE}"), [cutoff])?;
+        let (messages, raw_bytes): (i64, i64) = self.tx.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(raw)), 0) FROM messages
+             WHERE id IN (SELECT id FROM purging)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        // Their BIDs are remembered first, however they were stored, so a
+        // copy offered again is still refused.
+        self.tx.execute(
+            "INSERT OR IGNORE INTO bid_history (bid, first_seen, source)
+             SELECT bid, COALESCE(received_at, date_sent, CAST(strftime('%s', 'now') AS INTEGER)),
+                    'purge'
+             FROM messages WHERE id IN (SELECT id FROM purging) AND bid IS NOT NULL",
+            [],
+        )?;
+        self.tx.execute(
+            "DELETE FROM read_exceptions WHERE EXISTS (
+                 SELECT 1 FROM message_areas ma
+                 WHERE ma.message_id IN (SELECT id FROM purging)
+                   AND ma.area_id = read_exceptions.area_id AND ma.uid = read_exceptions.uid)",
+            [],
+        )?;
+        let filings = self
+            .tx
+            .execute("DELETE FROM message_areas WHERE message_id IN (SELECT id FROM purging)", [])?
+            as i64;
+        let deliveries = self
+            .tx
+            .execute("DELETE FROM forward_queue WHERE message_id IN (SELECT id FROM purging)", [])?
+            as i64;
+        self.tx
+            .execute("DELETE FROM sent_hidden WHERE message_id IN (SELECT id FROM purging)", [])?;
+        self.tx.execute("DELETE FROM messages WHERE id IN (SELECT id FROM purging)", [])?;
+        self.tx.execute("DELETE FROM purging", [])?;
+        Ok(Purge { messages, raw_bytes, filings, deliveries })
     }
 
     /// The next value of a named counter, starting at 1.

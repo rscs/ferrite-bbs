@@ -719,11 +719,22 @@ pub struct Expire {
     /// When to run each day, `HH:MM` UTC.
     #[serde(default = "default_expire_at")]
     pub at: String,
+    /// Killed messages are kept (bytes and all) until a purge removes them.
+    /// With this set, each daily run also purges those killed everywhere
+    /// more than this many days ago that nothing else needs (F138). 0, the
+    /// default, keeps them forever; `ferrite-bbs storage` shows what that
+    /// costs and purges by hand.
+    #[serde(default)]
+    pub purge_after_days: u64,
 }
 
 impl Default for Expire {
     fn default() -> Self {
-        Self { bulletin_days: default_bulletin_days(), at: default_expire_at() }
+        Self {
+            bulletin_days: default_bulletin_days(),
+            at: default_expire_at(),
+            purge_after_days: 0,
+        }
     }
 }
 

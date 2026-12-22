@@ -352,7 +352,24 @@ pub async fn expiry(
                 tracing::info!(killed = n, days, "expiry: old bulletins killed");
             }
             // Tried again at the next tick.
-            _ => tracing::warn!("expiry failed"),
+            _ => {
+                tracing::warn!("expiry failed");
+                continue;
+            }
+        }
+        // And, if asked for, what was killed long enough ago (F138).
+        let purge_days = cfg.purge_after_days;
+        if purge_days > 0 {
+            let before = now.timestamp().as_second() - purge_days as i64 * 86_400;
+            match store.call(move |s| s.transaction(|tx| tx.purge(before))).await {
+                Ok(Ok(p)) => tracing::info!(
+                    messages = p.messages,
+                    bytes = p.raw_bytes,
+                    days = purge_days,
+                    "expiry: killed messages purged"
+                ),
+                _ => tracing::warn!("purge failed"),
+            }
         }
     }
 }
@@ -369,7 +386,7 @@ mod tests {
     }
 
     fn cfg(at: &str, days: u64) -> ferrite_config::Expire {
-        ferrite_config::Expire { bulletin_days: days, at: at.into() }
+        ferrite_config::Expire { bulletin_days: days, at: at.into(), purge_after_days: 0 }
     }
 
     /// F131: once per UTC day at or after `at`, from the settings as they

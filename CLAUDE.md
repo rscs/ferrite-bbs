@@ -31,7 +31,7 @@ Cargo workspace; crates live in `crates/`:
 | `netrom` | `ferrite-netrom` | Sans-IO NET/ROM: NODES encode/decode, node table (quality, min quality, obsolescence, split horizon), L4 circuits. |
 | `fwd` | `ferrite-fwd` | BBS forwarding over any `Terminal`: SID, MBL/RLI ASCII and FBB B1 compressed (`fbb.rs`, on binary-clean NET/ROM circuits only) both directions, R: lines, BID/loop/age checks. |
 | `import` | `ferrite-import` | JNOS importer (areas, history, users.dat, WP) with a byte-for-byte check of every area file. |
-| `daemon` | `ferrite-daemon` | Binary `ferrite-bbs`: `run`, `check-config` (and `--database`), `status`, `ready`, `import-jnos`, `translate-jnos`, `convert-jnos-config`, `route simulate`, `user` (and `user key`), `forward kick`, `forward requeue` (by delivery: `--to`, `--all`), `forward unresolved`, `nodes broadcast`, `reload` (also SIGHUP; `reload.rs` says what's live); the telnet listener; logging; admin socket or pipe; listener registry. |
+| `daemon` | `ferrite-daemon` | Binary `ferrite-bbs`: `run`, `check-config` (and `--database`), `status`, `ready`, `import-jnos`, `translate-jnos`, `convert-jnos-config`, `route simulate`, `user` (and `user key`), `forward kick`, `forward requeue` (by delivery: `--to`, `--all`), `forward unresolved`, `storage` (visible vs retained; purge), `nodes broadcast`, `reload` (also SIGHUP; `reload.rs` says what's live); the telnet listener; logging; admin socket or pipe; listener registry. |
 
 Layers, each depending only on the ones above it:
 1. `core`, `store`, `tls`, `ax25`

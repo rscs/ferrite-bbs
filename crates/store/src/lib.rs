@@ -16,8 +16,8 @@ mod schema;
 
 pub use handle::{DEFAULT_CAPACITY, StoreBusy, StoreGone, StoreHandle, StoreStats};
 pub use mailbox::{
-    AreaPage, AreaSummary, DeliveryRow, ListEntry, QueueKey, QueuedMessage, Refiled, Requeue,
-    Requeued, Unresolved, User,
+    AreaPage, AreaSummary, DeliveryRow, ListEntry, Purge, QueueKey, QueuedMessage, Refiled,
+    Requeue, Requeued, StorageReport, Unresolved, User,
 };
 
 use std::path::Path;
@@ -246,6 +246,33 @@ impl Store {
         migrate(&mut conn)?;
         fill_msgids(&mut conn)?;
         Ok(Self { conn })
+    }
+
+    /// Keeps an exact copy of the database beside it, named
+    /// `<file>.<label>-<UTC time>`, and returns its path: a restorable
+    /// original before a purge, say (F138).
+    pub fn keep_copy(&self, label: &str) -> Result<std::path::PathBuf> {
+        let path =
+            self.conn.path().filter(|p| !p.is_empty()).map(std::path::PathBuf::from).ok_or_else(
+                || StoreError::Invalid("an in-memory database has no file to copy".into()),
+            )?;
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let stamp: String =
+            self.conn.query_row("SELECT strftime('%Y%m%dT%H%M%SZ', 'now')", [], |r| r.get(0))?;
+        let mut copy = path.with_file_name(format!("{name}.{label}-{stamp}"));
+        let mut n = 1;
+        while copy.exists() {
+            n += 1;
+            copy = path.with_file_name(format!("{name}.{label}-{stamp}.{n}"));
+        }
+        self.conn.execute("VACUUM INTO ?1", [copy.to_string_lossy()])?;
+        Ok(copy)
+    }
+
+    /// Folds the write-ahead log into the file and empties it.
+    pub fn checkpoint(&self) -> Result<()> {
+        self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
     }
 
     /// The schema version in effect.

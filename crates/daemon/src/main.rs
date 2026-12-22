@@ -96,6 +96,20 @@ enum Command {
         #[arg(long, global = true)]
         socket: Option<PathBuf>,
     },
+    /// What the database holds, visible and retained, and (with
+    /// --purge-older-than) what a purge would take; --apply purges, after
+    /// keeping a copy of the database beside it.
+    Storage {
+        /// Messages killed everywhere more than this many days ago.
+        #[arg(long)]
+        purge_older_than: Option<u64>,
+        /// Purge them (otherwise only say what would go).
+        #[arg(long, requires = "purge_older_than")]
+        apply: bool,
+        /// The database. Defaults to the one in the config's data directory.
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
     /// Reload the configuration of a running daemon (as SIGHUP does): routing
     /// rules, forwarding logins, [forward], [expire], [mailbox], [access], and
     /// listeners' permit lists take effect at once; other changes wait for a
@@ -277,6 +291,9 @@ fn main() -> ExitCode {
         }
         Command::Forward { command: ForwardCommand::Unresolved { queue, db }, .. } => {
             unresolved(&config_path, db, &queue)
+        }
+        Command::Storage { purge_older_than, apply, db } => {
+            storage(&config_path, db, purge_older_than, apply)
         }
         Command::Reload { socket } => control(config_path, socket, Request::Reload),
         Command::Nodes { command: NodesCommand::Broadcast, socket } => {
@@ -496,6 +513,79 @@ fn status(config_path: PathBuf, socket: Option<PathBuf>, json: bool) -> anyhow::
 
 /// `forward requeue`: puts the chosen deliveries back, and says what became
 /// of each (F102), with the reason when nothing could be (F103).
+/// Bytes in a short human form.
+fn bytes(n: i64) -> String {
+    match n {
+        n if n >= 1 << 30 => format!("{:.1} GiB", n as f64 / (1u64 << 30) as f64),
+        n if n >= 1 << 20 => format!("{:.1} MiB", n as f64 / (1u64 << 20) as f64),
+        n if n >= 1 << 10 => format!("{:.1} KiB", n as f64 / 1024.0),
+        n => format!("{n} bytes"),
+    }
+}
+
+/// `storage`: visible against retained, and a purge's preview or the purge
+/// itself, with a copy kept first (F138).
+fn storage(
+    config_path: &std::path::Path,
+    db: Option<PathBuf>,
+    older_than: Option<u64>,
+    apply: bool,
+) -> anyhow::Result<ExitCode> {
+    let db = match db {
+        Some(d) => d,
+        None => ferrite_config::load(config_path)?.config.paths.database(),
+    };
+    let report = |s: &ferrite_store::Store| -> anyhow::Result<()> {
+        let r = s.storage_report()?;
+        let file = std::fs::metadata(&db).map(|m| m.len() as i64).unwrap_or(0);
+        println!("database     {} ({})", db.display(), bytes(file));
+        println!("messages     {} ({} raw)", r.messages, bytes(r.raw_bytes));
+        println!("filings      {} visible or held, {} killed", r.live_filings, r.killed_filings);
+        println!(
+            "retained     {} messages ({} raw) in no area: kept until purged",
+            r.retained_messages,
+            bytes(r.retained_bytes)
+        );
+        println!("deliveries   {} finished, kept as history", r.finished_deliveries);
+        println!("BID history  {} (never purged)", r.bid_history);
+        Ok(())
+    };
+    let Some(days) = older_than else {
+        report(&ferrite_store::Store::open_existing(&db)?)?;
+        return Ok(ExitCode::SUCCESS);
+    };
+    let cutoff = jiff::Timestamp::now().as_second() - days as i64 * 86_400;
+    if !apply {
+        let s = ferrite_store::Store::open_existing(&db)?;
+        report(&s)?;
+        let p = s.purgeable(cutoff)?;
+        println!(
+            "purge        would take {} messages ({} raw), {} filings, {} finished deliveries \
+             (killed everywhere over {days} days ago, needed by nothing); --apply to purge",
+            p.messages,
+            bytes(p.raw_bytes),
+            p.filings,
+            p.deliveries
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut s = ferrite_store::Store::open(&db)?;
+    let copy = s.keep_copy("before-purge")?;
+    println!("kept a copy  {}", copy.display());
+    let p = s.transaction(|tx| tx.purge(cutoff))?;
+    s.checkpoint()?;
+    println!(
+        "purged       {} messages ({} raw), {} filings, {} finished deliveries",
+        p.messages,
+        bytes(p.raw_bytes),
+        p.filings,
+        p.deliveries
+    );
+    report(&s)?;
+    println!("(the file reuses the space; it shrinks only with a VACUUM, daemon stopped)");
+    Ok(ExitCode::SUCCESS)
+}
+
 /// `forward unresolved`: each delivery whose outcome nobody confirmed, with
 /// what to do about it (F120).
 fn unresolved(

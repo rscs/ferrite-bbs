@@ -135,6 +135,11 @@ guest_login = true
 # Kill bulletins older than this, daily at `at` (UTC). 0 turns expiry off.
 # bulletin_days = 30
 # at = "02:15"
+# Killed messages stay in the database (and its backups) until purged.
+# With this set, each daily run also purges those killed everywhere more than
+# this many days ago that nothing else needs. 0 keeps them forever: see
+# `ferrite-bbs storage` for what that costs.
+# purge_after_days = 0
 
 [aprs]
 # The APRS-IS client. The passcode is computed from the callsign, as JNOS
