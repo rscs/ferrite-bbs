@@ -104,6 +104,11 @@ pub struct Report {
 }
 
 /// Imports the JNOS installation at `dir` into `store`.
+///
+/// `Ok` means the import ran, not that it can be trusted: every area file is
+/// then rebuilt from the store and compared byte for byte, and the result is
+/// in the report. A caller keeps the store only if [`Report::passed`]; the
+/// CLI publishes nothing otherwise.
 pub fn import_jnos(dir: &Path, store: &mut Store, opts: &Options) -> Result<Report, ImportError> {
     if [Table::Messages, Table::Users, Table::Areas]
         .into_iter()
@@ -556,6 +561,14 @@ fn file_name(p: &Path) -> String {
 
 fn stem(p: &Path) -> String {
     p.file_stem().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
+}
+
+impl Report {
+    /// Whether every area file was rebuilt from the store byte for byte:
+    /// the condition for keeping what was imported.
+    pub fn passed(&self) -> bool {
+        self.verify_failures.is_empty()
+    }
 }
 
 impl fmt::Display for Report {

@@ -852,11 +852,7 @@ fn import_jnos(dir: PathBuf, db: Option<PathBuf>, unread: bool) -> anyhow::Resul
         let report = ferrite_import::import_jnos(&dir, &mut store, &opts)?;
         print!("{report}");
         println!("\ndry run: nothing kept");
-        return Ok(if report.verify_failures.is_empty() {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        });
+        return Ok(if report.passed() { ExitCode::SUCCESS } else { ExitCode::FAILURE });
     };
     if dest.exists() {
         anyhow::bail!("{} already exists; choose a new file", dest.display());
@@ -879,7 +875,7 @@ fn import_jnos(dir: PathBuf, db: Option<PathBuf>, unread: bool) -> anyhow::Resul
         }
     };
     print!("{report}");
-    if !report.verify_failures.is_empty() {
+    if !report.passed() {
         remove_database(&partial);
         println!("\nnot written: the check failed, so {} wasn't created", dest.display());
         return Ok(ExitCode::FAILURE);
