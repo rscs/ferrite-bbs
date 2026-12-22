@@ -435,10 +435,43 @@ impl Node {
     }
 
     /// Handles a NET/ROM packet from a neighbor.
+    /// Whether `p`, which came over the link to `neighbor`, is from the far
+    /// end of the open circuit its numbers name. Normally that's its origin.
+    /// But a LinBPQ node answers a circuit opened to one of its application
+    /// calls (a BBS) from the node itself: the Connect Ack comes from the
+    /// call we asked for, everything after it from the node (seen with
+    /// LinBPQ 6.0.26.1). So once a circuit is open, a packet with its numbers,
+    /// over its own neighbor link, from the node hosting that call is taken
+    /// as from the far end, and becomes the circuit's remote. The hosting
+    /// node is the neighbor itself, or a call with the same base (Q3DEF-7 for
+    /// Q3DEF). Any other node behind that neighbor still isn't (F69).
+    fn claim(&mut self, p: &Packet, neighbor: &Address) -> bool {
+        let Some(c) = self.circuits.get_mut(&p.index) else { return false };
+        if c.id != p.id {
+            return false;
+        }
+        if c.remote == p.origin {
+            return true;
+        }
+        let hosting = p.origin == *neighbor || p.origin.call() == c.remote.call();
+        if c.state != CState::Connecting && c.neighbor == *neighbor && hosting {
+            c.remote = p.origin.clone();
+            return true;
+        }
+        false
+    }
+
     pub fn receive(&mut self, neighbor: &Address, bytes: &[u8], now: Instant) -> Vec<Out> {
         let Some(p) = Packet::decode(bytes) else { return vec![] };
         if p.dest != self.call {
             return vec![]; // transit routing: Phase III
+        }
+        if matches!(
+            p.opcode,
+            Opcode::Info | Opcode::InfoAck | Opcode::DisconnectRequest | Opcode::DisconnectAck
+        ) {
+            // Takes the remote's node in place of its application call.
+            self.claim(&p, neighbor);
         }
         let mut out = Vec::new();
         match p.opcode {
@@ -1057,6 +1090,86 @@ mod tests {
         run(x, y, outs, true, now, &mut |_| false);
         assert!(x.circuits[&c].state == CState::Connected);
         c
+    }
+
+    /// A circuit to a BBS application call on a LinBPQ node (seen with
+    /// LinBPQ 6.0.26.1): the Connect Ack comes from the application call we
+    /// asked for (Q3DEF), everything after it from the node (Q3DEF-7). Same
+    /// circuit numbers, same neighbor: it's the same circuit.
+    #[test]
+    fn a_circuit_answered_from_the_node_behind_an_application_call() {
+        let now = Instant::now();
+        let mut x = Node::new(a("Q1ABC-7"), "QABC", Params::default());
+        let node = a("Q3DEF-7");
+        x.add_neighbor(&node, "QDEF");
+        let entry = |dest: &str, alias: &str| NodesEntry {
+            dest: a(dest),
+            alias: alias.into(),
+            neighbor: a("Q3DEF-7"),
+            quality: 255,
+        };
+        x.receive_nodes(
+            &node,
+            &Nodes { alias: "QDEF".into(), entries: vec![entry("Q3DEF", "QDEFBB")] },
+        );
+        let (c, outs) = x.connect(&a("Q1ABC"), &a("Q3DEF"), now).unwrap();
+        let req = first_packet(&outs);
+        let from = |origin: &str, op, tx, rx, payload: &[u8]| {
+            Packet {
+                origin: a(origin),
+                dest: a("Q1ABC-7"),
+                ttl: 25,
+                index: req.index,
+                id: req.id,
+                tx,
+                rx,
+                opcode: op,
+                flags: 0,
+                payload: payload.to_vec(),
+            }
+            .encode()
+        };
+        let outs = x.receive(&node, &from("Q3DEF", Opcode::ConnectAck, 0, 11, &[4]), now);
+        assert!(outs.contains(&Out::Connected { circuit: c }));
+        let outs = x.receive(
+            &node,
+            &from("Q3DEF-7", Opcode::Info, 0, 0, b"[BPQ-6.0.26.1-B2FWIHJM$]\r"),
+            now,
+        );
+        assert!(
+            outs.contains(&Out::Data { circuit: c, data: b"[BPQ-6.0.26.1-B2FWIHJM$]\r".to_vec() }),
+            "the node's data reaches the circuit: {outs:?}"
+        );
+        // Our answers go to the node now, and its disconnect closes the circuit.
+        let ack = first_packet(&outs);
+        assert_eq!((ack.dest, ack.index, ack.id), (node.clone(), 0, 11));
+        let outs = x.receive(&node, &from("Q3DEF-7", Opcode::DisconnectRequest, 0, 0, &[]), now);
+        assert!(outs.iter().any(|o| matches!(o, Out::Closed { circuit, .. } if *circuit == c)));
+        // Another node's packet with the same numbers, from elsewhere, isn't ours.
+        let (c2, outs) = x.connect(&a("Q1ABC"), &a("Q3DEF"), now).unwrap();
+        let req = first_packet(&outs);
+        x.receive(
+            &node,
+            &Packet {
+                index: req.index,
+                id: req.id,
+                ..Packet::decode(&from("Q3DEF", Opcode::ConnectAck, 0, 12, &[4])).unwrap()
+            }
+            .encode(),
+            now,
+        );
+        let stranger = a("Q5JKL-7");
+        let outs = x.receive(
+            &stranger,
+            &Packet {
+                index: req.index,
+                id: req.id,
+                ..Packet::decode(&from("Q5JKL-7", Opcode::Info, 0, 0, b"x")).unwrap()
+            }
+            .encode(),
+            now,
+        );
+        assert!(!outs.iter().any(|o| matches!(o, Out::Data { circuit, .. } if *circuit == c2)));
     }
 
     /// The packet in `outs` (the first Send).
