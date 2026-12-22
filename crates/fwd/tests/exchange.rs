@@ -347,3 +347,20 @@ async fn without_the_relay_flag_the_stamp_is_a_loop() {
     let ours = at_jnos.iter().find(|b| b.contains("From ferrite.")).unwrap();
     assert!(ours.contains("@:Q1ABC"), "{ours}");
 }
+
+/// The partner turns our login down (JNOS: `Login incorrect`, then `login: `
+/// again). The call fails at once, saying so, rather than waiting minutes
+/// for a SID that won't come.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_login_fails_at_once() {
+    let a = station("Q1ABC", "Q2XYZ");
+    let (ours, theirs) = tokio::io::duplex(4096);
+    let mut t = TelnetTerminal::new(ours, "a");
+    let mut far = TelnetTerminal::new(theirs, "jnos");
+    far.write_text("\nLogin incorrect\nlogin: ").await.unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), a.call(&mut t, "Q2XYZ"))
+        .await
+        .expect("fails at once, not after the read timeout");
+    let err = result.expect_err("a refused login is an error");
+    assert!(err.to_string().contains("Login incorrect"), "{err}");
+}

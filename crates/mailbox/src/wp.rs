@@ -11,8 +11,9 @@
 //! code, the name, and the location. A `?` marks an unknown field. The name is
 //! taken as one word and the location as the rest of the line.
 //!
-//! **Unverified** beyond the sample lines in that file: the field order after
-//! `zip` is inferred from them. Check with a received WP update.
+//! Stock JNOS 2.0r-rc reads these lines from us and sends the same form
+//! (checked 2026-12-22). The field order after `zip` is still inferred from
+//! the sample lines: JNOS's own updates had `?` in all three.
 
 /// Local names that mean "this is White Pages traffic": the rules deliver here,
 /// and the message is read for updates rather than filed.

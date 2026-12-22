@@ -177,6 +177,14 @@ impl Forwarder {
             let line = line.trim();
             if their_sid.is_none() {
                 their_sid = Sid::parse(line);
+                // The login was turned down (JNOS says `Login incorrect` and
+                // asks again): no SID is coming, so don't wait for one.
+                if their_sid.is_none() && login_refused(line) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("partner refused our login: {line:?}"),
+                    ));
+                }
             }
             if their_sid.is_some() && line.ends_with('>') {
                 break;
@@ -575,6 +583,14 @@ fn ascii_line(line: &[u8]) -> Vec<u8> {
         out.insert(0, b' ');
     }
     out
+}
+
+/// Whether a line before the partner's SID says our login was turned down.
+fn login_refused(line: &str) -> bool {
+    let l = line.to_ascii_lowercase();
+    ["login incorrect", "bad login", "invalid password", "access denied", "permission denied"]
+        .iter()
+        .any(|w| l.contains(w))
 }
 
 pub(crate) fn closed() -> io::Error {
