@@ -9,8 +9,9 @@
 //! The stream starts with the uncompressed length as four little-endian bytes.
 //!
 //! Compatibility rests on the decoder and the adaptive model matching the
-//! reference exactly. Which matches the encoder picks is free: any valid choice
-//! decodes. This encoder finds matches with hash chains.
+//! reference exactly. Which matches the encoder picks is free, within one
+//! limit: JNOS decodes with a 2,048-byte ring, so no match reaches further
+//! back than [`MAX_DISTANCE`]. This encoder finds matches with hash chains.
 
 const N: usize = 4096;
 const F: usize = 60;
@@ -19,6 +20,17 @@ const N_CHAR: usize = 256 - THRESHOLD + F;
 const T: usize = N_CHAR * 2 - 1;
 const R: usize = T - 1;
 const MAX_FREQ: u32 = 0x8000;
+
+/// The ring JNOS decodes B1 with: 2,048 bytes, not the reference's 4,096.
+/// Observed 2026-12-22 against JNOS 2.0r-rc: a match 2,252 bytes back came
+/// out as the bytes a 2,048-byte ring held there, and every match within
+/// 1,990 bytes came out right.
+const JNOS_RING: usize = 2048;
+
+/// How far back a match may reach: the most a reference encoder with JNOS's
+/// ring would use (its size less the lookahead). Streams within it decode
+/// the same with either ring, so the decoder keeps the reference's.
+const MAX_DISTANCE: usize = JNOS_RING - F;
 
 /// Code lengths for the upper six bits of a position, by value. The codes are
 /// the canonical prefix code for these lengths.
@@ -223,9 +235,9 @@ pub fn compress(data: &[u8]) -> Vec<u8> {
     let codes = p_codes();
     let mut h = Huff::new();
 
-    // Matches are found in the input itself; the window is the last N - F
-    // bytes, and a match may run into the lookahead (the decoder copies byte by
-    // byte, so overlapping is fine).
+    // Matches are found in the input itself, at most MAX_DISTANCE back, and
+    // a match may run into the lookahead (the decoder copies byte by byte, so
+    // overlapping is fine).
     const HASH: usize = 1 << 13;
     let hash = |i: usize| -> usize {
         ((usize::from(data[i]) << 10) ^ (usize::from(data[i + 1]) << 5) ^ usize::from(data[i + 2]))
@@ -233,7 +245,7 @@ pub fn compress(data: &[u8]) -> Vec<u8> {
     };
     let mut head = vec![usize::MAX; HASH];
     let mut prev = vec![usize::MAX; data.len()];
-    let window = N - F;
+    let window = MAX_DISTANCE;
 
     let mut pos = 0;
     while pos < data.len() {
@@ -315,6 +327,11 @@ pub enum LzhufError {
 /// `max_len` bounds the declared length, so hostile input can't allocate
 /// without limit.
 pub fn decompress(data: &[u8], max_len: usize) -> Result<Vec<u8>, LzhufError> {
+    decode(data, max_len, N)
+}
+
+/// The decoder, with a ring of `ring` bytes (a power of two, more than `F`).
+fn decode(data: &[u8], max_len: usize, ring_len: usize) -> Result<Vec<u8>, LzhufError> {
     let header: [u8; 4] =
         data.get(..4).ok_or(LzhufError::TooShort)?.try_into().map_err(|_| LzhufError::TooShort)?;
     let size = u32::from_le_bytes(header);
@@ -328,9 +345,10 @@ pub fn decompress(data: &[u8], max_len: usize) -> Result<Vec<u8>, LzhufError> {
     }
     let (d_code, d_len) = d_tables();
     let mut h = Huff::new();
-    let mut ring = vec![0u8; N];
-    ring[..N - F].fill(b' ');
-    let mut r = N - F;
+    let mask = ring_len - 1;
+    let mut ring = vec![0u8; ring_len];
+    ring[..ring_len - F].fill(b' ');
+    let mut r = ring_len - F;
     let mut bits = BitReader { data: &data[4..], pos: 0, bit: 0 };
     // Past the end the reader yields zeros, so a truncated stream still
     // terminates: every symbol produces at least one byte.
@@ -345,7 +363,7 @@ pub fn decompress(data: &[u8], max_len: usize) -> Result<Vec<u8>, LzhufError> {
         if c < 256 {
             out.push(c as u8);
             ring[r] = c as u8;
-            r = (r + 1) & (N - 1);
+            r = (r + 1) & mask;
         } else {
             let first = bits.byte();
             let mut i = first;
@@ -354,16 +372,16 @@ pub fn decompress(data: &[u8], max_len: usize) -> Result<Vec<u8>, LzhufError> {
                 i = (i << 1) + bits.bit();
             }
             let p = upper | (i & 0x3f);
-            let start = (r + N - p - 1) & (N - 1);
+            let start = (r + N - p - 1) & mask;
             let len = c - 255 + THRESHOLD;
             for k in 0..len {
                 if out.len() == size {
                     break;
                 }
-                let b = ring[(start + k) & (N - 1)];
+                let b = ring[(start + k) & mask];
                 out.push(b);
                 ring[r] = b;
-                r = (r + 1) & (N - 1);
+                r = (r + 1) & mask;
             }
         }
     }
@@ -438,6 +456,25 @@ mod tests {
             let mut g = ((seed as u32 * 13) % 3000).to_le_bytes().to_vec();
             g.extend(noise(seed + 1000, (seed as usize * 11) % 700, 255));
             let _ = decompress(&g, 1 << 16);
+        }
+    }
+
+    /// JNOS decodes with a 2,048-byte ring, so what this encoder makes must
+    /// decode the same that way. Before matches were limited, a long message
+    /// came out right here and wrong at JNOS from its first match more than
+    /// 2,048 bytes back.
+    #[test]
+    fn decodes_the_same_with_jnos_ring() {
+        // Like the message that showed it: lines of hex digits, 4 KB.
+        let hex: Vec<u8> =
+            noise(7, 4400, 16).iter().map(|&n| b"0123456789abcdef"[usize::from(n)]).collect();
+        let lines: Vec<u8> = hex.chunks(70).flat_map(|l| [l, b"\r\n"].concat()).collect();
+        let distant: Vec<u8> = (0..20_000u32)
+            .map(|i| b"abcdefghij klmnop\r\n"[(i as usize * 7 + i as usize / 97) % 19])
+            .collect();
+        for data in [lines, distant, noise(3, 30_000, 26), noise(4, 9000, 4)] {
+            let c = compress(&data);
+            assert_eq!(decode(&c, 1 << 24, JNOS_RING).unwrap(), data, "{} bytes", data.len());
         }
     }
 

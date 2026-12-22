@@ -125,8 +125,10 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
   from the F6FBB documentation and a capture of the live JNOS link:
   `fwd/tests/private_b1.rs` replays the partner's sessions and ferrite answers
   line for line as JNOS did; the LZHUF decoder handles every captured message.
-  Unverified: JNOS decoding ferrite's own compressed output, and ferrite as
-  caller. B2 isn't offered.
+  Checked against stock JNOS 2.0r-rc in an isolated test pair (see below):
+  ferrite as caller and answerer, and JNOS reading ferrite's compressed
+  output, once the encoder kept its matches within JNOS's 2,048-byte ring
+  (`lzhuf.rs`). B2 isn't offered.
 - **M7: done.** APRS-IS, and convers: `CONV` at the BBS prompt, IRC, and the
   host link, all on one hub. The host protocol is written from a capture of
   JNOS's link to Hub_NA (see `crates/convers/SOURCES.md` for what's
@@ -139,7 +141,11 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
   NET/ROM node run in one driver task (`daemon/src/node.rs`). Incoming circuits
   get the mailbox, then forwarding on a SID. The scheduler forwards over
   `connect = "netrom CALL-n"`. Tested between two daemons over AXUDP. Raw AXIP
-  is tested on Linux in `unshare -rn`. **Unverified against JNOS on the air.**
+  is tested on Linux in `unshare -rn`. Checked against stock JNOS 2.0r-rc
+  (the station's own binary) in an isolated pair on one WSL host, each in a
+  network namespace with no route out: raw AXIP, NODES, NET/ROM circuits, and
+  B1 forwarding both ways. The harness is private, outside the repo.
+  **Unverified on the air.**
 - **Since M9:**
   - `convert-jnos-config` (autoexec.nos to ferrite.toml)
   - operator commands, with links and partners in `status`
