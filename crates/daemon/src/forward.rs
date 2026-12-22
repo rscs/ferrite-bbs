@@ -451,13 +451,15 @@ async fn call_raw(
 
 /// Answers the partner's login prompts. JNOS asks `Password [6b2aaf5b] : `,
 /// a challenge in brackets that a plain password also answers (observed
-/// against JNOS 2.0r-rc); ferrite asks `Password: `.
+/// against JNOS 2.0r-rc); FBB asks `Callsign : ` and `Password : `, a space
+/// before each colon (LinFBB 7.04); ferrite asks `Password: `.
 async fn log_in(t: &mut TelnetTerminal<TcpStream>, login: &ForwardLogin) -> std::io::Result<()> {
     let closed = || std::io::Error::other("closed during login");
-    prompt(t, &["login:", "callsign:"]).await?.ok_or_else(closed)?;
+    prompt(t, &["login:", "callsign:", "callsign :"]).await?.ok_or_else(closed)?;
     t.write_text(&format!("{}\n", login.login)).await?;
     if let Some(pw) = &login.password {
-        let which = prompt(t, &["password:", "password ["]).await?.ok_or_else(closed)?;
+        let which =
+            prompt(t, &["password:", "password [", "password :"]).await?.ok_or_else(closed)?;
         if which == 1 {
             prompt(t, &["]:", "] :"]).await?.ok_or_else(closed)?;
         }
@@ -796,6 +798,39 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(String::from_utf8_lossy(&body).contains("Sent by B1 over a plain TCP connection."));
+    }
+
+    /// The login LinFBB 7.04 asks for over telnet, byte for byte as seen:
+    /// `Callsign : ` and `Password : `, a space before each colon.
+    #[tokio::test]
+    async fn logs_in_to_fbb_over_telnet() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fbb = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r);
+            w.write_all(b"\xff\xfc\x01Q4GHI test BBS (LinFBB).\r\nCallsign : ").await.unwrap();
+            let mut call = String::new();
+            r.read_line(&mut call).await.unwrap();
+            w.write_all(b"Password : ").await.unwrap();
+            let mut pw = String::new();
+            r.read_line(&mut pw).await.unwrap();
+            (call, pw)
+        });
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut t = super::TelnetTerminal::new(stream, "test");
+        let login = ferrite_config::ForwardLogin {
+            login: "Q1ABC".into(),
+            password: Some("FWDFROMFERRI".into()),
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), super::log_in(&mut t, &login))
+            .await
+            .expect("answers FBB's prompts")
+            .unwrap();
+        let (call, pw) = fbb.await.unwrap();
+        assert_eq!((call.trim(), pw.trim()), ("Q1ABC", "FWDFROMFERRI"));
     }
 
     /// The login JNOS 2.0r-rc asks for over telnet, byte for byte as seen:
