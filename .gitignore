@@ -9,3 +9,6 @@
 /ferrite.toml
 /secrets.toml
 /data/
+
+# Generated for each release (about.toml); not kept in the repo.
+/THIRD-PARTY-LICENSES.txt

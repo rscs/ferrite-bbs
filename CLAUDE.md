@@ -56,6 +56,8 @@ cargo test --all-targets
 cargo clippy --all-targets          # must be warning-free; CI uses -D warnings
 cargo fmt --all
 cargo deny check                    # dependency licenses, advisories, sources
+cargo about generate --locked --fail packaging/third-party.hbs -o THIRD-PARTY-LICENSES.txt
+                                    # release notices (about.toml; CI does it)
 cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-config
 # Unix-only code (admin socket, signals, permissions) needs a Linux run: WSL or CI.
 ```
@@ -75,6 +77,8 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
   "AI-assisted development" in `README.md`. Every dependency must still be
   permissively licensed; `deny.toml` enforces this. Don't widen its allow list
   to make a build pass. A new crate gets `license.workspace = true`.
+  `about.toml` (the release's third-party notices) accepts the same list:
+  change both together.
 - **No real callsigns** in code, tests, fixtures, examples, or docs. Use the fake
   format `Q#XXX`: Q, one digit, three letters. Q is never issued as a prefix, so
   these can't impersonate anyone. The standard cast:

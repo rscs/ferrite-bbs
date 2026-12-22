@@ -1,0 +1,26 @@
+# cargo-about: the third-party notices that go with a release binary.
+#
+#   cargo about generate --locked --fail packaging/third-party.hbs -o THIRD-PARTY-LICENSES.txt
+#
+# CI writes it for the release artifact. It lists every crate compiled into
+# the Linux binary, with the full text of each license it uses, as the MIT,
+# BSD, ISC, and Apache licenses ask of a binary that's passed on. The
+# accepted licenses are deny.toml's allow list; keep the two the same.
+
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+]
+# The release is built for Linux; crates only other platforms use aren't in it.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+# Neither tests nor build scripts end up in the binary.
+ignore-dev-dependencies = true
+ignore-build-dependencies = true
+# This workspace's own crates: LICENSE covers them.
+private = { ignore = true }

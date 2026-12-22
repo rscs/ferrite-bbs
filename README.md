@@ -124,7 +124,9 @@ Third-party components remain subject to their respective licenses.
 ## License
 
 [Apache License 2.0](LICENSE), as described above. Dependencies are
-permissively licensed, which `deny.toml` enforces. Contributions submitted
+permissively licensed, which `deny.toml` enforces. A release binary comes
+with `THIRD-PARTY-LICENSES.txt`, listing every crate compiled into it with
+its license text (`about.toml`; CI generates it). Contributions submitted
 for inclusion are accepted under the same license (section 5 of the
 license), unless you say otherwise when you submit them. The license grants
 no rights to the project's name (section 6).

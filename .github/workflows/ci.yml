@@ -57,6 +57,13 @@ jobs:
             echo "sha256:   $(sha256sum target/release/ferrite-bbs | cut -d' ' -f1)"
           } | tee build.txt
       - run: bash packaging/smoke-release.sh target/release/ferrite-bbs
+      # The notices a binary passed on must carry (about.toml): every crate
+      # compiled in, with its license text. --fail: a crate whose license
+      # can't be read stops the release.
+      - name: Third-party notices
+        run: |
+          cargo install cargo-about --version 0.9.3 --locked --features cli
+          cargo about generate --locked --fail packaging/third-party.hbs -o THIRD-PARTY-LICENSES.txt
       - uses: actions/upload-artifact@v7
         with:
           name: ferrite-bbs-${{ github.sha }}-linux-x86_64
@@ -64,3 +71,4 @@ jobs:
             target/release/ferrite-bbs
             build.txt
             LICENSE
+            THIRD-PARTY-LICENSES.txt

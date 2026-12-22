@@ -1,0 +1,31 @@
+Third-party software in ferrite-bbs
+===================================
+
+ferrite-bbs itself is under the Apache License 2.0 (LICENSE). The binary
+also contains the open-source crates below, each under the license or
+licenses named. Each license's full text follows, with the crates that use
+it.
+
+Licenses
+--------
+{{#each overview}}
+  {{{name}}} ({{{id}}}): {{{count}}} crate{{#if (gt count 1)}}s{{/if}}
+{{/each}}
+
+Crates
+------
+{{#each crates}}
+  {{{package.name}}} {{{package.version}}}: {{{license}}}
+{{/each}}
+{{#each licenses}}
+
+================================================================================
+{{{name}}} ({{{id}}})
+
+Used by:
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}
+{{/each}}
+
+{{{text}}}
+{{/each}}
