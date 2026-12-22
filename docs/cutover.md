@@ -474,6 +474,14 @@ doesn't start, or starts but never becomes ready, the old binary, the old
 unit, and this upgrade's own backup are put back automatically. `ferrite-bbs ready` and `status` (`ready yes`) say
 the same at any time, as does the web's `/health` (`"ready": true`).
 
+`status` and `ready` talk to whatever daemon is running, which may be
+another version (a build in `target/release`, or a binary replaced but not
+yet restarted). Fields one side doesn't know are skipped, and a listener
+state it doesn't know shows as `unknown` and never counts as listening. An
+answer it can't read at all is said as such ("is it a different version?"),
+not as no answer. When rehearsing an upgrade, also run the old CLI against
+the new service: `/usr/bin/ferrite-bbs.previous status`.
+
 To go back later:
 
 ```sh
