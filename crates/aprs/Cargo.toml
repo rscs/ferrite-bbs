@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 ferrite-core.workspace = true
 ferrite-config.workspace = true
+ferrite-net.workspace = true
 serde = { version = "1.0.230", features = ["derive"] }
 tokio = { version = "1.55.0", features = ["io-util", "net", "time", "sync", "macros", "rt", "fs"] }
 tracing = "0.1.45"

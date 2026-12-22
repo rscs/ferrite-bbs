@@ -160,6 +160,7 @@ async fn smtp_in_out_and_pop3() {
         give_up: Duration::from_secs(3600),
         unrecorded: Default::default(),
         internet_sender: None,
+        source: None,
     };
     assert_eq!(client.run_once().await, 1);
     assert_eq!(client.run_once().await, 0, "sent; nothing left");
@@ -306,6 +307,7 @@ async fn the_outbound_queue_finds_whats_due_and_never_resends() {
         give_up: Duration::from_secs(86_400 * 5),
         unrecorded: Default::default(),
         internet_sender: None,
+        source: None,
     };
     let tomorrow = jiff::Timestamp::now().as_second() + 86_400;
     for _ in 0..100 {
@@ -391,6 +393,7 @@ async fn an_unrecorded_delivery_survives_a_restart() {
         give_up: Duration::from_secs(86_400),
         unrecorded: Default::default(),
         internet_sender: None,
+        source: None,
     };
     let delivered =
         || async { far_store.call(|s| s.count(Table::Messages)).await.unwrap().unwrap() };
@@ -438,6 +441,7 @@ async fn a_late_deferral_keeps_its_retry_time() {
         give_up: Duration::from_secs(86_400),
         unrecorded: Default::default(),
         internet_sender: None,
+        source: None,
     };
     let id = queue_out(&store, "pat@elsewhere.example.org").await;
     inject(
@@ -573,6 +577,7 @@ fn client_to(store: &StoreHandle, smarthost: SocketAddr) -> ferrite_smtp::Client
         give_up: Duration::from_secs(86_400),
         unrecorded: Default::default(),
         internet_sender: None,
+        source: None,
     }
 }
 

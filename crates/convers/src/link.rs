@@ -34,6 +34,9 @@ pub struct Settings {
     /// The first wait before reconnecting; it doubles up to `max_backoff`.
     pub backoff: Duration,
     pub max_backoff: Duration,
+    /// Where the link comes from (`[convers] source`); `None` lets the
+    /// kernel choose.
+    pub source: Option<std::net::IpAddr>,
 }
 
 impl Settings {
@@ -43,6 +46,7 @@ impl Settings {
             idle: Duration::from_secs(15 * 60),
             backoff: Duration::from_secs(30),
             max_backoff: Duration::from_secs(10 * 60),
+            source: None,
         }
     }
 }
@@ -55,8 +59,10 @@ pub async fn run(hub: Arc<Hub>, settings: Settings, mut stop: watch::Receiver<bo
             return;
         }
         let started = tokio::time::Instant::now();
-        let connect =
-            tokio::time::timeout(Duration::from_secs(30), TcpStream::connect(&settings.address));
+        let connect = tokio::time::timeout(
+            Duration::from_secs(30),
+            ferrite_net::connect(&settings.address, settings.source),
+        );
         match tokio::select! { r = connect => r, _ = stop.changed() => return } {
             Ok(Ok(stream)) => {
                 tracing::info!(hub = %settings.address, "convers: link connected");

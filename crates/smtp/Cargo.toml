@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 ferrite-core.workspace = true
+ferrite-net.workspace = true
 ferrite-config.workspace = true
 ferrite-store.workspace = true
 ferrite-routing.workspace = true

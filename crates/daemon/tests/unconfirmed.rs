@@ -83,6 +83,7 @@ async fn after(how: Peer) -> (String, Vec<ferrite_store::Unresolved>) {
         give_up: Duration::from_secs(86400),
         unrecorded: Default::default(),
         internet_sender: None,
+        source: None,
     };
     let tried = tokio::time::timeout(Duration::from_secs(10), client.run_once()).await.unwrap();
     assert_eq!(tried, 1, "{how:?}");

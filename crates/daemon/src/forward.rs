@@ -1,7 +1,6 @@
 //! Forwarding in the daemon: answering partners that call in over telnet,
 //! calling partners on a schedule, and the daily expiry job.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -181,7 +180,7 @@ impl CallOne {
             Some(in_session) => {
                 let limit = self.settings.get().session_limit;
                 let session =
-                    call_partner(&self.fwd, self.node.as_ref(), &self.partner, &self.logins.logins);
+                    call_partner(&self.fwd, self.node.as_ref(), &self.partner, &self.logins);
                 let result = match tokio::time::timeout(limit, session).await {
                     Ok(r) => r,
                     Err(_) => Err(std::io::Error::new(
@@ -294,8 +293,9 @@ async fn call_partner(
     fwd: &Forwarder,
     node: Option<&crate::node::NodeHandle>,
     p: &Partner,
-    logins: &BTreeMap<String, ForwardLogin>,
+    round: &crate::reload::ForwardSettings,
 ) -> std::io::Result<ferrite_fwd::Summary> {
+    let logins = &round.logins;
     if let Some(dest) = netrom_target(p) {
         let node = node.ok_or_else(|| {
             std::io::Error::other("netrom connect, but no NET/ROM node is configured")
@@ -311,7 +311,14 @@ async fn call_partner(
         .get(&p.call.to_uppercase())
         .or_else(|| logins.get(&p.call))
         .ok_or_else(|| std::io::Error::other("no login for this partner in the secrets file"))?;
-    if raw { call_raw(fwd, p, &addr, login).await } else { call(fwd, p, &addr, login).await }
+    // The partner's own source, else [forward]'s. Never another: a call that
+    // can't be made from it fails.
+    let stream = open(&addr, p.source.or(round.source)).await?;
+    if raw {
+        call_raw(fwd, p, stream, &addr, login).await
+    } else {
+        call(fwd, p, stream, &addr, login).await
+    }
 }
 
 /// Why not to call now, if so.
@@ -366,8 +373,14 @@ fn ip_target(p: &Partner) -> Option<(bool, String)> {
 
 /// How the scheduler reaches `p`, for `check-config`: `Ok` with a
 /// description, or `Err` with what's wrong. `login` is whether the secrets
-/// file has a login for it; `node` whether `[netrom]` is configured.
-pub fn describe_connect(p: &Partner, login: bool, node: bool) -> Result<String, String> {
+/// file has a login for it; `node` whether `[netrom]` is configured;
+/// `source` is `[forward] source`.
+pub fn describe_connect(
+    p: &Partner,
+    login: bool,
+    node: bool,
+    source: Option<std::net::IpAddr>,
+) -> Result<String, String> {
     let Some(c) = p.connect.as_deref().map(str::trim).filter(|c| !c.is_empty()) else {
         return Ok("no connect line: waits to be called".into());
     };
@@ -384,8 +397,9 @@ pub fn describe_connect(p: &Partner, login: bool, node: bool) -> Result<String, 
             (false, true) => "telnet, B1 with 0xFF doubled (FBB's way)",
             (false, false) => "telnet",
         };
+        let from = p.source.or(source).map(|s| format!(", from {s}")).unwrap_or_default();
         return if login {
-            Ok(format!("{how} to {addr}"))
+            Ok(format!("{how} to {addr}{from}"))
         } else {
             Err(format!(
                 "connect = {c:?}, but the secrets file has no [forward.{}] login",
@@ -398,17 +412,23 @@ pub fn describe_connect(p: &Partner, login: bool, node: bool) -> Result<String, 
     ))
 }
 
+/// Connects to a partner at `addr`, from `source` if `[forward] source` is
+/// set, within a minute.
+async fn open(addr: &str, source: Option<std::net::IpAddr>) -> std::io::Result<TcpStream> {
+    let stream = tokio::time::timeout(Duration::from_secs(60), ferrite_net::connect(addr, source))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out"))??;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
 async fn call(
     fwd: &Forwarder,
     p: &Partner,
+    stream: TcpStream,
     addr: &str,
     login: &ForwardLogin,
 ) -> std::io::Result<ferrite_fwd::Summary> {
-    let stream =
-        tokio::time::timeout(Duration::from_secs(60), TcpStream::connect(addr)).await.map_err(
-            |_| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out"),
-        )??;
-    let _ = stream.set_nodelay(true);
     let mut t = TelnetTerminal::new(stream, format!("forward {addr}"));
     log_in(&mut t, login).await?;
     if p.b1_over_telnet {
@@ -424,14 +444,10 @@ async fn call(
 async fn call_raw(
     fwd: &Forwarder,
     p: &Partner,
+    stream: TcpStream,
     addr: &str,
     login: &ForwardLogin,
 ) -> std::io::Result<ferrite_fwd::Summary> {
-    let stream =
-        tokio::time::timeout(Duration::from_secs(60), TcpStream::connect(addr)).await.map_err(
-            |_| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out"),
-        )??;
-    let _ = stream.set_nodelay(true);
     let mut t = ferrite_telnet::RawTerminal::new(stream, format!("forward tcp {addr}"));
     t.write_text(&format!("{}\n", login.login)).await?;
     if let Some(pw) = &login.password {
@@ -656,6 +672,7 @@ mod tests {
             interval: std::time::Duration::from_secs(3600),
             max_sessions,
             session_limit: std::time::Duration::from_secs(limit_secs),
+            source: None,
         };
         let registry = std::sync::Arc::new(crate::registry::Registry::new("t".into(), &config));
         let sched = super::Scheduler {
@@ -670,6 +687,43 @@ mod tests {
         let running = tokio::spawn(super::scheduler(sched, kicks, stop));
         kick.send(None).await.unwrap();
         Two { fwd, registry, stop: stop_tx, running }
+    }
+
+    /// A partner's `source` overrides `[forward] source`; a source that
+    /// can't be used fails the call rather than going out from another
+    /// address (192.0.2.1 isn't this host's).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_partners_source_or_none_at_all() {
+        let near = forwarder("Q1ABC", &[("Q3DEF", "telnet 127.0.0.1:1")]);
+        let login =
+            |l: &str| ferrite_config::ForwardLogin { login: l.into(), password: Some("pw".into()) };
+        let round = |source: Option<std::net::IpAddr>| crate::reload::ForwardSettings {
+            generation: 0,
+            partners: vec![],
+            logins: [("Q3DEF".to_string(), login("Q1ABC"))].into(),
+            interval: std::time::Duration::from_secs(3600),
+            max_sessions: 1,
+            session_limit: std::time::Duration::from_secs(60),
+            source,
+        };
+        let unusable: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let mut p = near.routes.get().partner[0].clone();
+        p.connect = Some(format!("telnet {}", working_partner().await));
+
+        let e = super::call_partner(&near, None, &p, &round(Some(unusable))).await.unwrap_err();
+        assert!(e.to_string().contains("source 192.0.2.1"), "{e}");
+
+        p.source = Some([127, 0, 0, 1].into());
+        let s = super::call_partner(&near, None, &p, &round(Some(unusable))).await.unwrap();
+        assert_eq!(s.sent, 0, "called from the partner's own source");
+
+        p.connect = Some(format!("telnet {}", working_partner().await));
+        p.source = Some(unusable);
+        let e = super::call_partner(&near, None, &p, &round(None)).await.unwrap_err();
+        assert!(
+            e.to_string().contains("source 192.0.2.1"),
+            "the partner's, though [forward] has none"
+        );
     }
 
     /// Each partner's call is its own: one that logs in and then goes quiet
@@ -752,7 +806,8 @@ mod tests {
         p.after_login = vec!["BBS".into()];
         let login =
             ferrite_config::ForwardLogin { login: "Q1ABC".into(), password: Some("pw".into()) };
-        let summary = super::call_raw(&near, &p, &addr.to_string(), &login).await.unwrap();
+        let stream = super::open(&addr.to_string(), None).await.unwrap();
+        let summary = super::call_raw(&near, &p, stream, &addr.to_string(), &login).await.unwrap();
         let (first, their_sid, far_summary) = partner.await.unwrap();
         assert_eq!(first, ["Q1ABC", "pw", "BBS"], "login, password, after_login");
         assert!(super::Sid::parse(&their_sid).unwrap().b1(), "B1 offered: {their_sid}");
@@ -835,7 +890,9 @@ mod tests {
         p.b1_over_telnet = true;
         let login =
             ferrite_config::ForwardLogin { login: "Q1ABC".into(), password: Some("pw".into()) };
-        let summary = super::call(&near, &p, &addr.to_string(), &login).await.unwrap();
+        // From the loopback address given as [forward] source.
+        let stream = super::open(&addr.to_string(), Some([127, 0, 0, 1].into())).await.unwrap();
+        let summary = super::call(&near, &p, stream, &addr.to_string(), &login).await.unwrap();
         let (their_sid, far_summary) = partner.await.unwrap();
         assert!(super::Sid::parse(&their_sid).unwrap().b1(), "B1 offered: {their_sid}");
         assert_eq!((summary.sent, far_summary.received), (1, 1));

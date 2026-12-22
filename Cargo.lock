@@ -701,6 +701,7 @@ version = "0.1.0"
 dependencies = [
  "ferrite-config",
  "ferrite-core",
+ "ferrite-net",
  "serde",
  "tempfile",
  "tokio",
@@ -740,6 +741,7 @@ name = "ferrite-convers"
 version = "0.1.0"
 dependencies = [
  "ferrite-core",
+ "ferrite-net",
  "jiff",
  "tokio",
  "tracing",
@@ -769,6 +771,7 @@ dependencies = [
  "ferrite-import",
  "ferrite-irc",
  "ferrite-mailbox",
+ "ferrite-net",
  "ferrite-netrom",
  "ferrite-nntp",
  "ferrite-pop3",
@@ -870,6 +873,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrite-net"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "ferrite-netrom"
 version = "0.1.0"
 dependencies = [
@@ -918,6 +928,7 @@ dependencies = [
  "ferrite-config",
  "ferrite-core",
  "ferrite-mailbox",
+ "ferrite-net",
  "ferrite-routing",
  "ferrite-store",
  "ferrite-tls",

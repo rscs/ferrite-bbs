@@ -534,6 +534,10 @@ pub struct Smtp {
     /// accepted anyway). For clients that can't do TLS, on a trusted network.
     #[serde(default)]
     pub plaintext_auth: bool,
+    /// Outgoing mail (MX hosts or the smarthost) come from this address (one of this host's),
+    /// whatever the routing table would pick. Default: the kernel chooses.
+    #[serde(default)]
+    pub source: Option<std::net::IpAddr>,
 }
 
 impl Default for Smtp {
@@ -547,6 +551,7 @@ impl Default for Smtp {
             smarthost: None,
             give_up_hours: default_give_up_hours(),
             plaintext_auth: false,
+            source: None,
         }
     }
 }
@@ -606,6 +611,10 @@ pub struct Aprs {
     pub log: Option<PathBuf>,
     #[serde(default = "default_aprs_log_max")]
     pub log_max_bytes: u64,
+    /// The connection to the APRS-IS server comes from this address (one of this host's),
+    /// whatever the routing table would pick. Default: the kernel chooses.
+    #[serde(default)]
+    pub source: Option<std::net::IpAddr>,
 }
 
 fn default_aprs_log_max() -> u64 {
@@ -680,6 +689,10 @@ pub struct Convers {
     /// The channel `CONV` joins when none is given.
     #[serde(default)]
     pub default_channel: u16,
+    /// The link to the hub comes from this address (one of this host's),
+    /// whatever the routing table would pick. Default: the kernel chooses.
+    #[serde(default)]
+    pub source: Option<std::net::IpAddr>,
 }
 
 /// The BBS over SSH.
@@ -719,6 +732,10 @@ pub struct Forward {
     /// line. Allow for the largest messages over the slowest link.
     #[serde(default = "default_max_session_minutes")]
     pub max_session_minutes: u64,
+    /// Calls to partners by telnet or TCP come from this address (one of this host's),
+    /// whatever the routing table would pick. Default: the kernel chooses.
+    #[serde(default)]
+    pub source: Option<std::net::IpAddr>,
 }
 
 impl Default for Forward {
@@ -728,6 +745,7 @@ impl Default for Forward {
             hold_older_than_days: default_hold_days(),
             max_sessions: default_max_sessions(),
             max_session_minutes: default_max_session_minutes(),
+            source: None,
         }
     }
 }

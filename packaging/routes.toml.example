@@ -98,6 +98,9 @@ queues = ["q2xyz"]
 # connect = "telnet fbb.example.org:23"
 # b1_over_telnet = true
 # areas = ["tech"]
+# A partner reached over another network can be called from another of the
+# host's addresses: `source` here overrides [forward] source.
+# source = "198.51.100.10"
 
 [default]
 # Unmatched bulletins are filed by category (tech@ww -> tech).

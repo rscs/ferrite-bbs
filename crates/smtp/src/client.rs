@@ -12,7 +12,6 @@ use std::time::Duration;
 use ferrite_routing::SMTP_QUEUE;
 use ferrite_store::{QueuedMessage, StoreHandle};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 
 #[derive(Debug, Clone)]
 pub struct Client {
@@ -31,6 +30,8 @@ pub struct Client {
     /// How BBS senders are shown to the internet: the station's DNS name and
     /// call. `None` (no `[station] hostname`) sends them as they are.
     pub internet_sender: Option<InternetSender>,
+    /// `[smtp] source`: where outgoing connections come from.
+    pub source: Option<std::net::IpAddr>,
 }
 
 /// The station's DNS name and call, for [`internet_sender`].
@@ -417,7 +418,7 @@ impl Client {
         };
         let mut last = Attempt::Temporary("no hosts tried".into());
         for host in hosts {
-            last = send_to(&host, &self.hostname, from, to, &raw).await;
+            last = send_to(&host, self.source, &self.hostname, from, to, &raw).await;
             if !matches!(last, Attempt::Temporary(_)) {
                 break;
             }
@@ -493,14 +494,21 @@ fn classify(domain: &str, e: &hickory_resolver::net::NetError) -> Result<MailHos
     }
 }
 
-pub async fn send_to(host: &str, helo: &str, from: &str, to: &str, raw: &[u8]) -> Attempt {
+pub async fn send_to(
+    host: &str,
+    source: Option<std::net::IpAddr>,
+    helo: &str,
+    from: &str,
+    to: &str,
+    raw: &[u8],
+) -> Attempt {
     // Set once the end-of-data line is written: from then on, a missing reply
     // means the peer may have the message (F120).
     let ended = std::sync::atomic::AtomicBool::new(false);
     let unconfirmed =
         |how: &str| Attempt::Unconfirmed(format!("{host}: no reply after the end of data ({how})"));
     let work = async {
-        let stream = TcpStream::connect(host)
+        let stream = ferrite_net::connect(host, source)
             .await
             .map_err(|e| Attempt::Temporary(format!("{host}: {e}")))?;
         let (r, mut w) = stream.into_split();
@@ -690,6 +698,7 @@ mod tests {
         });
         let result = send_to(
             &addr,
+            Some([127, 0, 0, 1].into()),
             "q1abc.example.org",
             "q3def@q1abc.example.org",
             "pat@example.org",

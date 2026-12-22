@@ -8,7 +8,6 @@
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 use tokio::sync::watch;
 
 /// The `[aprs]` settings live in `ferrite-config` with the rest of the
@@ -141,9 +140,11 @@ async fn connect_and_serve(
     log: &mut PacketLog,
 ) -> std::io::Result<()> {
     let stream =
-        tokio::time::timeout(Duration::from_secs(30), TcpStream::connect(server)).await.map_err(
-            |_| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out"),
-        )??;
+        tokio::time::timeout(Duration::from_secs(30), ferrite_net::connect(server, cfg.source))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out")
+            })??;
     let (r, mut w) = stream.into_split();
     let mut r = BufReader::new(r);
     w.write_all(format!("{}\r\n", login_line(call, passcode, cfg.filter.as_deref())).as_bytes())

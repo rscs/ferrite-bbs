@@ -84,6 +84,13 @@ guest_login = true
 # MX lookup, or through a smarthost if set.
 # smarthost = "mail.example.org:25"
 # give_up_hours = 120
+# Outgoing mail comes from this address of the host, whatever the routing
+# table would pick; without it the kernel chooses. Each outgoing service has
+# a `source` like this ([forward], [convers], [aprs], and each partner in
+# routes.toml). A connection that can't be made from it fails; it never goes
+# out from another address. Keeping 44Net traffic off the internet when the
+# tunnel is down is the routing table's job: see docs/cutover.md.
+# source = "192.0.2.130"
 
 [pop3]
 # POP3 for mail apps: the user's personal mailbox. With [tls], passwords wait
@@ -117,6 +124,7 @@ guest_login = true
 # host = "q1abc"
 # link = "hub.example.org:3600"
 # default_channel = 0
+# source = "192.0.2.130"        # where the link to the hub comes from
 
 [irc]
 # IRC for chat clients. #9090 is convers channel 9090. Log in with a BBS
@@ -153,6 +161,9 @@ guest_login = true
 # End a session still going after this long; it's tried again next round.
 # Allow for the largest messages over the slowest link.
 # max_session_minutes = 60
+# Calls to partners by telnet or TCP come from this address (a partner's own
+# `source` in routes.toml overrides it). NET/ROM calls don't use it.
+# source = "192.0.2.130"
 
 [expire]
 # Kill bulletins older than this, daily at `at` (UTC). 0 turns expiry off.
@@ -170,6 +181,7 @@ guest_login = true
 # server = "rotate.aprs2.net:14580"
 # callsign = "Q1ABC-4"
 # filter = "r/41.05/-73.80/50"
+# source = "198.51.100.10"      # where the connection to the server comes from
 # log = "aprs.log"              # rotated at log_max_bytes (default 5 MB)
 #
 # [aprs.beacon]

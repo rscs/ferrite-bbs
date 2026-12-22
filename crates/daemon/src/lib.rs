@@ -148,7 +148,10 @@ pub async fn run_until(
             "convers link",
             ferrite_convers::link::run(
                 chat.clone(),
-                ferrite_convers::link::Settings::new(addr.clone()),
+                ferrite_convers::link::Settings {
+                    source: config.convers.source,
+                    ..ferrite_convers::link::Settings::new(addr.clone())
+                },
                 stop_rx.clone(),
             ),
         );
@@ -356,6 +359,7 @@ pub async fn run_until(
         store: mailbox.store.clone(),
         hostname: hostname.clone(),
         smarthost: config.smtp.smarthost.clone(),
+        source: config.smtp.source,
         give_up: std::time::Duration::from_secs(config.smtp.give_up_hours * 3600),
         unrecorded: Default::default(),
         // With a DNS name, BBS senders go out as addresses there, so replies

@@ -136,6 +136,7 @@ async fn a_failed_poll_isnt_an_empty_queue() {
         give_up: std::time::Duration::from_secs(86_400),
         unrecorded: Default::default(),
         internet_sender: None,
+        source: None,
     };
     let stopped = ferrite_store::StoreHandle::spawn(Store::open_in_memory().unwrap());
     stopped.shutdown();

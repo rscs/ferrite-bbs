@@ -67,6 +67,8 @@ pub struct ForwardSettings {
     pub max_sessions: usize,
     /// How long one session may take, in all.
     pub session_limit: Duration,
+    /// `[forward] source`: where telnet and TCP calls come from.
+    pub source: Option<std::net::IpAddr>,
 }
 
 impl ForwardSettings {
@@ -79,6 +81,7 @@ impl ForwardSettings {
             interval: forward_interval(config),
             max_sessions: config.forward.max_sessions.max(1),
             session_limit: session_limit(config),
+            source: config.forward.source,
         }
     }
 }
@@ -198,6 +201,7 @@ impl Reloader {
             interval: forward_interval(new),
             max_sessions: new.forward.max_sessions.max(1),
             session_limit: session_limit(new),
+            source: new.forward.source,
         });
         self.expire.set(new.expire.clone());
         for (live, of) in &self.permits {

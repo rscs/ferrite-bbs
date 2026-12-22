@@ -386,6 +386,20 @@ fn check_config(config_path: PathBuf, database: bool) -> anyhow::Result<ExitCode
                 println!("  articles  NNTP POST up to {} bytes ([smtp] max_size)", c.smtp.max_size);
             }
             println!("  admin     {}", loaded.admin_socket().display());
+            let sources = [
+                ("[forward]", c.forward.source),
+                ("[smtp]", c.smtp.source),
+                ("[convers]", c.convers.source),
+                ("[aprs]", c.aprs.source),
+            ];
+            for (section, source) in sources {
+                if let Some(s) = source {
+                    println!("  source    {section} {s}");
+                    if !ferrite_net::is_local(s) {
+                        eprintln!("warning: {section}: {}", not_local(s));
+                    }
+                }
+            }
             let routes = &loaded.config.paths.routes_file;
             if !routes.exists() {
                 println!("  routes    {} (not found; built-in defaults)", routes.display());
@@ -424,7 +438,11 @@ fn check_config(config_path: PathBuf, database: bool) -> anyhow::Result<ExitCode
                         let login = logins.contains_key(&p.call.to_uppercase())
                             || logins.contains_key(&p.call);
                         let relay = if p.relay { ", relay (own JNOS)" } else { "" };
-                        match ferrite_daemon::forward::describe_connect(p, login, node) {
+                        if let Some(s) = p.source.filter(|s| !ferrite_net::is_local(*s)) {
+                            eprintln!("warning: partner {}: {}", p.call, not_local(s));
+                        }
+                        let source = loaded.config.forward.source;
+                        match ferrite_daemon::forward::describe_connect(p, login, node, source) {
                             Ok(how) => {
                                 println!("  partner   {}: {how}{relay}", p.call);
                                 if p.relay && how.starts_with("NET/ROM") {
@@ -465,6 +483,14 @@ fn check_config(config_path: PathBuf, database: bool) -> anyhow::Result<ExitCode
             Ok(ExitCode::FAILURE)
         }
     }
+}
+
+/// The warning for a `source` this host doesn't have (yet): a warning, not
+/// an error, since a tunnel's address may come after the check.
+fn not_local(s: std::net::IpAddr) -> String {
+    format!(
+        "source {s} isn't an address of this host now: connections from it will fail (never going out from another address) until it is"
+    )
 }
 
 /// Sends a control request to the running daemon and prints its answer.

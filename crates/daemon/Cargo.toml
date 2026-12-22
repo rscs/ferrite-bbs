@@ -29,6 +29,7 @@ tempfile = "3.27.0"
 ferrite-routing.workspace = true
 ferrite-mailbox.workspace = true
 ferrite-telnet.workspace = true
+ferrite-net.workspace = true
 ferrite-smtp.workspace = true
 ferrite-pop3.workspace = true
 ferrite-fwd.workspace = true

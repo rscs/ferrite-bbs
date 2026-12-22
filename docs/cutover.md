@@ -396,6 +396,35 @@ against JNOS on the air.
 3. **Move JNOS's address to the host,** e.g. `ip addr add 192.0.2.130/32 dev lo`,
    made persistent. Keep any policy routing rule that sends that address out
    the WireGuard interface.
+   - **Outgoing connections.** JNOS sent everything from its own address.
+     ferrite uses the host's stack, so set `source = "192.0.2.130"` in each
+     section whose connections should come from it: `[forward]` (or per
+     partner in `routes.toml`), `[smtp]`, `[convers]`, `[aprs]`. A service
+     reaching the internet over the LAN (a smarthost, APRS-IS) leaves it
+     unset, or names the LAN address. `check-config` lists each source and
+     warns about one the host doesn't have.
+   - **Never out the internet when the tunnel is down.** A connection given
+     a source either comes from it or fails: ferrite never tries another
+     address. But when the WireGuard interface goes down its routes go with
+     it, and the kernel then looks further: the policy rule's table has
+     nothing, the main table's default route matches, and 44Net traffic
+     (AXIP included) would leave by the internet connection. Routes that
+     don't depend on the interface stop that, kept at the lowest priority so
+     the tunnel's own routes win while it's up:
+     ```sh
+     # The policy rule's table (here 44): a lookup ends here, never in main.
+     ip route add unreachable default table 44 metric 4294967295
+     # The main table: 44Net never by the default route. Use the same
+     # prefixes as the tunnel's routes: a narrower unreachable route would
+     # win over a wider tunnel route even while the tunnel is up.
+     ip route add unreachable 44.0.0.0/9 metric 4294967295
+     ip route add unreachable 44.128.0.0/10 metric 4294967295
+     ```
+     Make them persistent independently of the tunnel (they have no
+     interface, so they stay when it goes down), e.g. a oneshot unit ordered
+     before `wg-quick@wg0`. Check with the tunnel up: `ip route get
+     192.0.2.1 from 192.0.2.130` names `wg0`. In a maintenance window, with
+     it down, the same command says `unreachable`.
 4. **Configure the port in `ferrite.toml`:**
    ```toml
    [netrom]

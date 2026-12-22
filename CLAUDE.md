@@ -11,6 +11,7 @@ Cargo workspace; crates live in `crates/`:
 | Crate | Package | Contents |
 |---|---|---|
 | `core` | `ferrite-core` | Callsign, BID, message type, destination address classifier. No I/O. |
+| `net` | `ferrite-net` | Outgoing TCP from a chosen source address (each outgoing service's `source`, and each partner's); never falls back to another address. |
 | `config` | `ferrite-config` | TOML schema, strict parsing with file:line:column errors, secrets file. |
 | `store` | `ferrite-store` | SQLite schema and migrations. Messages are stored byte for byte; per-area UIDs, holds, and kills; read marks; BID history; White Pages. Synchronous API, and an async handle with bounded admission (`read` jobs are skipped once abandoned; `call` jobs always finish). |
 | `routing` | `ferrite-routing` | Routing engine (classify, then per-class rule sections; aliases; partner queues; forward sets; trace), `routes.toml` schema, JNOS `rewrite`/`alias`/`forward.bbs` translator. |
@@ -34,7 +35,7 @@ Cargo workspace; crates live in `crates/`:
 | `daemon` | `ferrite-daemon` | Binary `ferrite-bbs`: `run`, `check-config` (and `--database`), `status`, `ready`, `import-jnos`, `translate-jnos`, `convert-jnos-config`, `route simulate`, `user` (and `user key`, `user totp`), `forward kick`, `forward requeue` (by delivery: `--to`, `--all`), `forward unresolved`, `storage` (visible vs retained; purge), `nodes broadcast`, `reload` (also SIGHUP; `reload.rs` says what's live); the forwarding scheduler (each partner's call its own task, at most `[forward] max_sessions` at once, within `max_session_minutes`; none while a partner is in session either way); the telnet listener; logging; admin socket or pipe; listener registry. |
 
 Layers, each depending only on the ones above it:
-1. `core`, `store`, `tls`, `ax25`
+1. `core`, `store`, `tls`, `ax25`, `net`
 2. `config` (needs only `core` and `ax25`, to check calls as the node reads them), `routing`, `convers`, `import`, `axip`, `netrom`
 3. `mailbox`, and services that need only config (`aprs`)
 4. front ends: `telnet`, `ssh`, `smtp`, `pop3`, `imap`, `nntp`, `web`, `irc`, `fwd`

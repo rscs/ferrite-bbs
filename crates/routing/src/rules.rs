@@ -191,6 +191,10 @@ pub struct Partner {
     /// B1 unescaped.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub b1_over_telnet: bool,
+    /// Where calls to this partner by telnet or TCP come from, overriding
+    /// `[forward] source`: for a partner reached over another network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<std::net::IpAddr>,
 }
 
 impl Routes {
