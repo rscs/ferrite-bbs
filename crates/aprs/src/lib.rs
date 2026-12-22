@@ -324,7 +324,10 @@ impl PacketLog {
             .open(path)
             .await
             .map_err(|e| ("opening", e))?;
-        f.write_all(format!("{stamp} {text}\n").as_bytes()).await.map_err(|e| ("writing", e))
+        f.write_all(format!("{stamp} {text}\n").as_bytes()).await.map_err(|e| ("writing", e))?;
+        // Tokio can finish a file write in the background. Observe its result
+        // before reporting recovery or checking the size for rotation.
+        f.flush().await.map_err(|e| ("flushing", e))
     }
 
     /// Moves the log to `<log>.1` once it's past the size limit.

@@ -74,6 +74,13 @@ fn check_config_says_how_each_partner_is_reached() {
     std::fs::write(d.join("secrets.toml"), "[forward.Q2XYZ]\nlogin = 'Q2XYZ'\npassword = 'x'\n")
         .unwrap();
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(d.join("secrets.toml"), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+
     // The secrets file is there but not named: no login, and a warning.
     let (out, err) = write("", telnet);
     assert!(out.contains("partner   Q2XYZ: can't call out, relay (own JNOS)"), "{out}");
