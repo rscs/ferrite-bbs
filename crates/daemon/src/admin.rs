@@ -140,8 +140,26 @@ pub async fn request(endpoint: &Path, req: &Request) -> anyhow::Result<Response>
     if line.is_empty() {
         bail!("the daemon closed the connection without answering");
     }
-    serde_json::from_str(&line).context("the daemon's response wasn't valid JSON")
+    serde_json::from_str(&line).map_err(|e| anyhow::Error::new(Unreadable(e.to_string())))
 }
+
+/// The daemon answered, but this program couldn't read the answer: most
+/// likely a different version (A36.2). Told apart from no answer at all.
+#[derive(Debug)]
+pub struct Unreadable(pub String);
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the daemon answered, but this ferrite-bbs couldn't read its reply ({}); \
+             is it a different version?",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for Unreadable {}
 
 #[cfg(unix)]
 mod imp {

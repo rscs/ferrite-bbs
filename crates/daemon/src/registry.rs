@@ -32,6 +32,10 @@ pub enum ListenerState {
     Failed {
         error: String,
     },
+    /// A state this program doesn't know, from a newer daemon (A36.2): read
+    /// rather than refused, and never counted as listening.
+    #[serde(other)]
+    Unknown,
 }
 
 /// The status report returned by the admin `status` command.
@@ -69,8 +73,12 @@ pub struct StatusReport {
     /// The generation the last forwarding round used.
     #[serde(default)]
     pub forward_generation: Option<u64>,
+    /// Every list defaults to empty, so a daemon that sends fewer of them
+    /// still reads (A36.2).
+    #[serde(default)]
     pub listeners: Vec<ListenerInfo>,
     /// AX.25 links to NET/ROM neighbors.
+    #[serde(default)]
     pub links: Vec<LinkInfo>,
     /// Forwarding partners.
     #[serde(default)]
@@ -82,6 +90,7 @@ pub struct StatusReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partners_error: Option<String>,
     /// Connections in progress.
+    #[serde(default)]
     pub sessions: Vec<SessionInfo>,
     /// Places for connections: the overall limit first, then each service's,
     /// then HTTPS handshakes; with what's in use and what was turned away

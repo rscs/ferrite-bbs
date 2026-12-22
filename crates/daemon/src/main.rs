@@ -461,8 +461,14 @@ fn ready(config_path: PathBuf, socket: Option<PathBuf>, wait: u64) -> anyhow::Re
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
     let rt = runtime()?;
     loop {
+        let mut unreadable = None;
         let report = match rt.block_on(admin::request(&endpoint, &Request::Status)) {
             Ok(Response::Status(r)) => Some(r),
+            Err(e) => {
+                // An answer this program can't read isn't "no answer" (A36.2).
+                unreadable = e.downcast_ref::<admin::Unreadable>().map(|u| u.to_string());
+                None
+            }
             _ => None,
         };
         if let Some(r) = &report
@@ -473,14 +479,29 @@ fn ready(config_path: PathBuf, socket: Option<PathBuf>, wait: u64) -> anyhow::Re
         }
         if std::time::Instant::now() >= deadline {
             match report {
-                None => eprintln!("not ready: no answer from {}", endpoint.display()),
+                None => match unreadable {
+                    Some(why) => eprintln!("not ready: {why}"),
+                    None => eprintln!("not ready: no answer from {}", endpoint.display()),
+                },
                 Some(r) => {
+                    let mut said = false;
                     for l in r.listeners.iter().filter(|l| l.state != ListenerState::Listening) {
                         let why = match &l.state {
                             ListenerState::Failed { error } => error.clone(),
+                            ListenerState::Unknown => {
+                                "in a state this ferrite-bbs doesn't know".into()
+                            }
                             _ => "not started".into(),
                         };
                         eprintln!("not ready: {} {}: {why}", l.name, l.address);
+                        said = true;
+                    }
+                    for w in &r.stopped_workers {
+                        eprintln!("not ready: {} {}", w.name, w.how);
+                        said = true;
+                    }
+                    if !said {
+                        eprintln!("not ready: the daemon says it isn't (still starting?)");
                     }
                 }
             }
@@ -995,6 +1016,7 @@ fn print_status(r: &StatusReport) {
             ListenerState::Stopped => "stopped".to_string(),
             ListenerState::Listening => "listening".to_string(),
             ListenerState::Failed { error } => format!("FAILED: {error}"),
+            ListenerState::Unknown => "unknown (a newer daemon?)".to_string(),
         };
         println!("  {:<8} {:<5} {:<40} {state}", l.name, l.transport, l.address);
     }

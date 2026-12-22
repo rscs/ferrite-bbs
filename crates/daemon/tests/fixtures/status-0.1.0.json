@@ -1,0 +1,186 @@
+{
+  "version": "0.1.0",
+  "build": "0.1.0 (0123456789ab, rustc 1.99.1, x86_64-unknown-linux-gnu)",
+  "pid": 4242,
+  "started_at": "2026-12-22T05:00:00Z",
+  "uptime_seconds": 60,
+  "config_path": "/etc/ferrite-bbs/ferrite.toml",
+  "config": {
+    "access": {
+      "permit": [
+        "44.0.0.0/9",
+        "44.128.0.0/10",
+        "127.0.0.0/8",
+        "::1/128"
+      ]
+    },
+    "admin": {
+      "socket": null
+    },
+    "aprs": {
+      "beacon": {
+        "ambiguity": 0,
+        "comment": null,
+        "interval_minutes": 10,
+        "latitude": null,
+        "longitude": null,
+        "position": null,
+        "status": null,
+        "symbol": "/B"
+      },
+      "callsign": null,
+      "filter": null,
+      "log": null,
+      "log_max_bytes": 0,
+      "server": null
+    },
+    "axip": [],
+    "convers": {
+      "default_channel": 0,
+      "host": null,
+      "link": null
+    },
+    "expire": {
+      "at": "02:15",
+      "bulletin_days": 30,
+      "purge_after_days": 0
+    },
+    "finger": {
+      "listen": [],
+      "listen_tls": [],
+      "permit": null
+    },
+    "forward": {
+      "hold_older_than_days": 30,
+      "interval_minutes": 30
+    },
+    "imap": {
+      "listen": [],
+      "listen_tls": [],
+      "permit": null
+    },
+    "irc": {
+      "listen": [],
+      "listen_tls": [],
+      "permit": null
+    },
+    "limits": {
+      "connections": 512,
+      "handshakes": 32,
+      "per_service": 128
+    },
+    "log": {
+      "format": "text",
+      "level": "info",
+      "subsystems": {}
+    },
+    "mailbox": {
+      "gateway": [],
+      "guest_login": true,
+      "info": null
+    },
+    "netrom": {
+      "alias": "",
+      "broadcast_minutes": 0,
+      "call": null,
+      "min_obsolescence_broadcast": 0,
+      "min_quality": 0,
+      "obsolescence": 0,
+      "port_quality": 0,
+      "retries": 0,
+      "timeout_seconds": 0,
+      "ttl": 0,
+      "window": 0
+    },
+    "nntp": {
+      "listen": [],
+      "listen_tls": [],
+      "permit": null
+    },
+    "paths": {
+      "data_dir": "data",
+      "routes_file": "routes.toml",
+      "secrets_file": null
+    },
+    "pop3": {
+      "listen": [],
+      "listen_tls": [],
+      "permit": null,
+      "plaintext_auth": false
+    },
+    "smtp": {
+      "give_up_hours": 120,
+      "listen": [],
+      "listen_tls": [],
+      "max_size": 2097152,
+      "permit": null,
+      "plaintext_auth": false,
+      "relay": [
+        "44.0.0.0/9",
+        "44.128.0.0/10"
+      ],
+      "smarthost": null
+    },
+    "ssh": {
+      "host_key": null,
+      "listen": [],
+      "permit": null
+    },
+    "station": {
+      "callsign": "Q1ABC",
+      "hierarchy": null,
+      "hostname": null,
+      "isolated": true
+    },
+    "telnet": {
+      "listen": [
+        "0.0.0.0:2300"
+      ],
+      "permit": null
+    },
+    "tls": null,
+    "web": {
+      "listen": [],
+      "listen_tls": [],
+      "permit": null
+    },
+    "wp": {
+      "age_days": 180,
+      "destinations": [],
+      "update_hours": 12
+    }
+  },
+  "ready": true,
+  "reloaded_at": null,
+  "pending_restart": [],
+  "config_generation": 0,
+  "forward_generation": null,
+  "listeners": [
+    {
+      "name": "telnet",
+      "transport": "tcp",
+      "address": "0.0.0.0:2300",
+      "state": {
+        "state": "listening"
+      }
+    }
+  ],
+  "links": [],
+  "partners": [],
+  "partners_refreshed_at": null,
+  "sessions": [],
+  "capacity": [
+    {
+      "name": "connections",
+      "limit": 512,
+      "active": 0,
+      "refused": 0
+    },
+    {
+      "name": "https handshakes",
+      "limit": 32,
+      "active": 0,
+      "refused": 0
+    }
+  ]
+}
