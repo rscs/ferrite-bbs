@@ -158,11 +158,22 @@ fn ferrite_receives_the_reordered_link_without_rej_storms() {
         .filter(|(_, f)| f.dest.call() != "NODES")
         .collect();
     // The link is between the station that answers SABM and the one that
-    // sends it.
-    let (_, sabm) = frames
-        .iter()
-        .find(|(_, f)| matches!(f.control, Control::U { kind: Unnumbered::Sabm, .. }))
-        .expect("a SABM in the capture");
+    // sends it. A capture that started with the link already up has none,
+    // and the link can't be joined part way (its sequence numbers would be
+    // guesses), so this replay needs one that includes the link coming up.
+    // It fails rather than pass without having run (F107).
+    let Some((_, sabm)) =
+        frames.iter().find(|(_, f)| matches!(f.control, Control::U { kind: Unnumbered::Sabm, .. }))
+    else {
+        let i_frames =
+            frames.iter().filter(|(_, f)| matches!(f.control, Control::I { .. })).count();
+        panic!(
+            "this capture has no SABM: the link was already up when it began ({i_frames} I \
+             frames seen), so the reorder replay can't run on it. Capture from before the \
+             link connects (restart the link, or start the capture first). The other capture \
+             checks are separate tests and ran."
+        );
+    };
     let (us, them) = (sabm.dest.clone(), sabm.source.clone());
     let jnos_rejs = frames
         .iter()
