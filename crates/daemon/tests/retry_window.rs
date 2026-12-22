@@ -40,6 +40,7 @@ fn client(store: &StoreHandle, peer: String, give_up: Duration) -> ferrite_smtp:
         smarthost: Some(peer),
         give_up,
         unrecorded: Default::default(),
+        internet_sender: None,
     }
 }
 

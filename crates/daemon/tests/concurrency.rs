@@ -66,6 +66,7 @@ fn client(store: &StoreHandle, far: std::net::SocketAddr) -> ferrite_smtp::Clien
         smarthost: Some(far.to_string()),
         give_up: Duration::from_secs(86_400),
         unrecorded: Default::default(),
+        internet_sender: None,
     }
 }
 

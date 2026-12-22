@@ -28,6 +28,88 @@ pub struct Client {
     /// The delivery itself stays `offered` in the store meanwhile, so it isn't
     /// sent again, not even after a restart.
     pub unrecorded: std::sync::Arc<std::sync::Mutex<Unrecorded>>,
+    /// How BBS senders are shown to the internet: the station's DNS name and
+    /// call. `None` (no `[station] hostname`) sends them as they are.
+    pub internet_sender: Option<InternetSender>,
+}
+
+/// The station's DNS name and call, for [`internet_sender`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InternetSender {
+    /// `[station] hostname`: replies come back here, to the SMTP listener.
+    pub domain: String,
+    /// The station's callsign, without SSID.
+    pub station: String,
+}
+
+/// The sender address the internet should see for a message from `from`, or
+/// `None` to send it as it is (it's an internet address already). A BBS
+/// address can't be replied to from the internet: `user@Q1ABC.#NYC.NY.USA.NOAM`
+/// isn't a DNS name. So a user of this station becomes `user@hostname`, and
+/// a user elsewhere `user%their.bbs.address@hostname`, as JNOS does, which
+/// the SMTP server routes on (`%` source route) when a reply comes back.
+pub fn internet_sender(from: &str, s: &InternetSender) -> Option<String> {
+    use ferrite_core::address::{Address, Classifier};
+    let from = from.trim();
+    if from.is_empty() {
+        return None;
+    }
+    let classified = Classifier::default().classify(from, None).ok()?;
+    let (user, bbs) = match classified.address {
+        Address::Internet { .. } => return None,
+        Address::Hierarchical { user, bbs, .. } => (user, bbs),
+        Address::Bare { user, bbs } => (user, bbs),
+        Address::Flood { category, .. } => (category, None),
+        Address::Nts { zip, .. } => (zip, None),
+    };
+    let ours = bbs.as_deref().is_none_or(|b| b.eq_ignore_ascii_case(&s.station));
+    let domain = s.domain.to_ascii_lowercase();
+    if ours {
+        Some(format!("{user}@{domain}"))
+    } else {
+        let (_, host) = from.rsplit_once('@')?;
+        Some(format!("{user}%{}@{domain}", host.to_ascii_lowercase()))
+    }
+}
+
+/// `raw` with `old` replaced by `new` in its `From:` header (only there, and
+/// without regard to case), so a reply goes where the envelope says. The
+/// stored message isn't changed: this is the copy sent.
+pub fn rewrite_from_header(raw: &[u8], old: &str, new: &str) -> Vec<u8> {
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .or_else(|| raw.windows(2).position(|w| w == b"\n\n"))
+        .unwrap_or(raw.len());
+    let (head, body) = raw.split_at(end);
+    let old_l = old.to_ascii_lowercase().into_bytes();
+    let mut out = Vec::with_capacity(raw.len() + new.len());
+    let mut in_from = false;
+    for line in head.split_inclusive(|&b| b == b'\n') {
+        let folded = line.first().is_some_and(|b| *b == b' ' || *b == b'\t');
+        in_from = if folded {
+            in_from
+        } else {
+            line.len() >= 5 && line[..5].eq_ignore_ascii_case(b"from:")
+        };
+        if !in_from {
+            out.extend_from_slice(line);
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        let mut i = 0;
+        while i < line.len() {
+            if !old_l.is_empty() && lower[i..].starts_with(&old_l) {
+                out.extend_from_slice(new.as_bytes());
+                i += old_l.len();
+            } else {
+                out.push(line[i]);
+                i += 1;
+            }
+        }
+    }
+    out.extend_from_slice(body);
+    out
 }
 
 /// An outcome waiting to be recorded: state, next attempt, and what an
@@ -325,10 +407,17 @@ impl Client {
                 Err(e) => return Attempt::Temporary(format!("{domain}: DNS: {e}")),
             },
         };
-        let from = m.from_addr.as_deref().unwrap_or("");
+        let stored_from = m.from_addr.as_deref().unwrap_or("");
+        let shown = self.internet_sender.as_ref().and_then(|s| internet_sender(stored_from, s));
+        let (from, raw) = match &shown {
+            Some(f) => {
+                (f.as_str(), std::borrow::Cow::Owned(rewrite_from_header(&m.raw, stored_from, f)))
+            }
+            None => (stored_from, std::borrow::Cow::Borrowed(&m.raw[..])),
+        };
         let mut last = Attempt::Temporary("no hosts tried".into());
         for host in hosts {
-            last = send_to(&host, &self.hostname, from, to, &m.raw).await;
+            last = send_to(&host, &self.hostname, from, to, &raw).await;
             if !matches!(last, Attempt::Temporary(_)) {
                 break;
             }
@@ -610,6 +699,40 @@ mod tests {
         assert_eq!(result, Attempt::Sent);
         let seen = server.await.unwrap();
         assert_eq!(&seen[..5], ["EHLO", "HELO", "MAIL", "RCPT", "DATA"]);
+    }
+
+    /// BBS senders get an address the internet can reply to; internet ones
+    /// go as they are.
+    #[test]
+    fn internet_senders() {
+        let s = InternetSender { domain: "BBS.example.org".into(), station: "Q1ABC".into() };
+        for (from, shown) in [
+            ("q3def", Some("q3def@bbs.example.org")),
+            ("q3def@q1abc", Some("q3def@bbs.example.org")),
+            ("q3def@q1abc.#nyc.ny.usa.noam", Some("q3def@bbs.example.org")),
+            ("Q3DEF@Q1ABC.#NYC.NY.USA.NOAM", Some("q3def@bbs.example.org")),
+            (
+                "q5jkl@q2xyz.#rich.ny.usa.noam",
+                Some("q5jkl%q2xyz.#rich.ny.usa.noam@bbs.example.org"),
+            ),
+            ("q5jkl@q2xyz", Some("q5jkl%q2xyz@bbs.example.org")),
+            ("pat@example.org", None),
+            ("pat@mail.example.org", None),
+            ("", None),
+        ] {
+            assert_eq!(internet_sender(from, &s).as_deref(), shown, "{from}");
+        }
+    }
+
+    /// Only the From: header changes, folded lines included, whatever the case.
+    #[test]
+    fn the_from_header_is_rewritten_alone() {
+        let raw = b"Date: x\r\nFrom: Pat\r\n <Q3DEF@q1abc.#NYC.ny.usa.noam>\r\nTo: q3def@q1abc.#nyc.ny.usa.noam\r\n\r\nq3def@q1abc.#nyc.ny.usa.noam wrote\r\n";
+        let out = rewrite_from_header(raw, "q3def@q1abc.#nyc.ny.usa.noam", "q3def@bbs.example.org");
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Date: x\r\nFrom: Pat\r\n <q3def@bbs.example.org>\r\nTo: q3def@q1abc.#nyc.ny.usa.noam\r\n\r\nq3def@q1abc.#nyc.ny.usa.noam wrote\r\n"
+        );
     }
 
     #[test]

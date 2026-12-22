@@ -28,6 +28,23 @@ fn preflight(extra: &str) -> (bool, String) {
     (out.status.success(), text)
 }
 
+/// Internet mail without `[station] hostname` would go out from BBS
+/// addresses nobody can reply to: check-config says so. With it, no warning.
+#[test]
+fn internet_mail_without_a_hostname_is_warned_about() {
+    for (hostname, warned) in [("", true), ("hostname = 'bbs.example.org'\n", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bbs.toml");
+        std::fs::write(&path, format!("[station]\ncallsign = 'Q1ABC'\n{hostname}")).unwrap();
+        std::fs::write(dir.path().join("routes.toml"), "[[internet]]\ndeliver = ['!smtp']\n")
+            .unwrap();
+        let out = bin().arg("--config").arg(&path).arg("check-config").output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        assert_eq!(err.contains("set [station] hostname"), warned, "{hostname:?}: {err}");
+    }
+}
+
 /// F59: an expiry time that isn't a time of day is refused, not replaced.
 #[test]
 fn an_impossible_expiry_time_is_refused() {

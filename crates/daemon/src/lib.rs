@@ -357,6 +357,14 @@ pub async fn run_until(
         smarthost: config.smtp.smarthost.clone(),
         give_up: std::time::Duration::from_secs(config.smtp.give_up_hours * 3600),
         unrecorded: Default::default(),
+        // With a DNS name, BBS senders go out as addresses there, so replies
+        // come back to the SMTP listener.
+        internet_sender: config.station.hostname.clone().map(|domain| {
+            ferrite_smtp::InternetSender {
+                domain,
+                station: config.station.callsign.base().to_string(),
+            }
+        }),
     };
     if !isolated {
         workers.spawn(

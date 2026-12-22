@@ -339,6 +339,22 @@ fn run(config_path: PathBuf) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Whether any rule (or default) sends mail out by SMTP.
+fn sends_internet_mail(r: &ferrite_routing::Routes) -> bool {
+    let d = &r.default;
+    let defaults = [&d.local, &d.flood, &d.hierarchical, &d.bare, &d.nts, &d.internet];
+    r.sender
+        .iter()
+        .chain(&r.local_rules)
+        .chain(&r.flood)
+        .chain(&r.hierarchical)
+        .chain(&r.bare)
+        .chain(&r.nts)
+        .chain(&r.internet)
+        .chain(defaults)
+        .any(|rule| rule.deliver.iter().any(|t| t.eq_ignore_ascii_case("!smtp")))
+}
+
 fn check_config(config_path: PathBuf, database: bool) -> anyhow::Result<ExitCode> {
     match ferrite_config::load(&config_path) {
         Ok(loaded) if database => {
@@ -390,6 +406,14 @@ fn check_config(config_path: PathBuf, database: bool) -> anyhow::Result<ExitCode
                         r.alias.len(),
                         r.partner.len()
                     );
+                    if loaded.config.station.hostname.is_none() && sends_internet_mail(&r) {
+                        eprintln!(
+                            "warning: internet mail (\"!smtp\") goes out from BBS addresses \
+                             such as user@{}.#..., which can't be replied to from the \
+                             internet; set [station] hostname to send from user@hostname",
+                            loaded.config.station.callsign.base().to_ascii_lowercase()
+                        );
+                    }
                     // How each partner is reached, so a Stage A relay or a
                     // Stage B NET/ROM route can be checked before it's used
                     // (F116, F117). A problem is a warning: the partner can

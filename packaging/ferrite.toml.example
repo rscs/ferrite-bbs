@@ -12,6 +12,11 @@ callsign = "Q1ABC"
 # A test server: nothing goes out (no forwarding calls, internet mail,
 # APRS-IS, convers link, or AXIP/NET/ROM), but everything users see works.
 # isolated = true
+# The station's DNS name. Internet mail goes out from user@hostname (a user
+# at another BBS as user%their.bbs.address@hostname), so replies come back
+# to the SMTP listener here: list it in routes.toml [local] hosts too.
+# Also the name given in EHLO. Without it, internet mail goes out from BBS
+# addresses (user@Q1ABC.#...), which can't be replied to.
 # hostname = "bbs.example.org"
 
 [paths]

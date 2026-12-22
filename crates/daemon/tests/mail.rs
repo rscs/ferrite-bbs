@@ -159,6 +159,7 @@ async fn smtp_in_out_and_pop3() {
         smarthost: Some(far.to_string()),
         give_up: Duration::from_secs(3600),
         unrecorded: Default::default(),
+        internet_sender: None,
     };
     assert_eq!(client.run_once().await, 1);
     assert_eq!(client.run_once().await, 0, "sent; nothing left");
@@ -304,6 +305,7 @@ async fn the_outbound_queue_finds_whats_due_and_never_resends() {
         smarthost: Some(far.to_string()),
         give_up: Duration::from_secs(86_400 * 5),
         unrecorded: Default::default(),
+        internet_sender: None,
     };
     let tomorrow = jiff::Timestamp::now().as_second() + 86_400;
     for _ in 0..100 {
@@ -388,6 +390,7 @@ async fn an_unrecorded_delivery_survives_a_restart() {
         smarthost: Some(far.to_string()),
         give_up: Duration::from_secs(86_400),
         unrecorded: Default::default(),
+        internet_sender: None,
     };
     let delivered =
         || async { far_store.call(|s| s.count(Table::Messages)).await.unwrap().unwrap() };
@@ -434,6 +437,7 @@ async fn a_late_deferral_keeps_its_retry_time() {
         smarthost: Some(closed.to_string()),
         give_up: Duration::from_secs(86_400),
         unrecorded: Default::default(),
+        internet_sender: None,
     };
     let id = queue_out(&store, "pat@elsewhere.example.org").await;
     inject(
@@ -568,6 +572,7 @@ fn client_to(store: &StoreHandle, smarthost: SocketAddr) -> ferrite_smtp::Client
         smarthost: Some(smarthost.to_string()),
         give_up: Duration::from_secs(86_400),
         unrecorded: Default::default(),
+        internet_sender: None,
     }
 }
 
@@ -591,6 +596,69 @@ async fn an_alias_is_delivered_to_each_address() {
 
     assert_eq!(client_to(&store, sink).run_once().await, 0, "restarted: nothing goes again");
     assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+/// A smarthost that keeps every line it's sent, message included.
+async fn recorder() -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let (r, mut w) = sock.into_split();
+        let mut r = BufReader::new(r);
+        w.write_all(b"220 recorder\r\n").await.unwrap();
+        let (mut data, mut line) = (false, String::new());
+        loop {
+            line.clear();
+            if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                return;
+            }
+            let l = line.trim_end().to_string();
+            log.lock().unwrap().push(l.clone());
+            let reply: &[u8] = if data {
+                if l != "." {
+                    continue;
+                }
+                data = false;
+                b"250 kept\r\n"
+            } else if l.eq_ignore_ascii_case("DATA") {
+                data = true;
+                b"354 go on\r\n"
+            } else if l.eq_ignore_ascii_case("QUIT") {
+                let _ = w.write_all(b"221 bye\r\n").await;
+                return;
+            } else {
+                b"250 ok\r\n"
+            };
+            w.write_all(reply).await.unwrap();
+        }
+    });
+    (addr, seen)
+}
+
+/// With `[station] hostname`, a BBS user's mail goes to the internet from
+/// `user@hostname`, envelope and From: header, so a reply comes back to the
+/// SMTP listener there. The stored message keeps its BBS address.
+#[tokio::test(flavor = "multi_thread")]
+async fn internet_mail_goes_out_from_the_station_hostname() {
+    let (_, store) = mailbox("Q1ABC", "q1abc.example.org", OUT_ROUTES);
+    let (host, seen) = recorder().await;
+    let posted = post_out(&store, "pat@example.org").await;
+    let mut client = client_to(&store, host);
+    client.internet_sender = Some(ferrite_smtp::InternetSender {
+        domain: "bbs.example.org".into(),
+        station: "Q1ABC".into(),
+    });
+    assert_eq!(client.run_once().await, 1);
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.contains(&"MAIL FROM:<q3def@bbs.example.org>".to_string()), "{seen:?}");
+    let from: Vec<&String> = seen.iter().filter(|l| l.starts_with("From:")).collect();
+    assert_eq!(from, ["From: q3def@bbs.example.org"], "{seen:?}");
+    let id = posted.message_id;
+    let stored = store.call(move |s| s.message_raw(id)).await.unwrap().unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&stored).contains("From: q3def\r\n"), "stored as posted");
 }
 
 /// F27 end to end: a rewritten address is the RCPT TO.

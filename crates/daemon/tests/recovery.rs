@@ -135,6 +135,7 @@ async fn a_failed_poll_isnt_an_empty_queue() {
         smarthost: Some("127.0.0.1:9".into()),
         give_up: std::time::Duration::from_secs(86_400),
         unrecorded: Default::default(),
+        internet_sender: None,
     };
     let stopped = ferrite_store::StoreHandle::spawn(Store::open_in_memory().unwrap());
     stopped.shutdown();
