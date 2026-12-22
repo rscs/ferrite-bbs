@@ -146,6 +146,13 @@ guest_login = true
 # interval_minutes = 30
 # Hold arriving bulletins older than this (JNOS holdold). 0 accepts all.
 # hold_older_than_days = 30
+# Each partner is called on its own, so a slow or silent one holds up nobody
+# else; at most this many calls run at once (others wait for a turn). A
+# partner already in a session with us, either way, isn't called again.
+# max_sessions = 4
+# End a session still going after this long; it's tried again next round.
+# Allow for the largest messages over the slowest link.
+# max_session_minutes = 60
 
 [expire]
 # Kill bulletins older than this, daily at `at` (UTC). 0 turns expiry off.

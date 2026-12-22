@@ -178,6 +178,7 @@ async fn ferrite_answers_a_real_b1_partner_as_jnos_did() {
         station: Station { callsign: local.parse().unwrap(), hosts: vec![] },
         hierarchy: local.clone(),
         hold_older_than: ferrite_core::Live::new(None),
+        sessions: Default::default(),
     };
 
     let (mut replayed, mut messages, mut decoded_only) = (Vec::new(), 0, 0);

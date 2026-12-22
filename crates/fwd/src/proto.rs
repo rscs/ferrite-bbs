@@ -46,6 +46,8 @@ pub struct Forwarder {
     /// Hold bulletins older than this on arrival (JNOS `holdold`). `None`
     /// disables the check, e.g. for a first bulk sync.
     pub hold_older_than: Live<Option<Duration>>,
+    /// Partners in a session now, either way (see [`crate::Sessions`]).
+    pub sessions: crate::Sessions,
 }
 
 /// What a session did.

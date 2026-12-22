@@ -710,6 +710,15 @@ pub struct Forward {
     /// Set to 0 to accept everything, e.g. for a first bulk sync.
     #[serde(default = "default_hold_days")]
     pub hold_older_than_days: u64,
+    /// At most this many partners are called at once. Each partner's call is
+    /// its own, so a slow or silent one holds up nobody else.
+    #[serde(default = "default_max_sessions")]
+    pub max_sessions: usize,
+    /// A session still going after this many minutes is ended (and tried
+    /// again on the next round), besides the five minutes allowed for each
+    /// line. Allow for the largest messages over the slowest link.
+    #[serde(default = "default_max_session_minutes")]
+    pub max_session_minutes: u64,
 }
 
 impl Default for Forward {
@@ -717,8 +726,18 @@ impl Default for Forward {
         Self {
             interval_minutes: default_forward_interval(),
             hold_older_than_days: default_hold_days(),
+            max_sessions: default_max_sessions(),
+            max_session_minutes: default_max_session_minutes(),
         }
     }
+}
+
+fn default_max_sessions() -> usize {
+    4
+}
+
+fn default_max_session_minutes() -> u64 {
+    60
 }
 
 fn default_forward_interval() -> u64 {

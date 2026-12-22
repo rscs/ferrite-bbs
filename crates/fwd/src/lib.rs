@@ -9,7 +9,9 @@ pub mod fbb;
 pub mod lzhuf;
 pub mod proto;
 pub mod rline;
+pub mod sessions;
 pub mod sid;
 
 pub use proto::{Forwarder, Proposal, Summary};
+pub use sessions::{InSession, Sessions};
 pub use sid::Sid;

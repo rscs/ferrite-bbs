@@ -32,6 +32,9 @@ pub async fn answer<T: Terminal>(t: &mut T, fwd: &Forwarder, login: &str, sid: &
         let _ = t.write_text("*** That SID isn't understood.\n").await;
         return;
     };
+    // In session meanwhile, so the scheduler doesn't call it too. If we're
+    // calling it already, it's still answered.
+    let _in_session = fwd.sessions.begin(login);
     match fwd.answer(t, login, &sid).await {
         Ok(s) => tracing::info!(partner = %login, summary = ?s, "forwarding session done"),
         Err(e) => tracing::warn!(partner = %login, error = %e, "forwarding session failed"),
@@ -62,6 +65,11 @@ pub async fn scheduler(
     // A short delay first, so startup finishes before the first call.
     let mut next = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut trouble = ferrite_core::trouble::Trouble::new(Duration::from_secs(600));
+    // Each partner's call runs on its own, at most `max_sessions` at once.
+    let slots = Arc::new(Slots::default());
+    // Partners with a call waiting for a slot or under way.
+    let calling = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+    let mut calls = tokio::task::JoinSet::new();
     loop {
         let partners = settings.get().partners.clone();
         let refreshed = publish(&fwd.store, &partners, &registry).await;
@@ -90,7 +98,15 @@ pub async fn scheduler(
         let kick = tokio::select! {
             () = tokio::time::sleep_until(next) => None,
             Some(k) = kicks.recv() => Some(k),
-            () = stopped(&mut stop) => return,
+            // A call finished: refresh the queue counts for status.
+            Some(_) = calls.join_next(), if !calls.is_empty() => continue,
+            () = stopped(&mut stop) => {
+                // Calls under way end as a dropped connection would: what
+                // wasn't confirmed stays queued.
+                calls.abort_all();
+                while calls.join_next().await.is_some() {}
+                return;
+            }
         };
         let forced = kick.is_some();
         let only = kick.flatten().map(|p| p.to_ascii_uppercase());
@@ -101,32 +117,144 @@ pub async fn scheduler(
         if !forced {
             next = tokio::time::Instant::now() + round.interval;
         }
-        let (partners, logins) = (&round.partners, &round.logins);
         if isolated {
             continue;
         }
-        for p in partners {
+        for p in &round.partners {
             if only.as_deref().is_some_and(|o| !p.call.eq_ignore_ascii_case(o)) {
                 continue;
             }
-            if !forced && let Err(why) = due(&fwd.store, p).await {
-                tracing::debug!(partner = %p.call, %why, "forwarding: not calling");
+            let call = p.call.to_uppercase();
+            if lock(&calling).contains(&call) {
+                tracing::debug!(partner = %call, "forwarding: not calling: a call is waiting or under way");
                 continue;
             }
-            let result = call_partner(&fwd, node.as_ref(), p, logins).await;
-            match &result {
-                Ok(s) => tracing::info!(partner = %p.call, summary = ?s, "forwarding session done"),
-                Err(e) => tracing::warn!(partner = %p.call, error = %e, "forwarding call failed"),
+            if fwd.sessions.contains(&call) {
+                tracing::debug!(partner = %call, "forwarding: not calling: already in session");
+                continue;
             }
-            registry.update_partner(&p.call.to_uppercase(), |info| {
-                info.last_session = Some(jiff::Timestamp::now());
-                info.last_result = Some(match &result {
-                    Ok(s) => format!("sent {}, received {}", s.sent, s.received),
-                    Err(e) => format!("failed: {e}"),
-                });
-            });
+            if !forced && let Err(why) = due(&fwd.store, p).await {
+                tracing::debug!(partner = %call, %why, "forwarding: not calling");
+                continue;
+            }
+            lock(&calling).insert(call.clone());
+            let call_one = CallOne {
+                fwd: fwd.clone(),
+                node: node.clone(),
+                registry: registry.clone(),
+                settings: settings.clone(),
+                slots: slots.clone(),
+                calling: calling.clone(),
+                partner: p.clone(),
+                logins: round.clone(),
+            };
+            calls.spawn(call_one.run());
         }
     }
+}
+
+/// One partner's call, as its own task: it waits for a free slot, then
+/// forwards, within the session limit. A slow or silent partner holds up
+/// nobody else.
+struct CallOne {
+    fwd: Arc<Forwarder>,
+    node: Option<crate::node::NodeHandle>,
+    registry: Arc<crate::registry::Registry>,
+    settings: Live<crate::reload::ForwardSettings>,
+    slots: Arc<Slots>,
+    calling: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    partner: Partner,
+    /// The round's settings, for this partner's login (F112).
+    logins: Arc<crate::reload::ForwardSettings>,
+}
+
+impl CallOne {
+    async fn run(self) {
+        let call = self.partner.call.to_uppercase();
+        let slot = self.slots.take(|| self.settings.get().max_sessions).await;
+        // It may have called in while this call waited.
+        let result = match self.fwd.sessions.begin(&call) {
+            None => {
+                tracing::debug!(partner = %call, "forwarding: not calling: it called in meanwhile");
+                None
+            }
+            Some(in_session) => {
+                let limit = self.settings.get().session_limit;
+                let session =
+                    call_partner(&self.fwd, self.node.as_ref(), &self.partner, &self.logins.logins);
+                let result = match tokio::time::timeout(limit, session).await {
+                    Ok(r) => r,
+                    Err(_) => Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("the session went past {}", span(limit)),
+                    )),
+                };
+                drop(in_session);
+                Some(result)
+            }
+        };
+        drop(slot);
+        lock(&self.calling).remove(&call);
+        let Some(result) = result else { return };
+        match &result {
+            Ok(s) => tracing::info!(partner = %call, summary = ?s, "forwarding session done"),
+            Err(e) => tracing::warn!(partner = %call, error = %e, "forwarding call failed"),
+        }
+        self.registry.update_partner(&call, |info| {
+            info.last_session = Some(jiff::Timestamp::now());
+            info.last_result = Some(match &result {
+                Ok(s) => format!("sent {}, received {}", s.sent, s.received),
+                Err(e) => format!("failed: {e}"),
+            });
+        });
+    }
+}
+
+/// A time limit in words: whole minutes, or seconds below one.
+fn span(d: Duration) -> String {
+    let (n, unit) =
+        if d.as_secs() >= 60 { (d.as_secs() / 60, "minute") } else { (d.as_secs(), "second") };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+/// Slots for outgoing calls: at most `max` at once, `max` read afresh each
+/// time (a reload changes it).
+#[derive(Debug, Default)]
+struct Slots {
+    running: std::sync::Mutex<usize>,
+    freed: tokio::sync::Notify,
+}
+
+impl Slots {
+    async fn take(self: &Arc<Self>, max: impl Fn() -> usize) -> Slot {
+        loop {
+            let freed = self.freed.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
+            {
+                let mut running = lock(&self.running);
+                if *running < max().max(1) {
+                    *running += 1;
+                    return Slot(self.clone());
+                }
+            }
+            freed.await;
+        }
+    }
+}
+
+/// A taken slot; dropping it frees it.
+struct Slot(Arc<Slots>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        *lock(&self.0.running) -= 1;
+        self.0.freed.notify_waiters();
+    }
+}
+
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Resolves once `stop` turns true; keeps the borrow guard inside, so the
@@ -385,6 +513,171 @@ pub async fn expiry(
 #[cfg(test)]
 mod tests {
     use super::expiry_due;
+
+    /// A station for these tests: `call`, with `partners` (call, connect).
+    fn forwarder(call: &str, partners: &[(&str, &str)]) -> super::Forwarder {
+        let mut routes = String::new();
+        for (p, connect) in partners {
+            routes +=
+                &format!("[[partner]]\ncall = '{p}'\nconnect = '{connect}'\nareas = ['tech']\n");
+        }
+        super::Forwarder {
+            store: ferrite_store::StoreHandle::spawn(
+                ferrite_store::Store::open_in_memory().unwrap(),
+            ),
+            routes: super::Live::new(ferrite_routing::Routes::parse("t", &routes).unwrap()),
+            station: ferrite_routing::Station { callsign: call.parse().unwrap(), hosts: vec![] },
+            hierarchy: format!("{call}.#NYC.NY.USA.NOAM"),
+            hold_older_than: super::Live::new(None),
+            sessions: Default::default(),
+        }
+    }
+
+    /// A partner that logs us in and then never says another word.
+    async fn silent_partner() -> std::net::SocketAddr {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(b"login: ").await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+            drop(s);
+        });
+        addr
+    }
+
+    /// A partner that logs us in and forwards, with ferrite's own code.
+    async fn working_partner() -> std::net::SocketAddr {
+        use ferrite_mailbox::Terminal;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let far = forwarder("Q3DEF", &[("Q1ABC", "telnet 192.0.2.1:23")]);
+        tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let mut t = super::TelnetTerminal::new(s, "far");
+            t.write_text("login: ").await.unwrap();
+            t.read_line().await.unwrap();
+            t.write_text("Password: ").await.unwrap();
+            t.read_line().await.unwrap();
+            t.write_text(&format!("{}\n>\n", ferrite_fwd::sid::ours())).await.unwrap();
+            let sid = super::Sid::parse(&t.read_line().await.unwrap().unwrap()).unwrap();
+            far.answer(&mut t, "Q1ABC", &sid).await.unwrap();
+        });
+        addr
+    }
+
+    /// A silent partner (Q2XYZ, listed first) and a working one (Q3DEF),
+    /// called by one kick with `max_sessions`: the scheduler, its registry,
+    /// the forwarder, and how to stop it.
+    struct Two {
+        fwd: std::sync::Arc<super::Forwarder>,
+        registry: std::sync::Arc<crate::registry::Registry>,
+        stop: tokio::sync::watch::Sender<bool>,
+        running: tokio::task::JoinHandle<()>,
+    }
+
+    impl Two {
+        fn result(&self, call: &str) -> Option<String> {
+            let status = self.registry.status();
+            status.partners.iter().find(|p| p.call == call).and_then(|p| p.last_result.clone())
+        }
+
+        /// Whether Q3DEF's session finished within `secs`.
+        async fn working_done_within(&self, secs: u64) -> bool {
+            tokio::time::timeout(std::time::Duration::from_secs(secs), async {
+                while self.result("Q3DEF").is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .is_ok()
+        }
+    }
+
+    async fn two_partners(max_sessions: usize, limit_secs: u64) -> Two {
+        let (silent, working) = (silent_partner().await, working_partner().await);
+        let fwd = std::sync::Arc::new(forwarder(
+            "Q1ABC",
+            &[("Q2XYZ", &format!("telnet {silent}")), ("Q3DEF", &format!("telnet {working}"))],
+        ));
+        let config: ferrite_config::Config =
+            toml::from_str("[station]\ncallsign = 'Q1ABC'").unwrap();
+        let login =
+            |l: &str| ferrite_config::ForwardLogin { login: l.into(), password: Some("pw".into()) };
+        let settings = crate::reload::ForwardSettings {
+            generation: 0,
+            partners: fwd.routes.get().partner.clone(),
+            logins: [("Q2XYZ".to_string(), login("Q1ABC")), ("Q3DEF".to_string(), login("Q1ABC"))]
+                .into(),
+            interval: std::time::Duration::from_secs(3600),
+            max_sessions,
+            session_limit: std::time::Duration::from_secs(limit_secs),
+        };
+        let registry = std::sync::Arc::new(crate::registry::Registry::new("t".into(), &config));
+        let sched = super::Scheduler {
+            fwd: fwd.clone(),
+            node: None,
+            settings: super::Live::new(settings),
+            registry: registry.clone(),
+            isolated: false,
+        };
+        let (kick, kicks) = tokio::sync::mpsc::channel(4);
+        let (stop_tx, stop) = tokio::sync::watch::channel(false);
+        let running = tokio::spawn(super::scheduler(sched, kicks, stop));
+        kick.send(None).await.unwrap();
+        Two { fwd, registry, stop: stop_tx, running }
+    }
+
+    /// Each partner's call is its own: one that logs in and then goes quiet
+    /// doesn't hold up another, which finishes at once. Stopping ends the
+    /// quiet one too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_silent_partner_holds_up_nobody_else() {
+        let two = two_partners(4, 3600).await;
+        assert!(two.working_done_within(10).await, "finished while the silent one waited");
+        assert_eq!(two.result("Q3DEF").as_deref(), Some("sent 0, received 0"));
+        assert_eq!(two.result("Q2XYZ"), None, "the silent one is still waiting");
+        assert!(two.fwd.sessions.contains("Q2XYZ") && !two.fwd.sessions.contains("Q3DEF"));
+        two.stop.send(true).unwrap();
+        two.running.await.unwrap();
+        assert!(!two.fwd.sessions.contains("Q2XYZ"), "stopping ended the silent call");
+    }
+
+    /// A session past its limit is ended and reported, and frees its slot.
+    /// With one slot, both partners get their turn, in whichever order they
+    /// took it: the silent one is cut at the limit, the working one done.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_past_its_limit_is_ended() {
+        let two = two_partners(1, 1).await;
+        let both = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while two.result("Q2XYZ").is_none() || two.result("Q3DEF").is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        });
+        assert!(both.await.is_ok(), "both had a turn");
+        assert_eq!(two.result("Q2XYZ").as_deref(), Some("failed: the session went past 1 second"));
+        assert_eq!(two.result("Q3DEF").as_deref(), Some("sent 0, received 0"));
+        assert!(two.fwd.sessions.list().is_empty());
+        two.stop.send(true).unwrap();
+        two.running.await.unwrap();
+    }
+
+    /// With one slot, never two sessions at once; the silent partner ends
+    /// up holding it whichever went first (the working one finishes).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn calls_beyond_max_sessions_wait_for_a_slot() {
+        let two = two_partners(1, 3600).await;
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < until {
+            assert!(two.fwd.sessions.list().len() <= 1, "{:?}", two.fwd.sessions.list());
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(two.fwd.sessions.list(), ["Q2XYZ"]);
+        assert_eq!(two.result("Q2XYZ"), None, "the silent one still has the slot");
+        two.stop.send(true).unwrap();
+        two.running.await.unwrap();
+    }
 
     /// The login JNOS 2.0r-rc asks for over telnet, byte for byte as seen:
     /// the password prompt carries a challenge in brackets, then offers to

@@ -49,6 +49,10 @@ pub fn forward_interval(config: &Config) -> Duration {
     Duration::from_secs(config.forward.interval_minutes.max(1) * 60)
 }
 
+fn session_limit(config: &Config) -> Duration {
+    Duration::from_secs(config.forward.max_session_minutes.max(1) * 60)
+}
+
 /// What a forwarding round needs, published together: the partners (with
 /// their connect lines), the logins for them, and the interval. A round
 /// takes one snapshot and uses it throughout, so it can't pair a partner's
@@ -59,6 +63,10 @@ pub struct ForwardSettings {
     pub partners: Vec<ferrite_routing::Partner>,
     pub logins: BTreeMap<String, ForwardLogin>,
     pub interval: Duration,
+    /// Partners called at once, at most.
+    pub max_sessions: usize,
+    /// How long one session may take, in all.
+    pub session_limit: Duration,
 }
 
 impl ForwardSettings {
@@ -69,6 +77,8 @@ impl ForwardSettings {
             partners: routes.partner.clone(),
             logins: secrets.forward.clone(),
             interval: forward_interval(config),
+            max_sessions: config.forward.max_sessions.max(1),
+            session_limit: session_limit(config),
         }
     }
 }
@@ -186,6 +196,8 @@ impl Reloader {
             partners: self.routes.get().partner.clone(),
             logins: loaded.secrets.forward.clone(),
             interval: forward_interval(new),
+            max_sessions: new.forward.max_sessions.max(1),
+            session_limit: session_limit(new),
         });
         self.expire.set(new.expire.clone());
         for (live, of) in &self.permits {

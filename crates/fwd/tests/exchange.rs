@@ -26,6 +26,7 @@ fn station_with(call: &str, partner: &str, mut store: Store) -> Forwarder {
         station: Station { callsign: call.parse().unwrap(), hosts: vec![] },
         hierarchy: format!("{call}.#NYC.NY.USA.NOAM"),
         hold_older_than: ferrite_core::Live::new(None),
+        sessions: Default::default(),
     }
 }
 

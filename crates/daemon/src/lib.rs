@@ -177,6 +177,7 @@ pub async fn run_until(
             .clone()
             .unwrap_or_else(|| config.station.callsign.base().to_string()),
         hold_older_than: Live::new(reload::hold_older_than(config)),
+        sessions: Default::default(),
     });
     let node = if isolated {
         None
