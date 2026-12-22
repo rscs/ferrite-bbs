@@ -23,6 +23,10 @@ const WONT: u8 = 252;
 const WILL: u8 = 251;
 const SB: u8 = 250;
 const SE: u8 = 240;
+/// Erase Character and Erase Line (RFC 854): what a line-mode client such as
+/// Linux `telnet` (its `localchars`) sends for the erase and kill keys.
+const EC: u8 = 247;
+const EL: u8 = 248;
 const OPT_ECHO: u8 = 1;
 #[cfg(test)]
 const OPT_SGA: u8 = 3;
@@ -267,6 +271,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
                             self.sub.clear();
                             self.state = State::Sub;
                         }
+                        EC if !self.overflow => {
+                            ferrite_mailbox::terminal::erase_char(&mut self.line)
+                        }
+                        EL if !self.overflow => self.line.clear(),
                         _ => {} // NOP, AYT, and the rest: ignored
                     }
                 }
@@ -449,6 +457,22 @@ mod tests {
         assert_eq!(lines, vec!["cafe"], "UTF-8: the whole character");
         let (lines, _) = lines_from(b"10\xb0\x08C\r\n").await;
         assert_eq!(lines, vec!["10C"], "Latin-1: one byte");
+        let (lines, _) = lines_from(b"abd\x7fc\r\n").await;
+        assert_eq!(lines, vec!["abc"], "DEL, as most keyboards send");
+    }
+
+    /// The Telnet erase commands, as a line-mode client sends its erase and
+    /// kill keys: IAC EC removes a character (a whole UTF-8 one), IAC EL the
+    /// line so far.
+    #[tokio::test]
+    async fn telnet_erase_commands() {
+        let (lines, _) = lines_from(&[b"abd".as_slice(), &[IAC, EC], b"c\r\n"].concat()).await;
+        assert_eq!(lines, vec!["abc"]);
+        let (lines, _) = lines_from(&["café".as_bytes(), &[IAC, EC], b"e\r\n"].concat()).await;
+        assert_eq!(lines, vec!["cafe"]);
+        let (lines, _) =
+            lines_from(&[b"wrong".as_slice(), &[IAC, EL], b"right\r\n"].concat()).await;
+        assert_eq!(lines, vec!["right"]);
     }
 
     /// A line exactly the limit long is one line; a longer one is cut short
