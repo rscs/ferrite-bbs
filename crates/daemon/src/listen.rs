@@ -110,6 +110,85 @@ async fn run<F, Fut>(
     }
 }
 
+/// A service with plain and implicit-TLS listeners (A33.1).
+#[derive(Debug, Clone, Copy)]
+pub struct Pair<'a> {
+    /// The two names, e.g. `("imap", "imaps")`. They stay separate: status
+    /// lists them apart, and admission limits are kept per name.
+    pub names: (&'static str, &'static str),
+    pub listen: &'a [SocketAddr],
+    pub listen_tls: &'a [SocketAddr],
+}
+
+/// Starts every listener of `pair` with [`serve`]: `plain` runs a plain
+/// connection, `secure` one whose TLS handshake has finished. Each listener
+/// gets its own access list from `permit` (so reloads reach it), and errors
+/// are logged under the listener's name. Greetings, STARTTLS, and commands
+/// stay with the protocol's own session code.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_pair<S, P, PF, T, TF>(
+    pair: Pair<'_>,
+    mut permit: impl FnMut() -> ferrite_core::Live<Vec<Cidr>>,
+    tls: Option<Arc<ferrite_tls::Tls>>,
+    registry: &Arc<Registry>,
+    stop: &watch::Receiver<bool>,
+    server: Arc<S>,
+    plain: P,
+    secure: T,
+) where
+    S: Send + Sync + 'static,
+    P: Fn(Arc<S>, TcpStream, SocketAddr) -> PF + Copy + Send + Sync + 'static,
+    PF: Future<Output = std::io::Result<()>> + Send + 'static,
+    T: Fn(Arc<S>, ferrite_tls::BoxIo, SocketAddr) -> TF + Copy + Send + Sync + 'static,
+    TF: Future<Output = std::io::Result<()>> + Send + 'static,
+{
+    let (name, tls_name) = pair.names;
+    for addr in pair.listen {
+        let server = server.clone();
+        tokio::spawn(serve(
+            name,
+            *addr,
+            permit(),
+            registry.clone(),
+            stop.clone(),
+            move |stream, peer| {
+                let server = server.clone();
+                async move {
+                    if let Err(e) = plain(server, stream, peer).await {
+                        tracing::debug!(%peer, error = %e, service = name, "session ended with an error");
+                    }
+                }
+            },
+        ));
+    }
+    for addr in pair.listen_tls {
+        let tls = tls.clone().expect("config load checks listen_tls has [tls]");
+        let server = server.clone();
+        tokio::spawn(serve(
+            tls_name,
+            *addr,
+            permit(),
+            registry.clone(),
+            stop.clone(),
+            move |stream, peer| {
+                let (server, tls) = (server.clone(), tls.clone());
+                async move {
+                    match tls.accept(stream).await {
+                        Ok(s) => {
+                            if let Err(e) = secure(server, s, peer).await {
+                                tracing::debug!(%peer, error = %e, service = tls_name, "session ended with an error");
+                            }
+                        }
+                        Err(e) => {
+                            tracing::debug!(%peer, error = %e, service = tls_name, "TLS handshake failed")
+                        }
+                    }
+                }
+            },
+        ));
+    }
+}
+
 /// Runs a listener's serving future (bound already, and recorded as
 /// listening) and records how it ended: stopped, when `stop` asked for it;
 /// failed otherwise, with the error, or "stopped unexpectedly" if it just

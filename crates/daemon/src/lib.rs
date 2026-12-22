@@ -325,48 +325,20 @@ pub async fn run_until(
         max_size: config.smtp.max_size,
         tls: tls.clone(),
     });
-    for addr in &config.smtp.listen {
-        let server = smtp.clone();
-        tokio::spawn(listen::serve(
-            "smtp",
-            *addr,
-            permit_for(|c| c.smtp.permit.clone()),
-            registry.clone(),
-            stop_rx.clone(),
-            move |stream, peer| {
-                let server = server.clone();
-                async move {
-                    if let Err(e) = server.session(stream, peer).await {
-                        tracing::debug!(%peer, error = %e, "smtp session ended with an error");
-                    }
-                }
-            },
-        ));
-    }
-    for addr in &config.smtp.listen_tls {
-        let (server, tls) =
-            (smtp.clone(), tls.clone().expect("config load checks listen_tls has [tls]"));
-        tokio::spawn(listen::serve(
-            "smtps",
-            *addr,
-            permit_for(|c| c.smtp.permit.clone()),
-            registry.clone(),
-            stop_rx.clone(),
-            move |stream, peer| {
-                let (server, tls) = (server.clone(), tls.clone());
-                async move {
-                    match tls.accept(stream).await {
-                        Ok(s) => {
-                            if let Err(e) = server.session_tls(s, peer).await {
-                                tracing::debug!(%peer, error = %e, "smtps session ended with an error");
-                            }
-                        }
-                        Err(e) => tracing::debug!(%peer, error = %e, "smtps: TLS handshake failed"),
-                    }
-                }
-            },
-        ));
-    }
+    listen::serve_pair(
+        listen::Pair {
+            names: ("smtp", "smtps"),
+            listen: &config.smtp.listen,
+            listen_tls: &config.smtp.listen_tls,
+        },
+        || permit_for(|c| c.smtp.permit.clone()),
+        tls.clone(),
+        &registry,
+        &stop_rx,
+        smtp.clone(),
+        |s, stream, peer| async move { s.session(stream, peer).await },
+        |s, stream, peer| async move { s.session_tls(stream, peer).await },
+    );
     // Outgoing internet mail, every minute.
     let client = ferrite_smtp::Client {
         store: mailbox.store.clone(),
@@ -469,48 +441,20 @@ pub async fn run_until(
         tls: tls.clone(),
         poll: std::time::Duration::from_secs(10),
     });
-    for addr in &config.imap.listen {
-        let server = imap.clone();
-        tokio::spawn(listen::serve(
-            "imap",
-            *addr,
-            permit_for(|c| c.imap.permit.clone()),
-            registry.clone(),
-            stop_rx.clone(),
-            move |stream, peer| {
-                let server = server.clone();
-                async move {
-                    if let Err(e) = server.session(stream, peer).await {
-                        tracing::debug!(%peer, error = %e, "imap session ended with an error");
-                    }
-                }
-            },
-        ));
-    }
-    for addr in &config.imap.listen_tls {
-        let (server, tls) =
-            (imap.clone(), tls.clone().expect("config load checks listen_tls has [tls]"));
-        tokio::spawn(listen::serve(
-            "imaps",
-            *addr,
-            permit_for(|c| c.imap.permit.clone()),
-            registry.clone(),
-            stop_rx.clone(),
-            move |stream, peer| {
-                let (server, tls) = (server.clone(), tls.clone());
-                async move {
-                    match tls.accept(stream).await {
-                        Ok(s) => {
-                            if let Err(e) = server.session_tls(s, peer).await {
-                                tracing::debug!(%peer, error = %e, "imaps session ended with an error");
-                            }
-                        }
-                        Err(e) => tracing::debug!(%peer, error = %e, "imaps: TLS handshake failed"),
-                    }
-                }
-            },
-        ));
-    }
+    listen::serve_pair(
+        listen::Pair {
+            names: ("imap", "imaps"),
+            listen: &config.imap.listen,
+            listen_tls: &config.imap.listen_tls,
+        },
+        || permit_for(|c| c.imap.permit.clone()),
+        tls.clone(),
+        &registry,
+        &stop_rx,
+        imap.clone(),
+        |s, stream, peer| s.session(stream, peer),
+        |s, stream, peer| s.session_tls(stream, peer),
+    );
 
     let nntp = Arc::new(ferrite_nntp::Server {
         plaintext_auth: config.nntp.plaintext_auth,
@@ -519,48 +463,20 @@ pub async fn run_until(
         tls: tls.clone(),
         max_size: config.smtp.max_size,
     });
-    for addr in &config.nntp.listen {
-        let server = nntp.clone();
-        tokio::spawn(listen::serve(
-            "nntp",
-            *addr,
-            permit_for(|c| c.nntp.permit.clone()),
-            registry.clone(),
-            stop_rx.clone(),
-            move |stream, peer| {
-                let server = server.clone();
-                async move {
-                    if let Err(e) = server.session(stream, peer).await {
-                        tracing::debug!(%peer, error = %e, "nntp session ended with an error");
-                    }
-                }
-            },
-        ));
-    }
-    for addr in &config.nntp.listen_tls {
-        let (server, tls) =
-            (nntp.clone(), tls.clone().expect("config load checks listen_tls has [tls]"));
-        tokio::spawn(listen::serve(
-            "nntps",
-            *addr,
-            permit_for(|c| c.nntp.permit.clone()),
-            registry.clone(),
-            stop_rx.clone(),
-            move |stream, peer| {
-                let (server, tls) = (server.clone(), tls.clone());
-                async move {
-                    match tls.accept(stream).await {
-                        Ok(s) => {
-                            if let Err(e) = server.session_tls(s, peer).await {
-                                tracing::debug!(%peer, error = %e, "nntps session ended with an error");
-                            }
-                        }
-                        Err(e) => tracing::debug!(%peer, error = %e, "nntps: TLS handshake failed"),
-                    }
-                }
-            },
-        ));
-    }
+    listen::serve_pair(
+        listen::Pair {
+            names: ("nntp", "nntps"),
+            listen: &config.nntp.listen,
+            listen_tls: &config.nntp.listen_tls,
+        },
+        || permit_for(|c| c.nntp.permit.clone()),
+        tls.clone(),
+        &registry,
+        &stop_rx,
+        nntp.clone(),
+        |s, stream, peer| s.session(stream, peer),
+        |s, stream, peer| s.session_tls(stream, peer),
+    );
 
     let irc = Arc::new(ferrite_irc::Server {
         tls_offered: tls.is_some(),
@@ -569,48 +485,20 @@ pub async fn run_until(
         store: mailbox.store.clone(),
         hostname: hostname.clone(),
     });
-    for addr in &config.irc.listen {
-        let server = irc.clone();
-        tokio::spawn(listen::serve(
-            "irc",
-            *addr,
-            permit_for(|c| c.irc.permit.clone()),
-            registry.clone(),
-            stop_rx.clone(),
-            move |stream, peer| {
-                let server = server.clone();
-                async move {
-                    if let Err(e) = server.session(stream, peer).await {
-                        tracing::debug!(%peer, error = %e, "irc session ended with an error");
-                    }
-                }
-            },
-        ));
-    }
-    for addr in &config.irc.listen_tls {
-        let (server, tls) =
-            (irc.clone(), tls.clone().expect("config load checks listen_tls has [tls]"));
-        tokio::spawn(listen::serve(
-            "ircs",
-            *addr,
-            permit_for(|c| c.irc.permit.clone()),
-            registry.clone(),
-            stop_rx.clone(),
-            move |stream, peer| {
-                let (server, tls) = (server.clone(), tls.clone());
-                async move {
-                    match tls.accept(stream).await {
-                        Ok(s) => {
-                            if let Err(e) = server.session_tls(s, peer).await {
-                                tracing::debug!(%peer, error = %e, "ircs session ended with an error");
-                            }
-                        }
-                        Err(e) => tracing::debug!(%peer, error = %e, "ircs: TLS handshake failed"),
-                    }
-                }
-            },
-        ));
-    }
+    listen::serve_pair(
+        listen::Pair {
+            names: ("irc", "ircs"),
+            listen: &config.irc.listen,
+            listen_tls: &config.irc.listen_tls,
+        },
+        || permit_for(|c| c.irc.permit.clone()),
+        tls.clone(),
+        &registry,
+        &stop_rx,
+        irc.clone(),
+        |s, stream, peer| async move { s.session(stream, peer).await },
+        |s, stream, peer| async move { s.session_tls(stream, peer).await },
+    );
 
     if !config.ssh.listen.is_empty() {
         let path = config
@@ -648,48 +536,20 @@ pub async fn run_until(
         plaintext_auth: config.pop3.plaintext_auth,
         leases: Default::default(),
     });
-    for addr in &config.pop3.listen {
-        let server = pop3.clone();
-        tokio::spawn(listen::serve(
-            "pop3",
-            *addr,
-            permit_for(|c| c.pop3.permit.clone()),
-            registry.clone(),
-            stop_rx.clone(),
-            move |stream, peer| {
-                let server = server.clone();
-                async move {
-                    if let Err(e) = server.session(stream, peer).await {
-                        tracing::debug!(%peer, error = %e, "pop3 session ended with an error");
-                    }
-                }
-            },
-        ));
-    }
-    for addr in &config.pop3.listen_tls {
-        let (server, tls) =
-            (pop3.clone(), tls.clone().expect("config load checks listen_tls has [tls]"));
-        tokio::spawn(listen::serve(
-            "pop3s",
-            *addr,
-            permit_for(|c| c.pop3.permit.clone()),
-            registry.clone(),
-            stop_rx.clone(),
-            move |stream, peer| {
-                let (server, tls) = (server.clone(), tls.clone());
-                async move {
-                    match tls.accept(stream).await {
-                        Ok(s) => {
-                            if let Err(e) = server.session_tls(s, peer).await {
-                                tracing::debug!(%peer, error = %e, "pop3s session ended with an error");
-                            }
-                        }
-                        Err(e) => tracing::debug!(%peer, error = %e, "pop3s: TLS handshake failed"),
-                    }
-                }
-            },
-        ));
-    }
+    listen::serve_pair(
+        listen::Pair {
+            names: ("pop3", "pop3s"),
+            listen: &config.pop3.listen,
+            listen_tls: &config.pop3.listen_tls,
+        },
+        || permit_for(|c| c.pop3.permit.clone()),
+        tls.clone(),
+        &registry,
+        &stop_rx,
+        pop3.clone(),
+        |s, stream, peer| s.session(stream, peer),
+        |s, stream, peer| s.session_tls(stream, peer),
+    );
 
     // Reloading: SIGHUP (systemctl reload) or the admin `reload` request.
     let reloader = Arc::new(reload::Reloader::new(
