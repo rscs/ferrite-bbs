@@ -22,7 +22,7 @@ IRC user on the hub answered each. Anything beyond what they showed is
 | `DEST <node> <n> <software> <hops> <via>` | Observed | `n` changes over time while the hops stay put (2, then 4, then 7 for one node within a minute, 2026-12-22): a measure of delay, not hops. Shown raw. |
 | `PING` from the hub, `PONG -1` back | Observed | Verified. |
 | Our own users echoed back by the hub | Not observed | Ignored if they come. |
-| Line length | Observed (2026-12-22) | The hub sent a 400-character `CMSG` from IRC as one line, so lines longer than 256 bytes come in (we read up to 8,192). JNOS split a 400-character line typed by its user into `CMSG`s of 254 and 146 characters. We split text at 256 bytes, in line with JNOS; what the hub takes from a host isn't known, and 256 is safe. |
+| Line length | Observed (2026-12-22) | The hub sent a 400-character `CMSG` from IRC as one line, so lines longer than 256 bytes come in (we read up to 8,192). JNOS split a 400-character line typed by its user into `CMSG`s of 254 and 146 characters, but shows only about 242 characters of a line it receives: the hub's 400-character line, whole on the wire to JNOS, appeared on the JNOS screen cut after `240--`. The cut is JNOS's, not the hub's; the hub passes lines on as they come, unsplit. So we split text at 200 bytes, leaving room for longer names and channel numbers (where JNOS cuts may move with them: **unverified**). |
 | Name collisions (one name at two hosts) | Observed (the same call on the hub's IRC and on JNOS) | Remote users get the nick `name|host` when the name is taken here: our choice. |
 
 Not carried: any command not listed above (logged at debug level). The JNOS

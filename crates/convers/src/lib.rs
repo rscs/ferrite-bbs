@@ -27,8 +27,12 @@ use tokio::sync::mpsc;
 
 use crate::proto::{Line, MAX_CHANNEL};
 
-/// The longest text sent in one line, in bytes. Longer text is split.
-pub const MAX_TEXT: usize = 256;
+/// The longest text sent in one line, in bytes. Longer text is split. JNOS
+/// cuts what it receives at about 242 characters (a 400-character line from
+/// the hub showed only that much on a JNOS 2.0r-rc screen, 2026-12-22,
+/// though all of it was on the wire), and the cut moves with the length of
+/// the sender's name and channel: 200 leaves room for both.
+pub const MAX_TEXT: usize = 200;
 
 /// How many events wait for a slow front end before more are dropped.
 const QUEUE: usize = 512;
