@@ -183,6 +183,12 @@ fn linked_network() {
     );
     assert_eq!(ev.len(), 2);
     assert_eq!(drain(&mut rb).len(), 2, "pat sees the channel message and their own private one");
+    // The hub sends a long line from IRC whole (400 characters, seen
+    // 2026-12-22), and it arrives whole.
+    let long: String = (1..=40).map(|i| format!("{:03}-------", i * 10)).collect();
+    hub.received(line(&format!("CMSG q3def 9090 {long}")));
+    assert!(matches!(&drain(&mut ra)[..], [Event::Message { text, .. }] if *text == long));
+    drain(&mut rb);
     assert_eq!(hub.received(line("PING")), Some(Line::Pong));
     hub.received(line("USER q3def node_b 0 9090 -1"));
     assert!(matches!(&drain(&mut ra)[..], [Event::Part { who, .. }] if who.nick == "q3def"));

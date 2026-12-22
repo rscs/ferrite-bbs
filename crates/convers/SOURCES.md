@@ -1,9 +1,12 @@
 # Sources: ferrite-convers
 
 This crate is written clean-room. See the clean-room rules in `CLAUDE.md`. No
-convers or JNOS source was read. The host protocol comes only from a capture
-of a live link between JNOS and a convers hub (kept private, outside the
-repo), so most of it is **unverified** beyond what that capture showed.
+convers or JNOS source was read. The host protocol comes only from captures
+of a live link between JNOS 2.0r-rc and a convers hub (kept private, outside
+the repo): 2026-12-20, and 2026-12-22, when a JNOS user sent a private
+message, joined and left a channel, and typed a 400-character line, and an
+IRC user on the hub answered each. Anything beyond what they showed is
+**unverified**.
 
 | Item | Source | Status |
 |---|---|---|
@@ -12,14 +15,14 @@ repo), so most of it is **unverified** beyond what that capture showed.
 | The hub's state dump after `HOST`: `DEST`, `USER`, `OPER`, `MODE`, `TOPI` | Observed | Parsed. |
 | `USER <name> <host> <time> <old> <new> [text]`, -1 for no channel | Observed both ways | Join, leave, and switch seen. The `~` some hosts put before the text: meaning unknown, shown as is. |
 | `CMSG <name> <channel> <text>` | Observed both ways | Verified. |
-| `UMSG <from>[:<nick>] <to> <text>` | Observed from the hub only | Sending: **unverified**; we use the same form. |
-| `TOPI <name> <host> <time> <channel> <text>` | Observed from the hub only | Sending: **unverified**; same form. An empty text clearing the topic: assumed. |
+| `UMSG <from>[:<nick>] <to> <text>` | Observed both ways (2026-12-22) | Verified: JNOS sends `UMSG <from> <to> <text>`, as we do, and the hub delivered it to an IRC user. JNOS follows it with an empty line; we don't. |
+| `TOPI <name> <host> <time> <channel> <text>` | Observed from the hub only | Sending: **unverified**; same form. JNOS's convers has no topic command, so it never sends one: topics on the network are set from IRC. Whether the hub takes a `TOPI` from a host is for the first live run. An empty text clearing the topic: assumed. |
 | Ordering of `TOPI` from different hosts | Not observed | Our policy: a change replaces the topic only if its (time, host) is later than the last accepted one, kept even when the topic is cleared; a change made here counts as newest. **Unverified** against what other conversd hosts do. |
 | `OPER conversd <channel> <name>`, `MODE <channel> +t` | Observed from the hub | We enforce `+t` for topics locally (operators only): our choice. |
-| `DEST <node> <n> <software> <hops> <via>` | Observed | `n` changes over time (round-trip time?); shown raw. |
+| `DEST <node> <n> <software> <hops> <via>` | Observed | `n` changes over time while the hops stay put (2, then 4, then 7 for one node within a minute, 2026-12-22): a measure of delay, not hops. Shown raw. |
 | `PING` from the hub, `PONG -1` back | Observed | Verified. |
 | Our own users echoed back by the hub | Not observed | Ignored if they come. |
-| Line length | Not observed | We split text at 256 bytes: **unverified** limit. |
+| Line length | Observed (2026-12-22) | The hub sent a 400-character `CMSG` from IRC as one line, so lines longer than 256 bytes come in (we read up to 8,192). JNOS split a 400-character line typed by its user into `CMSG`s of 254 and 146 characters. We split text at 256 bytes, in line with JNOS; what the hub takes from a host isn't known, and 256 is safe. |
 | Name collisions (one name at two hosts) | Observed (the same call on the hub's IRC and on JNOS) | Remote users get the nick `name|host` when the name is taken here: our choice. |
 
 Not carried: any command not listed above (logged at debug level). The JNOS
