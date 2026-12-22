@@ -95,8 +95,9 @@ cargo deny check          # dependency licenses, advisories, sources
 ```
 
 The workspace is split into crates by layer, from protocol cores with no
-I/O up to the daemon; `CLAUDE.md` describes each crate and the rules for
-working on the code. Two rules matter to every contributor:
+I/O up to the daemon; [CONTRIBUTING.md](CONTRIBUTING.md) describes each
+crate, how to check a change, and the rules for working on the code. Two
+rules matter to every contributor:
 
 - **Clean-room.** ferrite is written from RFCs, published protocol
   documents, JNOS user documentation, and behavior observed on the wire.

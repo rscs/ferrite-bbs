@@ -1,8 +1,11 @@
 # ferrite-bbs
 
-A packet radio BBS and NET/ROM node in Rust. It replaces JNOS and interoperates with
-unmodified JNOS peers. The design document and the phased plan (milestones M0–M9)
-are kept outside this repo by the author.
+A modernized packet radio BBS and NET/ROM node in Rust. It forwards with
+unmodified JNOS, LinBPQ, and FBB peers, and moves a station over from JNOS
+(the author's is the first).
+
+`CONTRIBUTING.md` is the contributor-facing version of Layout, Commands, and
+Rules below: a new crate, layer, or rule goes in both.
 
 ## Layout
 
@@ -95,81 +98,62 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
 
 ## Status
 
-- **M1 (workspace skeleton): done.** Covers `core` types and the address classifier,
-  strict `config`, the daemon with `run`, `check-config`, and `status`, the admin
-  socket or pipe, CI, and `deny.toml`.
-- **M2 (store and dry-run import): done.** `ferrite-bbs import-jnos <dir>` is a
-  dry run by default; `--db <new file>` keeps the result. Accounts from `ftpusers`
-  come with login support in M4. `rewrite`, `alias`, and `forward.bbs` are
-  translated in M3.
-- **M3 (routing): done.** `translate-jnos` converts the JNOS rules, and
-  `route simulate --corpus <db>` replays stored mail. The author's whole spool
-  replays exactly as JNOS filed it. `tests/routing_corpus.rs` has the public
-  synthetic version, plus a private one gated on `FERRITE_PRIVATE_JNOS` and
-  `FERRITE_PRIVATE_CALL`. The private tests (this one, the capture tests
-  on `FERRITE_PRIVATE_PCAP`, and the saved LZHUF messages on
-  `FERRITE_PRIVATE_FBB_BLOCKS`) are `#[ignore]`d: run them on purpose with
-  `-- --ignored`, and they fail if their input is missing. The 9.5-hour
-  capture behind the B1 and LZHUF verification is gone (replaced
-  2026-12-21); its nine compressed messages survive in the blocks directory,
-  with 8 more from the 2026-12-22 capture (12 hours, six link sessions),
-  which the capture tests now run on.
-- **M4 (telnet BBS and accounts): done.** `ftpusers` accounts import with
-  Argon2id passwords and roles. `ferrite-bbs user add|passwd|roles|list`
-  bootstraps accounts. The mailbox runs over telnet, with access control by
-  source network. Forwarding SIDs are detected and handed off (not yet
-  served: M6).
-- **M5 (SMTP and POP3): done.** The SMTP server, outbound delivery through
-  the forward queue (`!smtp` routing target), and POP3, all on the shared
-  listener (`listen.rs`).
-- **M6 (forwarding over TCP): done for MBL/RLI ASCII.** Partners call in over
-  telnet (accounts with the `bbs` role). A scheduler calls partners with
-  `connect = "telnet host:port"`, using logins from the secrets file. There's
-  also a daily bulletin expiry. Tested between two daemons, and checked
-  against stock JNOS 2.0r-rc over telnet, each calling the other.
-- **FBB B1: done, on NET/ROM.** The SID offers `B1F` only where the terminal
-  is binary-clean (`Terminal::binary`: NET/ROM circuits and plain TCP, not
-  telnet, except to a partner with `b1_over_telnet`, LinFBB's way). Written
-  from the F6FBB documentation and a capture of the live JNOS link:
-  `fwd/tests/private_b1.rs` replays the partner's sessions and ferrite answers
-  line for line as JNOS did; the LZHUF decoder handles every captured message.
-  Checked against stock JNOS 2.0r-rc in an isolated test pair (see below):
-  ferrite as caller and answerer, and JNOS reading ferrite's compressed
-  output, once the encoder kept its matches within JNOS's 2,048-byte ring
-  (`lzhuf.rs`). B2 isn't offered. Also checked with LinBPQ 6.0.26.1 (NET/ROM)
-  and LinFBB 7.0.15 (telnet, 0xFF doubled in binary data).
-- **M7: done.** APRS-IS, and convers: `CONV` at the BBS prompt, IRC, and the
-  host link, all on one hub. The host protocol is written from a capture of
-  JNOS's link to Hub_NA (see `crates/convers/SOURCES.md` for what's
-  unverified). With a link configured, only callsign accounts send.
-  `Terminal::read_line` must be cancel-safe, so chat can wait on input and
-  traffic at once.
-- **M8 (web UI and finger): done.** `[web]` and `[finger]` listeners; finger
-  lives in the daemon (`finger.rs`).
-- **M9 (native stack): done.** AX.25 links, AXIP/AXUDP ports, and the
-  NET/ROM node run in one driver task (`daemon/src/node.rs`). Incoming circuits
-  get the mailbox, then forwarding on a SID. The scheduler forwards over
-  `connect = "netrom CALL-n"`. Tested between two daemons over AXUDP. Raw AXIP
-  is tested on Linux in `unshare -rn`. Checked against stock JNOS 2.0r-rc
-  (the station's own binary) in an isolated pair on one WSL host, each in a
-  network namespace with no route out: raw AXIP, NODES, NET/ROM circuits, and
-  B1 forwarding both ways. LinBPQ 6.0.26.1 joined as a third station: B1
-  both ways with it too. The harness is private, outside the repo.
-  **Unverified on the air.**
-- **Since M9:**
-  - `convert-jnos-config` (autoexec.nos to ferrite.toml)
-  - operator commands, with links and partners in `status`
-  - White Pages exchange (`mailbox/src/wp.rs`)
-  - the LZHUF codec (`fwd/src/lzhuf.rs`), verified against JNOS
-  - the `NODES` command
-  - a private capture test, `netrom/tests/private_capture.rs`. NODES,
-    NODES polls (0xFE, answered), route quality, and L4 packets are verified
-    against the live JNOS link.
-- **What's left needs the user:** an SMTP capture, the JNOS reference
-  peer, then the cutover (one step, straight to the native stack, decided
-  2026-12-22; `docs/cutover.md`). The convers
-  link needs a first run against Hub_NA. See the hand-off in the
-  author's plan.
+Everything below is done and tested; checked against stock JNOS 2.0r-rc
+(the station's own binary), LinBPQ 6.0.26.1, and LinFBB 7.0.15 in an
+isolated test network (private harness, outside the repo; each station in
+a network namespace with no route out). **Unverified on the air.**
+
+- **Foundation:** `core` types and the address classifier, strict `config`,
+  the daemon (`run`, `check-config`, `status`, `ready`, `reload`), the admin
+  socket or pipe, the listener registry, CI, `deny.toml`, and the release
+  notices (`about.toml`).
+- **Store and import:** `ferrite-bbs import-jnos <dir>` is a dry run by
+  default; `--db <new file>` keeps the result. `ftpusers` accounts import
+  with Argon2id passwords and roles; `convert-jnos-config` writes a starting
+  `ferrite.toml` from `autoexec.nos`.
+- **Routing:** `translate-jnos` converts the JNOS rules, and
+  `route simulate --corpus <db>` replays stored mail. The author's whole
+  spool replays exactly as JNOS filed it.
+- **Accounts and the BBS:** `ferrite-bbs user add|passwd|roles|list` (and
+  `user key`, `user totp`); the mailbox over telnet (character mode for
+  people), SSH, plain TCP, and radio, with access control by source network;
+  White Pages exchange (`mailbox/src/wp.rs`); the `NODES` command.
+- **Mail and news:** SMTP in and out (the `!smtp` routing target, MX or a
+  smarthost, `user@hostname` senders), POP3, IMAP, NNTP, Atom feeds.
+- **Forwarding:** MBL/RLI ASCII and FBB B1 both directions. Partners call in
+  (accounts with the `bbs` role) over telnet, plain TCP (`listen_raw`), or
+  NET/ROM; the scheduler calls them by `connect = "telnet host:port"`,
+  `"tcp host:port"`, or `"netrom CALL-n"`, each call its own task, from a
+  chosen `source` address if set. The SID offers `B1F` only where the
+  terminal is binary-clean (`Terminal::binary`: NET/ROM circuits and plain
+  TCP, and telnet to a partner with `b1_over_telnet`, LinFBB's way). B1 is
+  written from the F6FBB documentation and a capture of the live JNOS link:
+  `fwd/tests/private_b1.rs` replays the partner's sessions, and ferrite
+  answers line for line as JNOS did. The LZHUF codec (`fwd/src/lzhuf.rs`)
+  decodes every captured message and keeps its matches within JNOS's
+  2,048-byte ring. B2 isn't offered. Daily bulletin expiry.
+- **The native stack:** AX.25 links, AXIP/AXUDP ports, and the NET/ROM node
+  in one driver task (`daemon/src/node.rs`). Incoming circuits get the
+  mailbox, then forwarding on a SID. Raw AXIP is tested on Linux in
+  `unshare -rn`. `netrom/tests/private_capture.rs` verifies NODES, NODES
+  polls (0xFE, answered), route quality, and L4 packets against the live JNOS
+  link.
+- **Chat and the rest:** APRS-IS; convers (`CONV` at the BBS prompt, IRC, and
+  the host link, all on one hub; with a link, only callsign accounts send;
+  `crates/convers/SOURCES.md` says what's unverified); the web UI; finger
+  (`finger.rs`). `Terminal::read_line` must be cancel-safe, so chat can wait
+  on input and traffic at once.
+- **Private tests:** `tests/routing_corpus.rs` (gated on
+  `FERRITE_PRIVATE_JNOS` and `FERRITE_PRIVATE_CALL`), the capture tests on
+  `FERRITE_PRIVATE_PCAP`, and the saved LZHUF messages on
+  `FERRITE_PRIVATE_FBB_BLOCKS` are `#[ignore]`d: run them on purpose with
+  `-- --ignored`, and they fail if their input is missing. The blocks
+  directory holds nine compressed messages from the first capture (since
+  replaced) and eight from the 2026-12-22 one (12 hours, six link sessions),
+  which the capture tests run on.
+- **What's left needs the user:** an SMTP capture from the live JNOS; the
+  cutover (one step, straight to the native stack, decided 2026-12-22;
+  `docs/cutover.md`); and the convers link's first run against Hub_NA.
 
 ## To-do
 
