@@ -270,17 +270,25 @@ async fn call(
         )??;
     let _ = stream.set_nodelay(true);
     let mut t = TelnetTerminal::new(stream, format!("forward {addr}"));
-    prompt(&mut t, &["login:", "callsign:"])
-        .await?
-        .ok_or_else(|| std::io::Error::other("closed before login"))?;
+    log_in(&mut t, login).await?;
+    fwd.call(&mut t, &p.call.to_uppercase()).await
+}
+
+/// Answers the partner's login prompts. JNOS asks `Password [6b2aaf5b] : `,
+/// a challenge in brackets that a plain password also answers (observed
+/// against JNOS 2.0r-rc); ferrite asks `Password: `.
+async fn log_in(t: &mut TelnetTerminal<TcpStream>, login: &ForwardLogin) -> std::io::Result<()> {
+    let closed = || std::io::Error::other("closed during login");
+    prompt(t, &["login:", "callsign:"]).await?.ok_or_else(closed)?;
     t.write_text(&format!("{}\n", login.login)).await?;
     if let Some(pw) = &login.password {
-        prompt(&mut t, &["password:"])
-            .await?
-            .ok_or_else(|| std::io::Error::other("closed before password"))?;
+        let which = prompt(t, &["password:", "password ["]).await?.ok_or_else(closed)?;
+        if which == 1 {
+            prompt(t, &["]:", "] :"]).await?.ok_or_else(closed)?;
+        }
         t.write_text(&format!("{pw}\n")).await?;
     }
-    fwd.call(&mut t, &p.call.to_uppercase()).await
+    Ok(())
 }
 
 /// Waits up to a minute for one of `what`.
@@ -377,6 +385,40 @@ pub async fn expiry(
 #[cfg(test)]
 mod tests {
     use super::expiry_due;
+
+    /// The login JNOS 2.0r-rc asks for over telnet, byte for byte as seen:
+    /// the password prompt carries a challenge in brackets, then offers to
+    /// echo. The plain password goes after the whole prompt.
+    #[tokio::test]
+    async fn logs_in_to_jnos_over_telnet() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let jnos = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r);
+            w.write_all(b"\r\nJNOS (q2xyz.example.org)\r\n\r\nlogin: ").await.unwrap();
+            let mut call = String::new();
+            r.read_line(&mut call).await.unwrap();
+            w.write_all(b"Password [6b2aaf5b] : \xff\xfb\x01").await.unwrap();
+            let mut pw = Vec::new();
+            r.read_until(b'\n', &mut pw).await.unwrap();
+            // Telnet answers to the echo offer may come first.
+            let pw: Vec<u8> = pw.into_iter().filter(|b| *b < 0xf0).collect();
+            (call, String::from_utf8_lossy(&pw).into_owned())
+        });
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut t = super::TelnetTerminal::new(stream, "test");
+        let login = ferrite_config::ForwardLogin {
+            login: "Q1ABC".into(),
+            password: Some("fwd-to-jnos".into()),
+        };
+        super::log_in(&mut t, &login).await.unwrap();
+        let (call, pw) = jnos.await.unwrap();
+        assert_eq!(call.trim(), "Q1ABC");
+        assert_eq!(pw.trim_matches(|c: char| c.is_control() || c == ' '), "fwd-to-jnos");
+    }
 
     fn at(day: i8, h: i8, m: i8) -> jiff::ZonedDateTime {
         jiff::civil::date(2026, 12, day)

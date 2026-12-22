@@ -127,6 +127,12 @@ async fn two_way_exchange() {
     let tech = area_bodies(&b, "tech").await;
     assert_eq!(tech.len(), 1);
     assert!(tech[0].contains("@:Q1ABC.#NYC.NY.USA.NOAM"), "{}", tech[0]);
+    // A blank line after the R: lines, as JNOS sends (ASCII as in B1).
+    assert!(
+        tech[0].contains(&format!("$:{bid_a}\r\n\r\nHello from A.")),
+        "blank line after the R: line:\n{}",
+        tech[0]
+    );
     assert!(tech[0].contains("Hello from A.\r\nCafé\r\n"), "8-bit text intact:\n{}", tech[0]);
     assert!(tech[0].contains(&format!("Message-Id: <{bid_a}@")), "BID kept:\n{}", tech[0]);
     let b_queue = b.store.call(|s| s.forward_queue("Q1ABC", 10)).await.unwrap().unwrap();

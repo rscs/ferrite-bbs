@@ -118,8 +118,9 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
 - **M6 (forwarding over TCP): done for MBL/RLI ASCII.** Partners call in over
   telnet (accounts with the `bbs` role). A scheduler calls partners with
   `connect = "telnet host:port"`, using logins from the secrets file. There's
-  also a daily bulletin expiry. Tested between two daemons. ASCII is
-  **unverified against stock JNOS**.
+  also a daily bulletin expiry. Tested between two daemons, and checked
+  against stock JNOS 2.0r-rc with ferrite calling over telnet (JNOS calling
+  ferrite over telnet isn't tested).
 - **FBB B1: done, on NET/ROM.** The SID offers `B1F` only where the terminal
   is binary-clean (`Terminal::binary`: NET/ROM circuits, not telnet). Written
   from the F6FBB documentation and a capture of the live JNOS link:

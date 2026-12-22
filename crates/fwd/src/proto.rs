@@ -320,9 +320,11 @@ impl Forwarder {
         let subject =
             m.subject.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("(no subject)");
         t.write_text(&format!("{subject}\n")).await?;
-        let mut body = self.our_rline(partner, m);
-        body.extend_from_slice(body_of(&m.raw));
-        for line in body.split(|&b| b == b'\n') {
+        // The same text as B1 sends, blank line after the R: lines included
+        // (JNOS sends one either way).
+        let text = self.outgoing_text(m, partner);
+        let text = text.strip_suffix(b"\r\n").unwrap_or(&text);
+        for line in text.split(|&b| b == b'\n') {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             let mut out = ascii_line(line);
             out.extend_from_slice(b"\r\n");
@@ -561,12 +563,14 @@ async fn wait_prompt<T: Terminal>(t: &mut T) -> io::Result<()> {
 }
 
 /// A body line made safe to send in an ASCII exchange, where a line `/EX`
-/// or a Ctrl-Z ends the message. A line that is `/EX` (in any case, with any
-/// spacing) goes out with a leading space, so it stays text; Ctrl-Z bytes are
-/// dropped. Everything else goes as it is.
+/// or a Ctrl-Z ends the message. A line that is `/EX` (in any case, perhaps
+/// with spaces after it) goes out with a leading space, so it stays text;
+/// one that already starts with a space is text as it is (JNOS 2.0r-rc kept
+/// `  /EX` as a body line). Ctrl-Z bytes are dropped. Everything else goes
+/// as it is.
 fn ascii_line(line: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = line.iter().copied().filter(|&b| b != 0x1a).collect();
-    if out.trim_ascii().eq_ignore_ascii_case(b"/EX") {
+    if out.trim_ascii_end().eq_ignore_ascii_case(b"/EX") {
         out.insert(0, b' ');
     }
     out
@@ -595,7 +599,8 @@ mod tests {
     fn end_markers_in_a_body_stay_text() {
         assert_eq!(ascii_line(b"/EX"), b" /EX");
         assert_eq!(ascii_line(b"/ex"), b" /ex");
-        assert_eq!(ascii_line(b"  /Ex  "), b"   /Ex  ");
+        assert_eq!(ascii_line(b"/Ex  "), b" /Ex  ");
+        assert_eq!(ascii_line(b"  /Ex  "), b"  /Ex  ", "already text");
         assert_eq!(ascii_line(b"text\x1a"), b"text");
         assert_eq!(ascii_line(b"\x1amore"), b"more");
         assert_eq!(ascii_line(b"/EXIT plan"), b"/EXIT plan", "only a line that is /EX");
