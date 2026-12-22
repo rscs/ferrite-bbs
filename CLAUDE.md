@@ -15,7 +15,7 @@ Cargo workspace; crates live in `crates/`:
 | `store` | `ferrite-store` | SQLite schema and migrations. Messages are stored byte for byte; per-area UIDs, holds, and kills; read marks; BID history; White Pages. Synchronous API, and an async handle with bounded admission (`read` jobs are skipped once abandoned; `call` jobs always finish). |
 | `routing` | `ferrite-routing` | Routing engine (classify, then per-class rule sections; aliases; partner queues; forward sets; trace), `routes.toml` schema, JNOS `rewrite`/`alias`/`forward.bbs` translator. |
 | `mailbox` | `ferrite-mailbox` | BBS session (login, MBL/JNOS-style commands, sysop commands, gateways, `CONV` chat) over a transport-neutral `Terminal`; over radio, sysop commands wait for `SYSOP` and a one-time code (`totp.rs`, RFC 6238); `deliver::post`, the one path for posting (route, file, forward queue, BID). |
-| `telnet` | `ferrite-telnet` | RFC 854 transport implementing `Terminal`. |
+| `telnet` | `ferrite-telnet` | RFC 854 transport implementing `Terminal`: line mode, and once a person (not a forwarding partner) has logged in, character mode with server echo and line editing, if the client agrees. |
 | `ssh` | `ferrite-ssh` | SSH server (russh with ring): the mailbox by BBS password or Ed25519 key (`user key add`), pty line editing; host key made on first start. |
 | `smtp` | `ferrite-smtp` | SMTP server (local delivery, `%` source routes, relay list, per-RCPT routing) and the client that drains the `SMTP` forward queue (MX via hickory-resolver, or a smarthost). A message's recipients are stored all or nothing (`deliver::post_all`). |
 | `imap` | `ferrite-imap` | IMAP4rev1: INBOX is the personal mailbox, areas are folders; `\Seen` is BBS read state, EXPUNGE kills; Sent (a view of what you sent, plus uploads that aren't copies), Drafts (stored), Trash (moving there kills; no COPY or APPEND); MOVE, sysop refiling in one transaction; IDLE, STARTTLS. |
@@ -119,8 +119,7 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
   telnet (accounts with the `bbs` role). A scheduler calls partners with
   `connect = "telnet host:port"`, using logins from the secrets file. There's
   also a daily bulletin expiry. Tested between two daemons, and checked
-  against stock JNOS 2.0r-rc with ferrite calling over telnet (JNOS calling
-  ferrite over telnet isn't tested).
+  against stock JNOS 2.0r-rc over telnet, each calling the other.
 - **FBB B1: done, on NET/ROM.** The SID offers `B1F` only where the terminal
   is binary-clean (`Terminal::binary`: NET/ROM circuits, not telnet). Written
   from the F6FBB documentation and a capture of the live JNOS link:
@@ -166,6 +165,3 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
 - Slack notifications for new NTS traffic and personal mail. Each user chooses which
   mailboxes and areas notify them. Webhook URL in the secrets file.
 - NTS traffic desk: outstanding traffic by ZIP and age, and marking it handled.
-- Telnet character mode (server echo and line editing), so backspace shows right in
-  any client. Only after login, for sessions that aren't forwarding partners: test
-  it against a JNOS forward session first.

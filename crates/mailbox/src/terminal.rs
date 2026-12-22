@@ -54,6 +54,13 @@ pub trait Terminal: Send {
         async { Ok(()) }
     }
 
+    /// Called once a person has logged in (never for a forwarding partner):
+    /// the transport may take over echo and line editing, so editing keys
+    /// show right whatever the client. Transports without that ignore it.
+    fn interactive(&mut self) -> impl Future<Output = io::Result<()>> + Send {
+        async { Ok(()) }
+    }
+
     /// Joins this connection to a TCP stream until either side closes, for
     /// gateway commands. Transports that can't do this return `Unsupported`.
     fn bridge(

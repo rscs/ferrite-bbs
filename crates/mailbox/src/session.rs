@@ -162,10 +162,12 @@ pub async fn run<T: Terminal>(t: &mut T, cx: &Context, identity: Identity) -> io
     let id = cx.next_id.fetch_add(1, Ordering::Relaxed);
     lock(&cx.online).insert(id, user.login.clone());
     tracing::info!(user = %user.login, peer = %t.peer(), "mailbox login");
-    // Interactive output is paged. A BBS logging in to forward never is.
+    // Interactive output is paged, and the transport may echo and edit lines
+    // itself. A BBS logging in to forward gets neither.
     let setting = if user.has_role("bbs") {
         Some(0)
     } else {
+        t.interactive().await?;
         user.page_lines.map(|n| u16::try_from(n.max(0)).unwrap_or(u16::MAX))
     };
     let mut paged = crate::paging::Paged::new(t, setting, cx.idle_timeout);
@@ -421,7 +423,9 @@ impl<'a> Session<'a> {
             )
             .await?;
         }
-        if self.user.name.is_none() || self.user.home_bbs.is_none() {
+        // Not for a BBS logging in to forward: it's no one to register.
+        if !self.user.has_role("bbs") && (self.user.name.is_none() || self.user.home_bbs.is_none())
+        {
             t.write_text("Please register: N <your name>, then NH <your home BBS>.\n").await?;
         }
 

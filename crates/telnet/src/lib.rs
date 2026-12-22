@@ -3,10 +3,18 @@
 //! Only what a line-oriented BBS needs:
 //! - Option negotiation is answered so clients settle. Nothing is offered at
 //!   the start, so clients stay in line mode: they edit and echo the line
-//!   themselves and send it whole. (Offering suppress-go-ahead puts Linux
-//!   `telnet` into character mode with local echo, where Enter shows as `^M`,
-//!   so it's refused even when the client asks.) Echo (RFC 857) is offered
-//!   only while a password is typed, so the client stops echoing it locally.
+//!   themselves and send it whole. That's what a forwarding partner gets
+//!   throughout. Echo (RFC 857) is offered while a password is typed, so the
+//!   client stops echoing it locally.
+//! - Once a person has logged in ([`Terminal::interactive`]), character mode:
+//!   echo and suppress-go-ahead (RFC 858) are offered together, which puts
+//!   clients into character-at-a-time mode with the server echoing. The
+//!   server echoes only once the client agrees to echo (`DO ECHO`), so a
+//!   client that ignores negotiation, such as a script, sees nothing change.
+//!   Backspace and DEL erase on screen, Ctrl-U erases the line. (Offering
+//!   suppress-go-ahead alone puts Linux `telnet` into character mode with
+//!   local echo, where Enter shows as `^M`, so before that it's refused even
+//!   when the client asks.) A gateway (`bridge`) hands back to line mode first.
 //!   Everything else is refused. Subnegotiations are skipped.
 //! - Lines end at CR LF, CR NUL, or a bare LF. Backspace and DEL edit the line.
 //! - 0xFF in output is doubled (IAC IAC). Output lines end in CR LF.
@@ -28,8 +36,9 @@ const SE: u8 = 240;
 const EC: u8 = 247;
 const EL: u8 = 248;
 const OPT_ECHO: u8 = 1;
-#[cfg(test)]
 const OPT_SGA: u8 = 3;
+/// Ctrl-U: erase the line, in character mode.
+const KILL: u8 = 0x15;
 /// Negotiate About Window Size (RFC 1073): the client reports its screen.
 const OPT_NAWS: u8 = 31;
 
@@ -56,6 +65,20 @@ pub struct TelnetTerminal<S> {
     overflow: bool,
     /// Options we have agreed to perform.
     will_echo: bool,
+    will_sga: bool,
+    /// Character mode was asked for ([`Terminal::interactive`]).
+    char_mode: bool,
+    /// The client agreed that we echo (DO ECHO).
+    echo_agreed: bool,
+    /// We sent WONT ECHO and its answer (DONT ECHO) hasn't come: when it
+    /// does, it's that answer, not a refusal of a WILL ECHO sent since.
+    wont_echo_unanswered: bool,
+    /// In character mode, input isn't echoed (a password).
+    hide_input: bool,
+    /// Echo not yet sent; kept until it is, so a dropped read loses none.
+    echo_out: Vec<u8>,
+    /// A whole line has been read, but its echo not yet sent.
+    line_ready: bool,
     /// We asked the client for its window size (DO NAWS).
     naws_asked: bool,
     /// The client's screen, `(columns, rows)`, from NAWS.
@@ -74,6 +97,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TelnetTerminal<S> {
             line: Vec::new(),
             overflow: false,
             will_echo: false,
+            will_sga: false,
+            char_mode: false,
+            echo_agreed: false,
+            wont_echo_unanswered: false,
+            hide_input: false,
+            echo_out: Vec::new(),
+            line_ready: false,
             naws_asked: false,
             size: None,
             sub: Vec::new(),
@@ -169,13 +199,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TelnetTerminal<S> {
     /// ends can't loop.
     async fn negotiate(&mut self, verb: u8, opt: u8) -> io::Result<()> {
         match (verb, opt) {
-            // Suppress-go-ahead is refused like everything else: agreeing puts
-            // Linux `telnet` into character mode with local echo.
-            (DO, OPT_ECHO) if self.will_echo => Ok(()),
+            // Suppress-go-ahead is refused like everything else unless we
+            // offered it with echo: alone, it puts Linux `telnet` into
+            // character mode with local echo.
+            (DO, OPT_ECHO) if self.will_echo => {
+                self.echo_agreed = true;
+                Ok(())
+            }
+            (DO, OPT_SGA) if self.will_sga => Ok(()),
             (DO, o) => self.send(&[IAC, WONT, o]).await,
+            (DONT, OPT_ECHO) if std::mem::take(&mut self.wont_echo_unanswered) => Ok(()),
             (DONT, OPT_ECHO) if self.will_echo => {
+                // The client echoes for itself: so we don't.
                 self.will_echo = false;
+                self.echo_agreed = false;
                 self.send(&[IAC, WONT, OPT_ECHO]).await
+            }
+            (DONT, OPT_SGA) if self.will_sga => {
+                self.will_sga = false;
+                self.send(&[IAC, WONT, OPT_SGA]).await
             }
             (DONT, _) => Ok(()),
             // The client will report its window size: welcome, and if we
@@ -218,8 +260,39 @@ impl<S> TelnetTerminal<S> {
     fn push(&mut self, b: u8) {
         if self.line.len() < MAX_LINE {
             self.line.push(b);
+            if b >= 0x20 || b == b'\t' {
+                self.echo(&[b]);
+            }
         } else {
             self.overflow = true;
+        }
+    }
+
+    /// Whether we echo what's typed: character mode, agreed, not a password.
+    fn echoing(&self) -> bool {
+        self.char_mode && self.echo_agreed && !self.hide_input
+    }
+
+    /// Queues echo, to go out before the next read.
+    fn echo(&mut self, bytes: &[u8]) {
+        if self.echoing() {
+            self.echo_out.extend_from_slice(&escape(bytes, false));
+        }
+    }
+
+    /// Erases the last character of the line, and on screen.
+    fn erase(&mut self) {
+        if self.overflow || self.line.is_empty() {
+            return;
+        }
+        ferrite_mailbox::terminal::erase_char(&mut self.line);
+        self.echo(b"\x08 \x08");
+    }
+
+    /// Erases the whole line, and on screen.
+    fn kill(&mut self) {
+        while !self.line.is_empty() && !self.overflow {
+            self.erase();
         }
     }
 }
@@ -232,7 +305,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
     async fn read_line_bytes(&mut self) -> io::Result<Option<Vec<u8>>> {
         // One byte at a time, consumed before anything is awaited, and the
         // line so far kept in `self`: dropping this future loses nothing.
+        // Echo goes out before the next byte is read, and a finished line
+        // waits in `self` until its echo has.
         loop {
+            if !self.echo_out.is_empty() {
+                self.stream.write_all(&self.echo_out).await?;
+                self.stream.flush().await?;
+                self.echo_out.clear();
+            }
+            if std::mem::take(&mut self.line_ready) {
+                if std::mem::take(&mut self.overflow) {
+                    tracing::warn!(peer = %self.peer, "telnet: line over {MAX_LINE} bytes cut short");
+                }
+                return Ok(Some(std::mem::take(&mut self.line)));
+            }
             let buf = self.stream.fill_buf().await?;
             let Some(&b) = buf.first() else {
                 // Connection closed. A partial last line still counts.
@@ -253,9 +339,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
                     b'\n' => done = true,
                     8 | 127 => {
                         self.after_cr = false;
-                        if !self.overflow {
-                            ferrite_mailbox::terminal::erase_char(&mut self.line);
-                        }
+                        self.erase();
+                    }
+                    KILL if self.char_mode => {
+                        self.after_cr = false;
+                        self.kill();
                     }
                     _ => {
                         self.after_cr = false;
@@ -271,10 +359,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
                             self.sub.clear();
                             self.state = State::Sub;
                         }
-                        EC if !self.overflow => {
-                            ferrite_mailbox::terminal::erase_char(&mut self.line)
-                        }
-                        EL if !self.overflow => self.line.clear(),
+                        EC => self.erase(),
+                        EL => self.kill(),
                         _ => {} // NOP, AYT, and the rest: ignored
                     }
                 }
@@ -285,10 +371,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
                 State::Sub | State::SubIac => self.sub_byte(b),
             }
             if done {
-                if std::mem::take(&mut self.overflow) {
-                    tracing::warn!(peer = %self.peer, "telnet: line over {MAX_LINE} bytes cut short");
-                }
-                return Ok(Some(std::mem::take(&mut self.line)));
+                self.echo(b"\r\n");
+                self.line_ready = true;
             }
         }
     }
@@ -304,6 +388,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
     }
 
     async fn set_echo(&mut self, echo: bool) -> io::Result<()> {
+        // In character mode we already echo: we just stop for a while.
+        if self.char_mode {
+            self.hide_input = !echo;
+            return Ok(());
+        }
         // "Server echoes" (WILL ECHO) makes the client stop echoing locally. The
         // server then doesn't echo either, so the password stays hidden.
         match (echo, self.will_echo) {
@@ -313,10 +402,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
             }
             (true, true) => {
                 self.will_echo = false;
+                self.echo_agreed = false;
+                self.wont_echo_unanswered = true;
                 self.send(&[IAC, WONT, OPT_ECHO]).await
             }
             _ => Ok(()),
         }
+    }
+
+    async fn interactive(&mut self) -> io::Result<()> {
+        if self.char_mode {
+            return Ok(());
+        }
+        self.char_mode = true;
+        self.hide_input = false;
+        let mut offer = Vec::new();
+        if !self.will_echo {
+            self.will_echo = true;
+            offer.extend_from_slice(&[IAC, WILL, OPT_ECHO]);
+        }
+        self.will_sga = true;
+        offer.extend_from_slice(&[IAC, WILL, OPT_SGA]);
+        self.send(&offer).await
     }
 
     fn size(&self) -> Option<(u16, u16)> {
@@ -324,6 +431,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Terminal for TelnetTerminal<S> {
     }
 
     async fn bridge(&mut self, mut remote: tokio::net::TcpStream) -> io::Result<()> {
+        // Back to line mode, so the far end negotiates with the client as if
+        // it had called it directly.
+        if self.char_mode {
+            self.char_mode = false;
+            let mut back = std::mem::take(&mut self.echo_out);
+            if std::mem::take(&mut self.will_echo) {
+                self.wont_echo_unanswered = true;
+                back.extend_from_slice(&[IAC, WONT, OPT_ECHO]);
+            }
+            if std::mem::take(&mut self.will_sga) {
+                back.extend_from_slice(&[IAC, WONT, OPT_SGA]);
+            }
+            self.echo_agreed = false;
+            self.send(&back).await?;
+        }
         // Telnet to telnet: pass bytes through untouched, including anything
         // already buffered.
         match tokio::io::copy_bidirectional(&mut self.stream, &mut remote).await {
@@ -473,6 +595,95 @@ mod tests {
         let (lines, _) =
             lines_from(&[b"wrong".as_slice(), &[IAC, EL], b"right\r\n"].concat()).await;
         assert_eq!(lines, vec!["right"]);
+    }
+
+    /// Character mode: `before` runs on the terminal first, then `input` is
+    /// read as lines. Returns the lines and everything sent to the client.
+    async fn char_mode<F>(before: F, input: &[u8]) -> (Vec<String>, Vec<u8>)
+    where
+        F: AsyncFnOnce(&mut TelnetTerminal<tokio::io::DuplexStream>),
+    {
+        let (client, server) = duplex(4096);
+        let mut t = TelnetTerminal::new(server, "test");
+        let (mut cr, mut cw) = tokio::io::split(client);
+        before(&mut t).await;
+        cw.write_all(input).await.unwrap();
+        cw.shutdown().await.unwrap();
+        let mut lines = Vec::new();
+        while let Some(l) = t.read_line().await.unwrap() {
+            lines.push(l);
+        }
+        drop(t);
+        let mut out = Vec::new();
+        cr.read_to_end(&mut out).await.unwrap();
+        (lines, out)
+    }
+
+    const OFFER: [u8; 6] = [IAC, WILL, OPT_ECHO, IAC, WILL, OPT_SGA];
+    const AGREE: [u8; 6] = [IAC, DO, OPT_ECHO, IAC, DO, OPT_SGA];
+
+    /// After login, echo and suppress-go-ahead are offered; once the client
+    /// agrees, what's typed is echoed, and backspace and Ctrl-U erase on
+    /// screen too.
+    #[tokio::test]
+    async fn character_mode_echoes_and_edits() {
+        let input = [&AGREE[..], b"ab\x7fc\r\n", b"x\x15yz\r\n"].concat();
+        let (lines, out) = char_mode(async |t| t.interactive().await.unwrap(), &input).await;
+        assert_eq!(lines, ["ac", "yz"]);
+        let echo = [&OFFER[..], b"ab\x08 \x08c\r\n", b"x\x08 \x08yz\r\n"].concat();
+        assert_eq!(out, echo);
+    }
+
+    /// A client that never answers (a script, netcat) gets no echo, and one
+    /// that refuses echoes for itself.
+    #[tokio::test]
+    async fn character_mode_only_with_the_clients_agreement() {
+        let (lines, out) = char_mode(async |t| t.interactive().await.unwrap(), b"ab\r\n").await;
+        assert_eq!((lines, out), (vec!["ab".to_string()], OFFER.to_vec()));
+        let input = [&[IAC, DONT, OPT_ECHO, IAC, DONT, OPT_SGA][..], b"ab\r\n"].concat();
+        let (lines, out) = char_mode(async |t| t.interactive().await.unwrap(), &input).await;
+        assert_eq!(lines, ["ab"]);
+        assert_eq!(out, [&OFFER[..], &[IAC, WONT, OPT_ECHO, IAC, WONT, OPT_SGA]].concat());
+    }
+
+    /// A password asked for in character mode isn't echoed; the next line is.
+    #[tokio::test]
+    async fn character_mode_hides_a_password() {
+        let (client, server) = duplex(4096);
+        let mut t = TelnetTerminal::new(server, "test");
+        let (mut cr, mut cw) = tokio::io::split(client);
+        t.interactive().await.unwrap();
+        cw.write_all(&AGREE).await.unwrap();
+        t.set_echo(false).await.unwrap();
+        cw.write_all(b"secret\r\n").await.unwrap();
+        assert_eq!(t.read_line().await.unwrap().as_deref(), Some("secret"));
+        t.set_echo(true).await.unwrap();
+        cw.write_all(b"ok\r\n").await.unwrap();
+        assert_eq!(t.read_line().await.unwrap().as_deref(), Some("ok"));
+        drop(t);
+        let mut out = Vec::new();
+        cr.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, [&OFFER[..], b"ok\r\n"].concat());
+    }
+
+    /// Straight after the password: WONT ECHO, then the character-mode
+    /// offer, before the client's answer to the first arrives. That late
+    /// DONT ECHO answers the WONT; it doesn't refuse the new offer.
+    #[tokio::test]
+    async fn a_late_answer_doesnt_undo_character_mode() {
+        let input = [&[IAC, DO, OPT_ECHO, IAC, DONT, OPT_ECHO][..], &AGREE, b"hi\r\n"].concat();
+        let (lines, out) = char_mode(
+            async |t| {
+                t.set_echo(false).await.unwrap();
+                t.set_echo(true).await.unwrap();
+                t.interactive().await.unwrap();
+            },
+            &input,
+        )
+        .await;
+        assert_eq!(lines, ["hi"]);
+        let sent = [&[IAC, WILL, OPT_ECHO, IAC, WONT, OPT_ECHO][..], &OFFER, b"hi\r\n"].concat();
+        assert_eq!(out, sent);
     }
 
     /// A line exactly the limit long is one line; a longer one is cut short

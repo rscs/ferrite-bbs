@@ -16,9 +16,10 @@
 //! A side whose turn it is, with nothing to send right after receiving nothing,
 //! says `*** Done` and the session ends.
 //!
-//! **Unverified against stock JNOS.** Written from MBL/RLI and F6FBB
-//! conventions. The live-link capture decides the details (prompt placement,
-//! NO wording, turnaround).
+//! Written from MBL/RLI and F6FBB conventions, and checked against stock JNOS
+//! 2.0r-rc over telnet, both calling and answering (see `SOURCES.md`). JNOS
+//! is terser at the end: it says `*** Done` straight after its own messages,
+//! where we hand the turn back once more.
 
 use std::io;
 use std::time::Duration;
