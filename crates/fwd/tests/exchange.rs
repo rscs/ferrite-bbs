@@ -282,7 +282,7 @@ async fn session_as(
     tokio::join!(calling, answering)
 }
 
-/// Stage A: Q2XYZ is reached through the station's own JNOS, also Q1ABC,
+/// A relay: Q2XYZ is reached through the station's own JNOS, also Q1ABC,
 /// which logs in as Q2XYZ. JNOS stamps its R: line on what it relays in; with
 /// `relay = true` that stamp isn't a loop, a visit below it still is, and
 /// ferrite adds no Q1ABC line of its own on the way out (JNOS adds it as it

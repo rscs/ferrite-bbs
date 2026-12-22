@@ -162,7 +162,8 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
     NODES polls (0xFE, answered), route quality, and L4 packets are verified
     against the live JNOS link.
 - **What's left needs the user:** an SMTP capture, the JNOS reference
-  peer, then the Stage A and Stage B cutovers. The convers
+  peer, then the cutover (one step, straight to the native stack, decided
+  2026-12-22; `docs/cutover.md`). The convers
   link needs a first run against Hub_NA. See the hand-off in the
   author's plan.
 

@@ -174,7 +174,7 @@ pub struct Partner {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queues: Vec<String>,
     /// The partner is reached through this station's own JNOS, relaying
-    /// under the same call during the Stage A cutover. JNOS stamps its R:
+    /// under the same call (a cutover in stages). JNOS stamps its R:
     /// line, with our call, on what it relays in, and again on what it
     /// forwards on, so ferrite counts the relay's stamp on top of the trail
     /// as its own (not a loop) and adds no R: line of its own when sending:

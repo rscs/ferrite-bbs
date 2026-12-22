@@ -428,8 +428,8 @@ fn check_config(config_path: PathBuf, database: bool) -> anyhow::Result<ExitCode
                             loaded.config.station.callsign.base().to_ascii_lowercase()
                         );
                     }
-                    // How each partner is reached, so a Stage A relay or a
-                    // Stage B NET/ROM route can be checked before it's used
+                    // How each partner is reached, so a JNOS relay or a
+                    // NET/ROM route can be checked before it's used
                     // (F116, F117). A problem is a warning: the partner can
                     // still call in.
                     let logins = &loaded.secrets.forward;
@@ -447,9 +447,9 @@ fn check_config(config_path: PathBuf, database: bool) -> anyhow::Result<ExitCode
                                 println!("  partner   {}: {how}{relay}", p.call);
                                 if p.relay && how.starts_with("NET/ROM") {
                                     eprintln!(
-                                        "warning: partner {}: relay = true is for the Stage A \
-                                         JNOS relay; on the air, ferrite must add its own R: \
-                                         line, so take it out",
+                                        "warning: partner {}: relay = true is for a JNOS \
+                                         relaying under this station's call; on the air, \
+                                         ferrite must add its own R: line, so take it out",
                                         p.call
                                     );
                                 }

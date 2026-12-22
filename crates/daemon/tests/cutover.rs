@@ -93,7 +93,7 @@ fn check_config_says_how_each_partner_is_reached() {
     assert!(out.contains("partner   Q2XYZ: telnet to 192.0.2.5:2323, relay (own JNOS)"), "{out}");
     assert!(!err.contains("warning"), "{err}");
 
-    // Stage B: NET/ROM needs the node.
+    // NET/ROM needs the node.
     let netrom = "[[partner]]\ncall = 'Q2XYZ'\nconnect = 'netrom Q2XYZ-7'\n";
     let (out, err) = write("secrets_file = 'secrets.toml'\n", netrom);
     assert!(out.contains("partner   Q2XYZ: can't call out"), "{out}");
@@ -104,12 +104,12 @@ fn check_config_says_how_each_partner_is_reached() {
     );
     assert!(out.contains("partner   Q2XYZ: NET/ROM to Q2XYZ-7"), "{out}");
     assert!(!err.contains("warning"), "{err}");
-    // The Stage A relay flag left on.
+    // The relay flag left on.
     let (_, err) = write(
         "secrets_file = 'secrets.toml'\n[netrom]\ncall = 'Q1ABC-7'\nalias = 'QNODE'\n",
         &format!("{netrom}relay = true\n"),
     );
-    assert!(err.contains("relay = true is for the Stage A JNOS relay"), "{err}");
+    assert!(err.contains("relay = true is for a JNOS relaying"), "{err}");
 
     // Not a form the scheduler knows.
     let (_, err) = write("", "[[partner]]\ncall = 'Q2XYZ'\nconnect = 'telnet a b c'\n");
