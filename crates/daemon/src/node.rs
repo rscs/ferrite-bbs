@@ -565,20 +565,28 @@ impl Driver {
         }
     }
 
+    /// Handles a link's events in order, except that NET/ROM data is passed
+    /// up only once this batch's frames are on the wire. The link numbered
+    /// those already; whatever NET/ROM sends in answer is numbered after them
+    /// and goes out at once, so passing the data up first would send it ahead
+    /// of them, out of sequence (seen against JNOS: N(S) 1 before 0, then REJ
+    /// and resends).
     async fn on_link_events(&mut self, neighbor: &Address, evs: Vec<Event>) {
+        let mut received = Vec::new();
         for e in evs {
             match e {
                 Event::Transmit(f) => self.transmit(neighbor, &f).await,
-                Event::Data { pid: PID_NETROM, data } => {
-                    let outs = self.node.receive(neighbor, &data, Instant::now());
-                    Box::pin(self.on_node(outs)).await;
-                }
+                Event::Data { pid: PID_NETROM, data } => received.push(data),
                 Event::Data { pid, .. } => {
                     tracing::debug!(%neighbor, pid, "ax25: data that isn't NET/ROM; ignored")
                 }
                 Event::Connected => tracing::info!(%neighbor, "ax25: link up"),
                 Event::Disconnected(why) => tracing::info!(%neighbor, why, "ax25: link down"),
             }
+        }
+        for data in received {
+            let outs = self.node.receive(neighbor, &data, Instant::now());
+            Box::pin(self.on_node(outs)).await;
         }
     }
 
@@ -862,6 +870,84 @@ mod tests {
         let cmd = cmds.recv().await.unwrap();
         d.on_cmd(cmd).await;
         assert!(!d.circuits.contains_key(&5));
+    }
+
+    /// An I frame that both opens the window (freeing a waiting frame) and
+    /// carries data NET/ROM answers at once: the waiting frame goes out
+    /// first. Against JNOS it went second, N(S) 1 before 0, and JNOS
+    /// answered with REJ and resends.
+    #[tokio::test]
+    async fn a_waiting_frame_goes_out_before_the_answer_to_new_data() {
+        use ferrite_netrom::{Opcode, Packet, wire::connect_request_payload};
+        let (mut d, _cmds) = driver();
+        let me = Address::parse("Q1ABC-7").unwrap();
+        let neighbor = Address::parse("Q2XYZ-7").unwrap();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = Transport::udp("127.0.0.1:0".parse().unwrap(), vec![peer.local_addr().unwrap()])
+            .await
+            .unwrap();
+        d.ports.push(Arc::new(port));
+        d.port_of.insert(neighbor.clone(), 0);
+        d.node.add_neighbor(&neighbor, "QXYZ");
+        let params = LinkParams { window: 2, ..Default::default() };
+        d.link_params.insert(neighbor.clone(), params);
+
+        // A link that's up, with N(S) 0 and 1 outstanding and a third waiting.
+        let now = Instant::now();
+        let mut link = Link::new(me.clone(), neighbor.clone(), params);
+        link.connect(now);
+        let ua = Frame {
+            dest: me.clone(),
+            source: neighbor.clone(),
+            digis: vec![],
+            command: false,
+            control: Control::U { kind: Unnumbered::Ua, pf: true },
+            pid: None,
+            info: vec![],
+        };
+        link.receive(&ua, now);
+        for data in [&b"one"[..], b"two", b"three"] {
+            link.send(PID_NETROM, data, now);
+        }
+        d.links.insert(neighbor.clone(), link);
+
+        // The neighbor acknowledges both, and in the same frame asks for a
+        // circuit, which the node answers at once with a Connect Ack.
+        let request = Packet {
+            origin: neighbor.clone(),
+            dest: me.clone(),
+            ttl: 10,
+            index: 1,
+            id: 1,
+            tx: 0,
+            rx: 0,
+            opcode: Opcode::ConnectRequest,
+            flags: 0,
+            payload: connect_request_payload(4, &Address::parse("Q2XYZ").unwrap(), &neighbor),
+        };
+        let i = Frame {
+            dest: me,
+            source: neighbor,
+            digis: vec![],
+            command: true,
+            control: Control::I { ns: 0, nr: 2, poll: false },
+            pid: Some(PID_NETROM),
+            info: request.encode(),
+        };
+        d.on_frame(0, i).await;
+
+        // The I frames' N(S), in the order they reached the wire. AXUDP
+        // carries the frame as is: two addresses, then the control byte.
+        let mut sent = Vec::new();
+        let mut buf = [0u8; 1024];
+        while let Ok(Ok((n, _))) =
+            tokio::time::timeout(Duration::from_millis(300), peer.recv_from(&mut buf)).await
+        {
+            if n > 14 && buf[14] & 1 == 0 {
+                sent.push((buf[14] >> 1) & 7);
+            }
+        }
+        assert_eq!(sent, [2, 3], "the waiting frame, then the Connect Ack");
     }
 
     /// F73: a circuit whose terminal went away is closed by the driver, once,
