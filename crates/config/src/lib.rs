@@ -497,7 +497,13 @@ pub struct Telnet {
     /// no telnet listener.
     #[serde(default)]
     pub listen: Vec<std::net::SocketAddr>,
-    /// Overrides `[access] permit` for this listener.
+    /// The same mailbox over plain TCP: no telnet negotiation or escaping,
+    /// so it's binary-clean and a forwarding partner calling over the
+    /// internet can run B1 (as to LinBPQ's FBB port). A partner sends its
+    /// login and password as lines, without waiting for prompts.
+    #[serde(default)]
+    pub listen_raw: Vec<std::net::SocketAddr>,
+    /// Overrides `[access] permit` for these listeners, both kinds.
     #[serde(default)]
     pub permit: Option<Vec<Cidr>>,
 }

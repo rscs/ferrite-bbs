@@ -322,6 +322,18 @@ pub async fn run_until(
             move |stream, peer| telnet::session(stream, peer, cx.clone(), fwd.clone()),
         ));
     }
+    for addr in &config.telnet.listen_raw {
+        let cx = mailbox.clone();
+        let fwd = forwarder.clone();
+        tokio::spawn(listen::serve(
+            "tcp",
+            *addr,
+            permit_for(|c| c.telnet.permit.clone()),
+            registry.clone(),
+            stop_rx.clone(),
+            move |stream, peer| telnet::raw_session(stream, peer, cx.clone(), fwd.clone()),
+        ));
+    }
 
     // TLS for every service that offers it (loaded at the start), reloaded
     // when the files change.

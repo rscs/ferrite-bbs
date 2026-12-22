@@ -858,6 +858,60 @@ mod tests {
             .unwrap()
     }
 
+    /// `[telnet] listen_raw`: a partner calls in over plain TCP, sending its
+    /// login and password at once (as ferrite does to LinBPQ's FBB port),
+    /// through the mailbox's own login and SID, and the two agree on B1:
+    /// ferrite calling ferrite, a bulletin whose compressed form holds 0xFF.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_partner_calls_in_over_plain_tcp() {
+        let far = forwarder("Q3DEF", &[("Q1ABC", "telnet 192.0.2.1:23")]);
+        far.store
+            .call(|s| {
+                s.transaction(|tx| {
+                    let id = tx.upsert_user(&ferrite_store::UserRecord {
+                        login: "Q1ABC".into(),
+                        callsign: Some("Q1ABC".into()),
+                        ..Default::default()
+                    })?;
+                    tx.set_roles(id, "user,bbs")?;
+                    tx.set_password_hash(id, &ferrite_store::auth::hash_password("pw").unwrap())
+                })
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let cx = std::sync::Arc::new(ferrite_mailbox::Context::new(
+            far.store.clone(),
+            far.routes.get(),
+            far.station.clone(),
+            None,
+            Default::default(),
+        ));
+        let far = std::sync::Arc::new(far);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let answering = {
+            let far = far.clone();
+            tokio::spawn(async move {
+                let (s, peer) = listener.accept().await.unwrap();
+                crate::telnet::raw_session(s, peer, cx, far).await;
+            })
+        };
+        let near = forwarder("Q1ABC", &[("Q3DEF", &format!("tcp {addr}"))]);
+        let body: &'static [u8] = Box::leak(varied_text().into_boxed_slice());
+        post_tech(&near, body).await;
+        let p = near.routes.get().partner[0].clone();
+        let login =
+            ferrite_config::ForwardLogin { login: "Q1ABC".into(), password: Some("pw".into()) };
+        let stream = super::open(&addr.to_string(), None).await.unwrap();
+        let summary = super::call_raw(&near, &p, stream, &addr.to_string(), &login).await.unwrap();
+        assert_eq!(summary.sent, 1);
+        answering.await.unwrap();
+        let stored = first_in_tech(&far).await;
+        let text = String::from_utf8_lossy(&stored);
+        assert!(text.contains("V 000 ") && text.contains("V 059 "), "all of it: {text}");
+    }
+
     /// `b1_over_telnet`: B1 over telnet with 0xFF doubled, as to LinFBB's
     /// telnet port. The far end here is ferrite answering such a partner
     /// (as the session does when it logs in). The bulletin is long and

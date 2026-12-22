@@ -48,7 +48,11 @@ format = "text"       # text or json
 [telnet]
 # The mailbox over telnet. Leave empty for none.
 listen = ["0.0.0.0:2300"]
-# permit = [...]   # overrides [access] for this listener
+# The same mailbox over plain TCP, with no telnet: binary-clean, so a
+# forwarding partner calling over the internet (LinBPQ, FBB) can run B1. The
+# partner sends its login and password as lines. 8011 is LinBPQ's own FBB port.
+# listen_raw = ["0.0.0.0:8011"]
+# permit = [...]   # overrides [access] for these listeners
 
 [mailbox]
 # Unknown callsigns may log in as guests who can read but not send.
