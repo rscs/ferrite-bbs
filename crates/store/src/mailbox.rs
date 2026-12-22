@@ -51,7 +51,7 @@ pub struct User {
     pub home_bbs: Option<String>,
     pub email: Option<String>,
     pub password_hash: Option<String>,
-    /// Comma-separated: user, sysop, bbs, disabled, no-send, no-read.
+    /// Comma-separated: user, sysop, bbs, no-send, no-read, guest, disabled.
     pub roles: String,
     pub expert: bool,
     pub last_login_at: Option<i64>,

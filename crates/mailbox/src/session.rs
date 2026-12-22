@@ -224,10 +224,17 @@ async fn login<T: Terminal>(
             let l = login.clone();
             cx.store.read(move |s| s.user_by_login(&l)).await.map_err(gone)?.map_err(store_err)?
         };
-        if user.is_none() && cx.config.get().guest_login && name.parse::<Callsign>().is_ok() {
+        let guests = cx.config.get().guest_login && name.parse::<Callsign>().is_ok();
+        // A returning guest is let in as on the first visit, and greeted the
+        // same, so the two can't be told apart.
+        if let Some(u) = user.as_ref().filter(|u| guests && crate::auth::passwordless_guest(u)) {
+            touch(cx, u.id).await?;
+            t.write_text(GUEST_WELCOME).await?;
+            return Ok(Ok(u.clone()));
+        }
+        if user.is_none() && guests {
             if let Some(u) = find_or_guest(cx, &login, &name).await? {
-                t.write_text("Welcome! You're logged in as a guest: you can read but not send.\n")
-                    .await?;
+                t.write_text(GUEST_WELCOME).await?;
                 return Ok(Ok(u));
             }
         } else {
@@ -266,6 +273,8 @@ async fn login<T: Terminal>(
     Ok(Err(Ended::LoginFailed))
 }
 
+const GUEST_WELCOME: &str = "Welcome! You're logged in as a guest: you can read but not send.\n";
+
 /// An existing account, or a new guest account if guests are allowed.
 async fn find_or_guest(cx: &Context, login: &str, callsign: &str) -> io::Result<Option<User>> {
     let (login, callsign, guests) =
@@ -284,7 +293,7 @@ async fn find_or_guest(cx: &Context, login: &str, callsign: &str) -> io::Result<
                     callsign: Some(callsign.to_uppercase()),
                     ..Default::default()
                 })?;
-                tx.set_roles(id, "user,no-send")
+                tx.set_roles(id, "user,no-send,guest")
             })?;
             s.user_by_login(&login)
         })

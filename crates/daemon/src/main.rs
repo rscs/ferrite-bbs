@@ -148,7 +148,8 @@ enum UserCommand {
     Add {
         call: String,
         /// Comma-separated: user, sysop, bbs, no-send (can't send by any
-        /// interface), no-read (own mailbox only), disabled (can't log in).
+        /// interface), no-read (own mailbox only), guest (with no-send and no
+        /// password: logs in by callsign alone), disabled (can't log in).
         #[arg(long, default_value = "user")]
         roles: String,
     },

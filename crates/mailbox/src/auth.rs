@@ -63,7 +63,7 @@ pub async fn current(store: &StoreHandle, user: &User) -> Result<Option<User>, S
 }
 
 /// Every role an account can have, in the order they're stored.
-pub const ROLES: &[&str] = &["user", "sysop", "bbs", "no-send", "no-read", "disabled"];
+pub const ROLES: &[&str] = &["user", "sysop", "bbs", "no-send", "no-read", "guest", "disabled"];
 
 /// What each role means, everywhere (F126), for the account editors.
 pub const ROLE_MEANINGS: &[(&str, &str)] = &[
@@ -72,8 +72,22 @@ pub const ROLE_MEANINGS: &[(&str, &str)] = &[
     ("bbs", "may log in to forward mail"),
     ("no-send", "can't send: no BBS send commands, NNTP POST, SMTP submission, or chat messages"),
     ("no-read", "only its own mailbox, no public areas"),
+    (
+        "guest",
+        "made by a callsign's first login without an account; with no-send and no password,          logs in again by callsign alone",
+    ),
     ("disabled", "can't log in"),
 ];
+
+/// Whether `user` is a guest who logs in by callsign alone, without a
+/// password. Only a guest that can't send, has no password, and holds no
+/// role that anyone typing the call shouldn't get.
+pub fn passwordless_guest(user: &User) -> bool {
+    user.has_role("guest")
+        && user.has_role("no-send")
+        && user.password_hash.is_none()
+        && !["sysop", "bbs", "disabled"].iter().any(|r| user.has_role(r))
+}
 
 /// A set of roles as every interface takes it (the CLI, `SETROLE`, the web):
 /// names separated by commas or spaces, in any case; each must be one of
@@ -93,6 +107,12 @@ pub fn parse_roles(input: &str) -> Result<String, String> {
     }
     if wanted.is_empty() {
         return Err(format!("give at least one role: {}", ROLES.join(", ")));
+    }
+    // Anyone who types a guest's callsign is that guest.
+    if let Some(r) =
+        ["sysop", "bbs"].iter().find(|r| wanted.contains(r) && wanted.contains(&"guest"))
+    {
+        return Err(format!("guest can't go with {r}: anyone can log in as a guest"));
     }
     Ok(ROLES.iter().filter(|r| wanted.contains(r)).copied().collect::<Vec<_>>().join(","))
 }
@@ -173,10 +193,11 @@ mod tests {
             ("User, SYSOP", Ok("user,sysop")),
             ("sysop,user,user", Ok("user,sysop")),
             ("no-send  user", Ok("user,no-send")),
+            ("guest no-send user", Ok("user,no-send,guest")),
         ] {
             assert_eq!(parse_roles(input).as_deref(), want, "{input:?}");
         }
-        for bad in ["", "  ,", "user sysop bogus", "admin"] {
+        for bad in ["", "  ,", "user sysop bogus", "admin", "user guest sysop", "guest,bbs"] {
             assert!(parse_roles(bad).is_err(), "{bad:?}");
         }
     }

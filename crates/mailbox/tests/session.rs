@@ -208,6 +208,56 @@ async fn failed_logins_and_guests() {
     assert_eq!(ended, Ended::LoginFailed);
 }
 
+/// A guest comes back by callsign alone, greeted as on the first visit.
+/// Other accounts without a password are still refused, a guest given a
+/// password logs in with it, and with guests turned off nobody gets in as one.
+#[tokio::test]
+async fn a_guest_logs_in_again() {
+    let (cx, store) = context(vec![]);
+    let (_, first) = session(&cx, &["q5jkl", "B"]).await;
+    assert!(first.contains("logged in as a guest"), "{first}");
+    let roles = store.call(|s| s.user_by_login("Q5JKL")).await.unwrap().unwrap().unwrap().roles;
+    assert_eq!(roles, "user,no-send,guest");
+    let (ended, again) = session(&cx, &["q5jkl", "U", "B"]).await;
+    assert_eq!(ended, Ended::Bye, "{again}");
+    assert!(again.contains("logged in as a guest") && !again.contains("Password:"), "{again}");
+    assert!(again.contains("Online: Q5JKL"), "{again}");
+    // Still read-only.
+    let (_, out) = session(&cx, &["q5jkl", "SP q3def", "B"]).await;
+    assert!(out.contains("can't send"), "{out}");
+
+    // Not a guest: an account without a password is still refused.
+    store
+        .call(|s| s.transaction(|tx| tx.ensure_user("Q4GHI", Some("Q4GHI")).map(|_| ())))
+        .await
+        .unwrap()
+        .unwrap();
+    let (ended, _) = session(&cx, &["q4ghi", "", "q4ghi", "", "q4ghi", ""]).await;
+    assert_eq!(ended, Ended::LoginFailed);
+
+    // A guest given a password logs in with it, like anyone else.
+    store
+        .call(|s| {
+            let id = s.user_by_login("Q5JKL")?.unwrap().id;
+            let hash = ferrite_store::auth::hash_password("guest-pw").unwrap();
+            s.transaction(|tx| tx.set_password_hash(id, &hash))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let (ended, out) = session(&cx, &["q5jkl", "nope", "q5jkl", "guest-pw", "B"]).await;
+    assert_eq!(ended, Ended::Bye, "{out}");
+    assert!(out.contains("Login incorrect.") && !out.contains("logged in as a guest"), "{out}");
+
+    // Guests turned off: a returning guest is refused too.
+    let (cx, store) = context(vec![]);
+    session(&cx, &["q5jkl", "B"]).await;
+    cx.config.set(ferrite_config::Mailbox { guest_login: false, ..Default::default() });
+    let (ended, _) = session(&cx, &["q5jkl", "", "q5jkl", "", "q5jkl", ""]).await;
+    assert_eq!(ended, Ended::LoginFailed);
+    drop(store);
+}
+
 #[tokio::test]
 async fn sysop_hold_release_move() {
     let (cx, _) = context(vec![]);
