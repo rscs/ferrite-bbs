@@ -30,7 +30,12 @@ use crate::Store;
 /// Jobs queued or running at once, by default.
 pub const DEFAULT_CAPACITY: usize = 256;
 
-type Job = Box<dyn FnOnce(&mut Store) + Send>;
+/// A job runs on the store and returns how to hand its result over, if it
+/// has one. The worker does that only after it has finished the job's
+/// bookkeeping (no longer running, its place given back), so a caller that
+/// has its answer never sees the job still counted.
+type Job = Box<dyn FnOnce(&mut Store) -> Option<Reply> + Send>;
+type Reply = Box<dyn FnOnce() + Send>;
 
 enum Msg {
     /// A job, when it was queued, and its place (given back when it's done).
@@ -127,8 +132,14 @@ impl StoreHandle {
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut store)));
                     *worker.running_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     drop(place);
-                    if ran.is_err() {
-                        tracing::error!("store: a job panicked; its changes were rolled back");
+                    match ran {
+                        Ok(Some(reply)) => reply(),
+                        Ok(None) => {}
+                        // Its result sender went with the unwinding, so the
+                        // caller hears StoreGone.
+                        Err(_) => {
+                            tracing::error!("store: a job panicked; its changes were rolled back")
+                        }
                     }
                 }
             })
@@ -193,7 +204,10 @@ impl StoreHandle {
         let place = self.place().await?;
         let (done, result) = oneshot::channel();
         let job: Job = Box::new(move |store| {
-            let _ = done.send(f(store));
+            let r = f(store);
+            Some(Box::new(move || {
+                let _ = done.send(r);
+            }))
         });
         self.send(job, place)?;
         result.await.map_err(|_| StoreGone)
@@ -238,9 +252,12 @@ impl StoreHandle {
         let job: Job = Box::new(move |store| {
             if done.is_closed() {
                 stats.skipped.fetch_add(1, Ordering::SeqCst);
-                return;
+                return None;
             }
-            let _ = done.send(f(store));
+            let r = f(store);
+            Some(Box::new(move || {
+                let _ = done.send(r);
+            }))
         });
         self.send(job, place)?;
         result.await.map_err(|_| StoreGone)
