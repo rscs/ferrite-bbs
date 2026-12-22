@@ -66,9 +66,13 @@ guest_login = true
 # Mail in. Mail for this station is delivered locally (`tech%ww@host` posts a
 # bulletin to tech@ww); other domains are relayed only for the relay list.
 # listen = ["0.0.0.0:25", "0.0.0.0:2525"]
-# With [tls], these offer STARTTLS, and AUTH once TLS is up: logged-in BBS
-# users may relay from anywhere (e.g. a phone's mail app on port 587).
+# Logged-in BBS users may relay from anywhere (e.g. a phone's mail app on
+# port 587). Passwords follow one rule for SMTP, POP3, IMAP, and NNTP: with
+# [tls], only after STARTTLS (or on a listen_tls port) unless plaintext_auth
+# = true; without [tls], they're taken in the clear, there being nothing
+# better to offer.
 # listen_tls = ["0.0.0.0:465"]   # TLS from the first byte
+# plaintext_auth = false
 # relay = ["44.0.0.0/9", "44.128.0.0/10"]
 # max_size = 2097152
 # Mail out: routing rules that deliver to "!smtp" queue internet mail, sent by
@@ -77,10 +81,10 @@ guest_login = true
 # give_up_hours = 120
 
 [pop3]
-# POP3 for mail apps: the user's personal mailbox. Passwords need TLS: STLS
-# on `listen` (with [tls]) or `listen_tls` (995). Only loopback may log in
-# without it, unless plaintext_auth = true (a listener only a trusted network
-# such as 44Net can reach). One session per mailbox at a time.
+# POP3 for mail apps: the user's personal mailbox. With [tls], passwords wait
+# for STLS on `listen`, or use `listen_tls` (995), unless plaintext_auth =
+# true (a listener only a trusted network such as 44Net can reach, or a mail
+# client on this host). One session per mailbox at a time.
 # listen = ["0.0.0.0:1100"]
 # listen_tls = ["0.0.0.0:995"]
 # plaintext_auth = false
@@ -88,9 +92,11 @@ guest_login = true
 [imap]
 # IMAP for mail apps: INBOX is the user's mailbox, and the bulletin areas are
 # folders beside it. Read state is shared with the BBS. With [tls], `listen`
-# offers STARTTLS and logins wait for it; `listen_tls` is TLS from the start.
+# offers STARTTLS and logins wait for it (unless plaintext_auth = true);
+# `listen_tls` is TLS from the start.
 # listen = ["0.0.0.0:143"]
 # listen_tls = ["0.0.0.0:993"]
+# plaintext_auth = false
 
 [ssh]
 # The BBS over SSH. Log in with a BBS password, or an Ed25519 key added with
@@ -116,9 +122,11 @@ guest_login = true
 [nntp]
 # NNTP for newsreaders: the public areas as newsgroups. Log in with a BBS
 # account; posting files a bulletin (add a Distribution header, e.g. "ww", for
-# TECH@WW). With [tls], logins wait for STARTTLS on `listen`.
+# TECH@WW). With [tls], logins wait for STARTTLS on `listen` (unless
+# plaintext_auth = true).
 # listen = ["0.0.0.0:119"]
 # listen_tls = ["0.0.0.0:563"]
+# plaintext_auth = false
 
 [forward]
 # Call partners with queued mail this often. Partners are in routes.toml, with

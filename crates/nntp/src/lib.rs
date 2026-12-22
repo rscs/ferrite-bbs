@@ -37,6 +37,9 @@ pub struct Server {
     pub hostname: String,
     /// For STARTTLS. With TLS available, logins wait for it.
     pub tls: Option<Arc<ferrite_tls::Tls>>,
+    /// Take passwords without TLS even when TLS is offered (see
+    /// `ferrite_mailbox::auth::password_allowed`).
+    pub plaintext_auth: bool,
     /// The largest article POST takes.
     pub max_size: usize,
 }
@@ -213,8 +216,14 @@ fn clean(s: &str) -> String {
 }
 
 impl Session {
+    /// A password must wait for STARTTLS here (the one rule in
+    /// `ferrite_mailbox::auth::password_allowed`).
     fn tls_pending(&self) -> bool {
-        self.server.tls.is_some() && !self.secure
+        !ferrite_mailbox::auth::password_allowed(
+            self.secure,
+            self.server.tls.is_some(),
+            self.server.plaintext_auth,
+        )
     }
 
     async fn store<T: Send + 'static>(
@@ -287,9 +296,10 @@ impl Session {
                     caps.push("LIST ACTIVE NEWSGROUPS OVERVIEW.FMT HEADERS".into());
                 } else {
                     caps.push("READER".into());
-                    if self.tls_pending() {
+                    if self.server.tls.is_some() && !self.secure {
                         caps.push("STARTTLS".into());
-                    } else {
+                    }
+                    if !self.tls_pending() {
                         caps.push("AUTHINFO USER".into());
                     }
                 }

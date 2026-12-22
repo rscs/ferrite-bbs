@@ -17,7 +17,13 @@ struct Fixture {
     _dir: tempfile::TempDir,
 }
 
+/// The usual fixture: TLS offered, and passwords taken in the clear too
+/// (most tests here are about something else).
 fn fixture() -> Fixture {
+    fixture_with(true)
+}
+
+fn fixture_with(plaintext_auth: bool) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let c = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let (cert, key) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
@@ -46,7 +52,7 @@ fn fixture() -> Fixture {
         store: store.clone(),
         hostname: "q1abc.example.org".into(),
         tls: Some(tls.clone()),
-        plaintext_auth: false,
+        plaintext_auth,
         leases: Default::default(),
     });
     Fixture { server, tls, root: c.cert.der().clone(), store, db, _dir: dir }
@@ -103,8 +109,8 @@ async fn first<S: AsyncRead + AsyncWrite + Unpin>(io: &mut BufReader<S>, line: &
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn passwords_need_tls_except_from_loopback() {
-    let f = fixture();
+async fn passwords_need_tls_when_it_is_offered() {
+    let f = fixture_with(false);
 
     // From elsewhere, in the clear: refused before the password is sent.
     let mut io = plain(&f, REMOTE);
@@ -139,12 +145,35 @@ async fn passwords_need_tls_except_from_loopback() {
     assert!(first(&mut io, "PASS pop-pass").await.starts_with("+OK"));
     first(&mut io, "QUIT").await;
 
-    // Loopback may log in without TLS.
+    // Loopback is no exception: the same rule as every other service.
     let mut io = plain(&f, LOCAL);
+    first(&mut io, "").await;
+    assert!(first(&mut io, "USER q3def").await.starts_with("-ERR [AUTH]"));
+
+    // With plaintext_auth, anyone may log in in the clear.
+    let open = fixture_with(true);
+    for peer in [REMOTE, LOCAL] {
+        let mut io = plain(&open, peer);
+        first(&mut io, "").await;
+        assert!(first(&mut io, "USER q3def").await.starts_with("+OK"), "{peer}");
+        assert!(first(&mut io, "PASS pop-pass").await.starts_with("+OK"), "{peer}");
+        first(&mut io, "QUIT").await;
+    }
+
+    // With no TLS to offer, passwords are taken as they come.
+    let none = Arc::new(ferrite_pop3::Server {
+        store: f.store.clone(),
+        hostname: "q1abc.example.org".into(),
+        tls: None,
+        plaintext_auth: false,
+        leases: Default::default(),
+    });
+    let (client, server_side) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move { none.session(server_side, REMOTE.parse().unwrap()).await });
+    let mut io = BufReader::new(client);
     first(&mut io, "").await;
     assert!(first(&mut io, "USER q3def").await.starts_with("+OK"));
     assert!(first(&mut io, "PASS pop-pass").await.starts_with("+OK"));
-    first(&mut io, "QUIT").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -283,6 +312,7 @@ async fn imap_and_pop3_on_one_mailbox() {
     assert!(first(&mut pop, "PASS pop-pass").await.starts_with("+OK 3 messages"));
 
     let imap_server = Arc::new(ferrite_imap::Server {
+        plaintext_auth: false,
         store: f.store.clone(),
         hostname: "q1abc.example.org".into(),
         tls: None,

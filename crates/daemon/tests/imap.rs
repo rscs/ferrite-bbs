@@ -63,6 +63,7 @@ fn store() -> StoreHandle {
 
 async fn server(store: StoreHandle, tls: Option<Arc<ferrite_tls::Tls>>) -> SocketAddr {
     let server = Arc::new(ferrite_imap::Server {
+        plaintext_auth: false,
         store,
         hostname: "q1abc.example.org".into(),
         tls,

@@ -110,14 +110,14 @@ impl Server {
     }
 
     /// Whether a password may be sent on this connection.
-    fn may_authenticate(&self, peer: SocketAddr, secure: bool) -> bool {
-        secure || self.plaintext_auth || peer.ip().is_loopback()
+    fn may_authenticate(&self, secure: bool) -> bool {
+        ferrite_mailbox::auth::password_allowed(secure, self.tls.is_some(), self.plaintext_auth)
     }
 
     async fn serve(
         self: Arc<Self>,
         stream: BoxIo,
-        peer: SocketAddr,
+        _peer: SocketAddr,
         mut secure: bool,
     ) -> io::Result<()> {
         let mut io: Io = BufReader::new(stream);
@@ -165,7 +165,7 @@ impl Server {
                         secure = true;
                         user = None;
                     }
-                    "USER" | "PASS" if !self.may_authenticate(peer, secure) => {
+                    "USER" | "PASS" if !self.may_authenticate(secure) => {
                         send(io.get_mut(), "-ERR [AUTH] use STLS, or port 995, to log in").await?;
                     }
                     "USER" if !arg.is_empty() => {

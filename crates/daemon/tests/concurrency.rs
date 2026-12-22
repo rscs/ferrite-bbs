@@ -169,6 +169,7 @@ type Session = BufReader<DuplexStream>;
 
 async fn imap(store: StoreHandle, login: &str) -> Session {
     let server = Arc::new(ferrite_imap::Server {
+        plaintext_auth: false,
         store,
         hostname: "q1abc.example.org".into(),
         tls: None,

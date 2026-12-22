@@ -7,6 +7,15 @@ use std::time::Duration;
 
 use ferrite_store::{StoreGone, StoreHandle, User};
 
+/// Whether a service may take a password on this connection. The one rule
+/// for SMTP AUTH, POP3, IMAP, and NNTP: over TLS; or when the service has no
+/// TLS to offer (`[tls]` isn't configured, so there is nothing better); or
+/// with the service's `plaintext_auth = true`, for clients that can't do TLS
+/// on a trusted network. Otherwise the client must start TLS first.
+pub fn password_allowed(secure: bool, tls_offered: bool, plaintext_auth: bool) -> bool {
+    secure || !tls_offered || plaintext_auth
+}
+
 /// The account for `login` if `password` is right and the account isn't
 /// disabled. A failure waits a second, to slow guessing.
 pub async fn verify(store: &StoreHandle, login: &str, password: &str) -> Option<User> {
@@ -134,6 +143,26 @@ pub fn ssh_fingerprint(stored: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// Passwords in the clear: over TLS always; without it, only when there
+    /// is no TLS to offer or the service says `plaintext_auth`.
+    #[test]
+    fn passwords_without_tls() {
+        use super::password_allowed;
+        // (secure, tls offered, plaintext_auth) -> allowed
+        for (secure, offered, plain, want) in [
+            (true, true, false, true),
+            (false, false, false, true),
+            (false, true, false, false),
+            (false, true, true, true),
+        ] {
+            assert_eq!(
+                password_allowed(secure, offered, plain),
+                want,
+                "{secure} {offered} {plain}"
+            );
+        }
+    }
 
     #[test]
     fn roles_parse_the_same_everywhere() {

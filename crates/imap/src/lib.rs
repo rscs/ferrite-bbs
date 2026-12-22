@@ -52,6 +52,9 @@ pub struct Server {
     pub hostname: String,
     /// For STARTTLS. With TLS available, logins wait for it.
     pub tls: Option<Arc<ferrite_tls::Tls>>,
+    /// Take passwords without TLS even when TLS is offered (see
+    /// `ferrite_mailbox::auth::password_allowed`).
+    pub plaintext_auth: bool,
     /// How often a selected folder is checked for changes during IDLE.
     pub poll: Duration,
 }
@@ -232,16 +235,25 @@ async fn read_command(io: &mut Io, max: usize) -> io::Result<Option<Vec<u8>>> {
 }
 
 impl Session {
+    /// A password must wait for STARTTLS here (the one rule in
+    /// `ferrite_mailbox::auth::password_allowed`).
     fn tls_pending(&self) -> bool {
-        self.server.tls.is_some() && !self.secure
+        !ferrite_mailbox::auth::password_allowed(
+            self.secure,
+            self.server.tls.is_some(),
+            self.server.plaintext_auth,
+        )
     }
 
     fn capabilities(&self) -> String {
         let mut c =
             String::from("IMAP4rev1 LITERAL+ SASL-IR ID IDLE NAMESPACE UNSELECT MOVE SPECIAL-USE");
         if self.user.is_none() {
+            if self.server.tls.is_some() && !self.secure {
+                c.push_str(" STARTTLS");
+            }
             if self.tls_pending() {
-                c.push_str(" STARTTLS LOGINDISABLED");
+                c.push_str(" LOGINDISABLED");
             } else {
                 c.push_str(" AUTH=PLAIN");
             }

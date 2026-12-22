@@ -41,6 +41,7 @@ fn mailbox(call: &str, host: &str, routes: &str) -> (Arc<Context>, StoreHandle) 
 
 async fn smtp_server(cx: Arc<Context>, host: &str, relay: &[&str]) -> SocketAddr {
     let server = Arc::new(ferrite_smtp::Server {
+        plaintext_auth: false,
         mailbox: cx,
         hostname: host.into(),
         relay: relay.iter().map(|r| r.parse().unwrap()).collect(),

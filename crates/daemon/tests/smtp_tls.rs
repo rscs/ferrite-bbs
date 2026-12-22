@@ -47,6 +47,7 @@ async fn fixture() -> Fixture {
         Default::default(),
     ));
     let server = Arc::new(ferrite_smtp::Server {
+        plaintext_auth: false,
         mailbox: cx,
         hostname: "q1abc.example.org".into(),
         relay: vec![], // nobody may relay without logging in
@@ -174,4 +175,58 @@ async fn implicit_tls_and_auth_login() {
     );
     assert!(cmd(&mut io, &ferrite_core::base64::encode(b"q3def")).await[0].starts_with("334"));
     assert!(cmd(&mut io, &ferrite_core::base64::encode(b"mail-pass")).await[0].starts_with("235"));
+}
+
+/// The one rule for passwords without TLS: with no [tls], AUTH is offered and
+/// taken in the clear; with [tls], only after STARTTLS (538 before), unless
+/// `plaintext_auth` is set.
+#[tokio::test(flavor = "multi_thread")]
+async fn auth_in_the_clear_follows_the_one_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let (cert, key) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
+    std::fs::write(&cert, c.cert.pem()).unwrap();
+    std::fs::write(&key, c.signing_key.serialize_pem()).unwrap();
+    let tls = ferrite_tls::Tls::load(&cert, &key).unwrap();
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .transaction(|tx| {
+            let id = tx.upsert_user(&UserRecord { login: "Q3DEF".into(), ..Default::default() })?;
+            tx.set_password_hash(id, &ferrite_store::auth::hash_password("mail-pass").unwrap())
+        })
+        .unwrap();
+    let cx = Arc::new(Context::new(
+        StoreHandle::spawn(store),
+        Arc::new(Routes::default()),
+        Station { callsign: "Q1ABC".parse().unwrap(), hosts: vec!["q1abc.example.org".into()] },
+        None,
+        Default::default(),
+    ));
+    let plain_auth = ferrite_core::base64::encode(b"\0q3def\0mail-pass");
+    for (tls, plaintext_auth, taken) in
+        [(None, false, true), (Some(tls.clone()), false, false), (Some(tls), true, true)]
+    {
+        let case = format!("tls {}, plaintext_auth {plaintext_auth}", tls.is_some());
+        let server = Arc::new(ferrite_smtp::Server {
+            plaintext_auth,
+            mailbox: cx.clone(),
+            hostname: "q1abc.example.org".into(),
+            relay: vec![],
+            max_size: 100_000,
+            tls,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (sock, peer) = listener.accept().await.unwrap();
+            let _ = server.session(sock, peer).await;
+        });
+        let mut io = BufReader::new(TcpStream::connect(addr).await.unwrap());
+        cmd(&mut io, "").await;
+        let ehlo = cmd(&mut io, "EHLO client.example.org").await;
+        assert_eq!(ehlo.iter().any(|l| l.contains("AUTH PLAIN")), taken, "{case}: {ehlo:?}");
+        let reply = cmd(&mut io, &format!("AUTH PLAIN {plain_auth}")).await;
+        let want = if taken { "235" } else { "538" };
+        assert!(reply[0].starts_with(want), "{case}: {reply:?}");
+    }
 }

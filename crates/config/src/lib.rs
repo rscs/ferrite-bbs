@@ -172,6 +172,11 @@ pub struct Listener {
     pub listen_tls: Vec<std::net::SocketAddr>,
     #[serde(default)]
     pub permit: Option<Vec<Cidr>>,
+    /// IMAP and NNTP: accept passwords without TLS even when [tls] is set
+    /// (without [tls] they're accepted anyway). For clients that can't do
+    /// TLS, on a trusted network.
+    #[serde(default)]
+    pub plaintext_auth: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -517,6 +522,10 @@ pub struct Smtp {
     /// How long to keep retrying a message before returning it, in hours.
     #[serde(default = "default_give_up_hours")]
     pub give_up_hours: u64,
+    /// Accept AUTH without TLS even when [tls] is set (without [tls] it's
+    /// accepted anyway). For clients that can't do TLS, on a trusted network.
+    #[serde(default)]
+    pub plaintext_auth: bool,
 }
 
 impl Default for Smtp {
@@ -529,6 +538,7 @@ impl Default for Smtp {
             max_size: default_max_size(),
             smarthost: None,
             give_up_hours: default_give_up_hours(),
+            plaintext_auth: false,
         }
     }
 }
@@ -557,8 +567,10 @@ pub struct Pop3 {
     /// Implicit-TLS addresses (port 995); needs [tls].
     #[serde(default)]
     pub listen_tls: Vec<std::net::SocketAddr>,
-    /// Accept passwords without TLS from any address, not just loopback. For a
-    /// listener reachable only over a trusted network (e.g. 44Net).
+    /// Accept passwords without TLS even when [tls] is set (without [tls]
+    /// they're accepted anyway). Local clients on the same host need this
+    /// too. For clients that can't
+    /// do TLS, on a trusted network (e.g. 44Net).
     #[serde(default)]
     pub plaintext_auth: bool,
     /// Overrides `[access] permit` for this listener.

@@ -318,6 +318,7 @@ pub async fn run_until(
     }
 
     let smtp = Arc::new(ferrite_smtp::Server {
+        plaintext_auth: config.smtp.plaintext_auth,
         mailbox: mailbox.clone(),
         hostname: hostname.clone(),
         relay: config.smtp.relay.clone(),
@@ -462,6 +463,7 @@ pub async fn run_until(
     }
 
     let imap = Arc::new(ferrite_imap::Server {
+        plaintext_auth: config.imap.plaintext_auth,
         store: mailbox.store.clone(),
         hostname: hostname.clone(),
         tls: tls.clone(),
@@ -511,6 +513,7 @@ pub async fn run_until(
     }
 
     let nntp = Arc::new(ferrite_nntp::Server {
+        plaintext_auth: config.nntp.plaintext_auth,
         mailbox: mailbox.clone(),
         hostname: hostname.clone(),
         tls: tls.clone(),

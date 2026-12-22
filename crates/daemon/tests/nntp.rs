@@ -55,6 +55,7 @@ async fn server() -> (SocketAddr, StoreHandle) {
         Default::default(),
     ));
     let server = Arc::new(ferrite_nntp::Server {
+        plaintext_auth: false,
         mailbox: cx,
         hostname: "q1abc.example.org".into(),
         tls: None,

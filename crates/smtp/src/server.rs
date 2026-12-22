@@ -30,6 +30,9 @@ pub struct Server {
     /// TLS, for STARTTLS here and the implicit-TLS listeners. With it,
     /// authenticated users may send to any domain.
     pub tls: Option<std::sync::Arc<ferrite_tls::Tls>>,
+    /// Take AUTH without TLS even when TLS is offered (see
+    /// `ferrite_mailbox::auth::password_allowed`).
+    pub plaintext_auth: bool,
 }
 
 const MAX_LINE: usize = 1000;
@@ -185,7 +188,7 @@ impl Server {
                     if self.tls.is_some() && !secure {
                         lines.push("250-STARTTLS".into());
                     }
-                    if secure && authed.is_none() {
+                    if authed.is_none() && self.password_allowed(secure) {
                         lines.push("250-AUTH PLAIN LOGIN".into());
                     }
                     lines.push("250 HELP".into());
@@ -216,7 +219,7 @@ impl Server {
                     (helo, esmtp, sender, rcpts, authed) = (None, false, None, Vec::new(), None);
                 }
                 "AUTH" => {
-                    if !secure {
+                    if !self.password_allowed(secure) {
                         reply(w, "538 5.7.11 encryption required for authentication".into())
                             .await?;
                         continue;
@@ -374,6 +377,10 @@ impl Server {
                 _ => reply(w, "500 5.5.2 command not recognized".into()).await?,
             }
         }
+    }
+
+    fn password_allowed(&self, secure: bool) -> bool {
+        ferrite_mailbox::auth::password_allowed(secure, self.tls.is_some(), self.plaintext_auth)
     }
 
     /// Runs an AUTH exchange (PLAIN or LOGIN) and returns the login on success.

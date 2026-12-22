@@ -95,7 +95,7 @@ async fn station(name: &str) -> Station {
          [telnet]\nlisten = ['{telnet}']\n\
          [imap]\nlisten_tls = ['{imaps}']\n\
          [nntp]\nlisten_tls = ['{nntps}']\n\
-         [pop3]\nlisten = ['{pop3}']\n\
+         [pop3]\nlisten = ['{pop3}']\nplaintext_auth = true\n\
          [smtp]\nlisten = ['{smtp}']\nlisten_tls = ['{smtps}']\n",
         d = dir.path().display().to_string().replace('\\', "/"),
         ep = ep.display(),
