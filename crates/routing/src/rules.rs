@@ -162,7 +162,9 @@ pub struct Partner {
     /// Hours when forwarding runs, `HH-HH` (inclusive), in UTC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hours: Option<String>,
-    /// How to connect, for example `netrom Q2XYZ-7` or `tcp host:port`.
+    /// How to connect: `netrom Q2XYZ-7`, `telnet host:port`, or `tcp host:port`
+    /// (a plain TCP connection, binary-clean, so B1 can run over it: LinBPQ's
+    /// FBB port, FBB stations).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connect: Option<String>,
     /// Areas whose messages are forwarded to this partner.
@@ -179,6 +181,10 @@ pub struct Partner {
     /// the trail shows this station once, as it did under JNOS alone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub relay: bool,
+    /// Lines sent after logging in, before forwarding: e.g. `["BBS"]` to
+    /// reach the mailbox of a LinBPQ node from its FBB port.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after_login: Vec<String>,
 }
 
 /// What happens when no rule in a section matches.

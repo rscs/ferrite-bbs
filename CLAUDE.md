@@ -15,7 +15,7 @@ Cargo workspace; crates live in `crates/`:
 | `store` | `ferrite-store` | SQLite schema and migrations. Messages are stored byte for byte; per-area UIDs, holds, and kills; read marks; BID history; White Pages. Synchronous API, and an async handle with bounded admission (`read` jobs are skipped once abandoned; `call` jobs always finish). |
 | `routing` | `ferrite-routing` | Routing engine (classify, then per-class rule sections; aliases; partner queues; forward sets; trace), `routes.toml` schema, JNOS `rewrite`/`alias`/`forward.bbs` translator. |
 | `mailbox` | `ferrite-mailbox` | BBS session (login, MBL/JNOS-style commands, sysop commands, gateways, `CONV` chat) over a transport-neutral `Terminal`; over radio, sysop commands wait for `SYSOP` and a one-time code (`totp.rs`, RFC 6238); `deliver::post`, the one path for posting (route, file, forward queue, BID). |
-| `telnet` | `ferrite-telnet` | RFC 854 transport implementing `Terminal`: line mode, and once a person (not a forwarding partner) has logged in, character mode with server echo and line editing, if the client agrees. |
+| `telnet` | `ferrite-telnet` | RFC 854 transport implementing `Terminal` (and `RawTerminal`, plain TCP, binary-clean, for B1 over the internet): line mode, and once a person (not a forwarding partner) has logged in, character mode with server echo and line editing, if the client agrees. |
 | `ssh` | `ferrite-ssh` | SSH server (russh with ring): the mailbox by BBS password or Ed25519 key (`user key add`), pty line editing; host key made on first start. |
 | `smtp` | `ferrite-smtp` | SMTP server (local delivery, `%` source routes, relay list, per-RCPT routing) and the client that drains the `SMTP` forward queue (MX via hickory-resolver, or a smarthost). A message's recipients are stored all or nothing (`deliver::post_all`). |
 | `imap` | `ferrite-imap` | IMAP4rev1: INBOX is the personal mailbox, areas are folders; `\Seen` is BBS read state, EXPUNGE kills; Sent (a view of what you sent, plus uploads that aren't copies), Drafts (stored), Trash (moving there kills; no COPY or APPEND); MOVE, sysop refiling in one transaction; IDLE, STARTTLS. |
@@ -29,7 +29,7 @@ Cargo workspace; crates live in `crates/`:
 | `ax25` | `ferrite-ax25` | AX.25 frames (address, control, PID, FCS) and the sans-IO connected-mode link (window, T1/N2, REJ, RNR). |
 | `axip` | `ferrite-axip` | AXIP (raw IP protocol 93) and AXUDP transports, plus the `axip-bridge` binary. Ports on one local address share a socket; the node hands each frame to its sender's port. |
 | `netrom` | `ferrite-netrom` | Sans-IO NET/ROM: NODES encode/decode, node table (quality, min quality, obsolescence, split horizon), L4 circuits. |
-| `fwd` | `ferrite-fwd` | BBS forwarding over any `Terminal`: SID, MBL/RLI ASCII and FBB B1 compressed (`fbb.rs`, on binary-clean NET/ROM circuits only) both directions, R: lines, BID/loop/age checks. |
+| `fwd` | `ferrite-fwd` | BBS forwarding over any `Terminal`: SID, MBL/RLI ASCII and FBB B1 compressed (`fbb.rs`, on binary-clean connections only: NET/ROM circuits and plain TCP, `connect = "tcp host:port"`) both directions, R: lines, BID/loop/age checks. |
 | `import` | `ferrite-import` | JNOS importer (areas, history, users.dat, WP) with a byte-for-byte check of every area file. |
 | `daemon` | `ferrite-daemon` | Binary `ferrite-bbs`: `run`, `check-config` (and `--database`), `status`, `ready`, `import-jnos`, `translate-jnos`, `convert-jnos-config`, `route simulate`, `user` (and `user key`, `user totp`), `forward kick`, `forward requeue` (by delivery: `--to`, `--all`), `forward unresolved`, `storage` (visible vs retained; purge), `nodes broadcast`, `reload` (also SIGHUP; `reload.rs` says what's live); the forwarding scheduler (each partner's call its own task, at most `[forward] max_sessions` at once, within `max_session_minutes`; none while a partner is in session either way); the telnet listener; logging; admin socket or pipe; listener registry. |
 
@@ -121,7 +121,7 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
   also a daily bulletin expiry. Tested between two daemons, and checked
   against stock JNOS 2.0r-rc over telnet, each calling the other.
 - **FBB B1: done, on NET/ROM.** The SID offers `B1F` only where the terminal
-  is binary-clean (`Terminal::binary`: NET/ROM circuits, not telnet). Written
+  is binary-clean (`Terminal::binary`: NET/ROM circuits and plain TCP, not telnet). Written
   from the F6FBB documentation and a capture of the live JNOS link:
   `fwd/tests/private_b1.rs` replays the partner's sessions and ferrite answers
   line for line as JNOS did; the LZHUF decoder handles every captured message.

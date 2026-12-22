@@ -79,6 +79,16 @@ queues = ["q2xyz"]
 # connect = "telnet 192.0.2.130:23" and relay = true (see docs/cutover.md).
 # relay = true
 
+# A partner over the internet by plain TCP (binary-clean, so B1 runs), such as
+# LinBPQ's FBB port. The login is in the secrets file; it goes out at once, as
+# nothing prompts, then any after_login lines ("BBS" reaches a LinBPQ node's
+# mailbox, unless its USER= line names the BBS application already).
+# [[partner]]
+# call = "Q3DEF"
+# connect = "tcp bbs.example.org:8011"
+# after_login = ["BBS"]
+# areas = ["tech"]
+
 [default]
 # Unmatched bulletins are filed by category (tech@ww -> tech).
 flood = { deliver = ["$category"] }

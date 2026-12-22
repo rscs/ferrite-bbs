@@ -44,6 +44,9 @@ const OPT_NAWS: u8 = 31;
 
 pub use ferrite_mailbox::terminal::MAX_LINE;
 
+pub mod raw;
+pub use raw::RawTerminal;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Data,

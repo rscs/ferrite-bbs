@@ -305,12 +305,13 @@ async fn call_partner(
         let mut t = node.connect(user, dest).await?;
         return fwd.call(&mut t, &p.call.to_uppercase()).await;
     }
-    let addr = telnet_target(p).ok_or_else(|| std::io::Error::other("no usable connect string"))?;
+    let (raw, addr) =
+        ip_target(p).ok_or_else(|| std::io::Error::other("no usable connect string"))?;
     let login = logins
         .get(&p.call.to_uppercase())
         .or_else(|| logins.get(&p.call))
         .ok_or_else(|| std::io::Error::other("no login for this partner in the secrets file"))?;
-    call(fwd, p, &addr, login).await
+    if raw { call_raw(fwd, p, &addr, login).await } else { call(fwd, p, &addr, login).await }
 }
 
 /// Why not to call now, if so.
@@ -338,25 +339,29 @@ fn netrom_target(p: &Partner) -> Option<ferrite_ax25::Address> {
     kind.eq_ignore_ascii_case("netrom").then(|| ferrite_ax25::Address::parse(rest.trim())).flatten()
 }
 
-/// `telnet host:port` or `tcp host:port`, or JNOS's `telnet host port`; the
-/// port is 23 if none is given. Other kinds (`netrom ...`) aren't served here,
-/// and neither is anything after the port (F116: `host port` used to become
-/// one host name).
-fn telnet_target(p: &Partner) -> Option<String> {
+/// `telnet host:port` (or JNOS's `telnet host port`), or `tcp host:port`, a
+/// plain TCP connection: whether it's plain, and the address. The port is 23
+/// if none is given. Other kinds (`netrom ...`) aren't served here, and
+/// neither is anything after the port (F116: `host port` used to become one
+/// host name).
+fn ip_target(p: &Partner) -> Option<(bool, String)> {
     let c = p.connect.as_deref()?.trim();
     let (kind, rest) = c.split_once(char::is_whitespace)?;
-    if !matches!(kind.to_ascii_lowercase().as_str(), "telnet" | "tcp") {
-        return None;
-    }
+    let raw = match kind.to_ascii_lowercase().as_str() {
+        "telnet" => false,
+        "tcp" => true,
+        _ => return None,
+    };
     let words: Vec<&str> = rest.split_whitespace().collect();
-    match words[..] {
-        [host] if host.contains(':') => Some(host.to_string()),
-        [host] => Some(format!("{host}:23")),
+    let addr = match words[..] {
+        [host] if host.contains(':') => host.to_string(),
+        [host] => format!("{host}:23"),
         [host, port] if !host.contains(':') && port.parse::<u16>().is_ok() => {
-            Some(format!("{host}:{port}"))
+            format!("{host}:{port}")
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some((raw, addr))
 }
 
 /// How the scheduler reaches `p`, for `check-config`: `Ok` with a
@@ -373,9 +378,10 @@ pub fn describe_connect(p: &Partner, login: bool, node: bool) -> Result<String, 
             Err(format!("connect = {c:?} needs [netrom], which isn't configured"))
         };
     }
-    if let Some(addr) = telnet_target(p) {
+    if let Some((raw, addr)) = ip_target(p) {
+        let how = if raw { "plain TCP (B1 possible)" } else { "telnet" };
         return if login {
-            Ok(format!("telnet to {addr}"))
+            Ok(format!("{how} to {addr}"))
         } else {
             Err(format!(
                 "connect = {c:?}, but the secrets file has no [forward.{}] login",
@@ -383,7 +389,9 @@ pub fn describe_connect(p: &Partner, login: bool, node: bool) -> Result<String, 
             ))
         };
     }
-    Err(format!("connect = {c:?} isn't understood: use \"telnet host:port\" or \"netrom CALL-n\""))
+    Err(format!(
+        "connect = {c:?} isn't understood: use \"telnet host:port\", \"tcp host:port\" or \"netrom CALL-n\""
+    ))
 }
 
 async fn call(
@@ -399,6 +407,45 @@ async fn call(
     let _ = stream.set_nodelay(true);
     let mut t = TelnetTerminal::new(stream, format!("forward {addr}"));
     log_in(&mut t, login).await?;
+    fwd.call(&mut t, &p.call.to_uppercase()).await
+}
+
+/// Calls `p` over a plain TCP connection: binary-clean, so B1 can run if the
+/// partner offers it. Nothing prompts there (LinBPQ's FBB port says nothing
+/// until it has a login), so the login and password go as lines at once,
+/// then the partner's `after_login` lines (`BBS` for a LinBPQ node).
+async fn call_raw(
+    fwd: &Forwarder,
+    p: &Partner,
+    addr: &str,
+    login: &ForwardLogin,
+) -> std::io::Result<ferrite_fwd::Summary> {
+    let stream =
+        tokio::time::timeout(Duration::from_secs(60), TcpStream::connect(addr)).await.map_err(
+            |_| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out"),
+        )??;
+    let _ = stream.set_nodelay(true);
+    let mut t = ferrite_telnet::RawTerminal::new(stream, format!("forward tcp {addr}"));
+    t.write_text(&format!(
+        "{}
+",
+        login.login
+    ))
+    .await?;
+    if let Some(pw) = &login.password {
+        t.write_text(&format!(
+            "{pw}
+"
+        ))
+        .await?;
+    }
+    for line in &p.after_login {
+        t.write_text(&format!(
+            "{line}
+"
+        ))
+        .await?;
+    }
     fwd.call(&mut t, &p.call.to_uppercase()).await
 }
 
@@ -677,6 +724,78 @@ mod tests {
         assert_eq!(two.result("Q2XYZ"), None, "the silent one still has the slot");
         two.stop.send(true).unwrap();
         two.running.await.unwrap();
+    }
+
+    /// `tcp host:port`: a plain TCP connection, as to LinBPQ's FBB port. The
+    /// login, password and `after_login` lines go out at once (nothing
+    /// prompts), our SID offers B1 because the connection is binary-clean,
+    /// and a bulletin goes over B1 and arrives intact.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn b1_over_plain_tcp() {
+        use ferrite_mailbox::Terminal;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let far = std::sync::Arc::new(forwarder("Q3DEF", &[("Q1ABC", "telnet 192.0.2.1:23")]));
+        let far2 = far.clone();
+        let partner = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let mut t = ferrite_telnet::RawTerminal::new(s, "far");
+            let mut first = Vec::new();
+            for _ in 0..3 {
+                first.push(t.read_line().await.unwrap().unwrap());
+            }
+            t.write_text(&format!("{}\n>\n", ferrite_fwd::sid::ours_for(true))).await.unwrap();
+            let their_sid = t.read_line().await.unwrap().unwrap();
+            let sid = super::Sid::parse(&their_sid).unwrap();
+            let summary = far2.answer(&mut t, "Q1ABC", &sid).await.unwrap();
+            (first, their_sid, summary)
+        });
+        let near = forwarder("Q1ABC", &[("Q3DEF", &format!("tcp {addr}"))]);
+        let (routes, station) = (near.routes.get(), near.station.clone());
+        near.store
+            .call(move |s| {
+                ferrite_mailbox::post(
+                    s,
+                    &routes,
+                    &station,
+                    &ferrite_mailbox::Post {
+                        kind: ferrite_core::MessageType::Bulletin,
+                        to: "tech@ww",
+                        from: "q1abc@q1abc.#nyc.ny.usa.noam",
+                        subject: "Over plain TCP",
+                        body: b"Sent by B1 over a plain TCP connection.\r\n",
+                        bid: None,
+                        origin: "test",
+                        received_from: None,
+                        raw: None,
+                        received: None,
+                        force_hold: None,
+                        date_sent: None,
+                    },
+                )
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let mut p = near.routes.get().partner[0].clone();
+        p.after_login = vec!["BBS".into()];
+        let login =
+            ferrite_config::ForwardLogin { login: "Q1ABC".into(), password: Some("pw".into()) };
+        let summary = super::call_raw(&near, &p, &addr.to_string(), &login).await.unwrap();
+        let (first, their_sid, far_summary) = partner.await.unwrap();
+        assert_eq!(first, ["Q1ABC", "pw", "BBS"], "login, password, after_login");
+        assert!(super::Sid::parse(&their_sid).unwrap().b1(), "B1 offered: {their_sid}");
+        assert_eq!((summary.sent, far_summary.received), (1, 1));
+        let body = far
+            .store
+            .call(|s| {
+                let a = s.area_id("tech")?.expect("filed in tech");
+                Ok::<_, ferrite_store::StoreError>(s.read_message(a, 1, 0)?.unwrap().1.raw)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("Sent by B1 over a plain TCP connection."));
     }
 
     /// The login JNOS 2.0r-rc asks for over telnet, byte for byte as seen:
