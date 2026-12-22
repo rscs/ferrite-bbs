@@ -41,6 +41,25 @@ pub enum StoreError {
     NotOurs(String),
 }
 
+/// How search text is folded, on both sides of a comparison: Unicode lower
+/// case, so `ÉCHO`, `écho`, and `Écho` are one word (F96).
+pub fn fold(s: &str) -> String {
+    s.to_lowercase()
+}
+
+/// Gives a connection the functions the store's SQL uses: `ferrite_fold`,
+/// [`fold`] for stored text.
+fn add_functions(conn: &Connection) -> Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    conn.create_scalar_function(
+        "ferrite_fold",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|s| fold(&s))),
+    )?;
+    Ok(())
+}
+
 /// The schema migrations, in order: for tests that build an older station.
 #[doc(hidden)]
 pub fn schema_migrations() -> &'static [&'static str] {
@@ -232,6 +251,7 @@ impl Store {
                 path.display()
             )));
         }
+        add_functions(&conn)?;
         Ok(Self { conn })
     }
 
@@ -241,6 +261,7 @@ impl Store {
     }
 
     fn init(mut conn: Connection) -> Result<Self> {
+        add_functions(&conn)?;
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         migrate(&mut conn)?;

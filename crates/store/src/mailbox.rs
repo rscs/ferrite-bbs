@@ -321,11 +321,14 @@ pub struct AreaPage {
 }
 
 /// `WHERE` terms for a listing: live, visible (`?3`: held too), and matching
-/// `?4` (a lower-case substring of subject, sender, or recipient) if set.
+/// `?4` (a substring of subject, sender, or recipient, already folded with
+/// [`crate::fold`]) if set. Stored values are folded the same way, by the
+/// `ferrite_fold` function every connection has: SQLite's own `lower` folds
+/// only ASCII, so `ÉCHO` never matched itself (F96).
 const VISIBLE_MATCHING: &str = "ma.killed_at IS NULL AND (?3 OR ma.hold_reason IS NULL)
-    AND (?4 IS NULL OR instr(lower(COALESCE(m.subject, '')), ?4) > 0
-         OR instr(lower(COALESCE(m.from_addr, '')), ?4) > 0
-         OR instr(lower(COALESCE(m.to_addr, '')), ?4) > 0)";
+    AND (?4 IS NULL OR instr(ferrite_fold(COALESCE(m.subject, '')), ?4) > 0
+         OR instr(ferrite_fold(COALESCE(m.from_addr, '')), ?4) > 0
+         OR instr(ferrite_fold(COALESCE(m.to_addr, '')), ?4) > 0)";
 
 impl Store {
     /// A window of an area's listing for `user_id`, newest first, done in
@@ -340,7 +343,7 @@ impl Store {
         offset: i64,
         limit: i64,
     ) -> Result<AreaPage> {
-        let filter = filter.map(str::to_lowercase);
+        let filter = filter.map(crate::fold);
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {LIST_COLUMNS}, {IS_READ}
              FROM message_areas ma JOIN messages m ON m.id = ma.message_id
@@ -377,7 +380,7 @@ impl Store {
             return Ok((Vec::new(), 0));
         }
         let ids = areas.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(",");
-        let filter = Some(filter.to_lowercase());
+        let filter = Some(crate::fold(filter));
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {LIST_COLUMNS}, {IS_READ}, ma.area_id
              FROM message_areas ma JOIN messages m ON m.id = ma.message_id

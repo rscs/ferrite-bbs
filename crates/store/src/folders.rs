@@ -31,12 +31,13 @@ impl Store {
              WHERE m.origin IN (?2, ?3, ?4, ?5, ?6)
                AND NOT EXISTS (SELECT 1 FROM sent_hidden h
                                WHERE h.user_id = ?1 AND h.message_id = m.id)
-             -- Copies of one send (an SMTP message's recipients) share their
-             -- Message-ID and size; only messages without an ID are compared
-             -- byte for byte.
-             GROUP BY CASE WHEN COALESCE(m.msgid, '') <> ''
-                           THEN m.msgid || ' ' || length(m.raw)
-                           ELSE m.raw END
+             -- One send is one entry: copies of it (an SMTP message's
+             -- recipients) are stored with the same bytes, and only the same
+             -- bytes make the same send. The Message-ID and size come first
+             -- in the key so the bytes are compared only on a tie; a reused
+             -- ID on different bytes is a different send (F139). hide_sent
+             -- uses the same rule.
+             GROUP BY COALESCE(m.msgid, ''), length(m.raw), m.raw
              ORDER BY 1",
         )?;
         let rows = stmt.query_map(params![user_id, a, b, c, d, e], |r| {
@@ -145,11 +146,17 @@ impl Store {
 
 impl Tx<'_> {
     /// Removes a message from the user's Sent view, with any other stored
-    /// copies of the same send.
+    /// copies of the same send: by the rule `sent_by` groups with, the same
+    /// bytes from the same sender (F139). Another user's identical message
+    /// is theirs, and stays in their Sent.
     pub fn hide_sent(&self, user_id: i64, message_id: i64) -> Result<()> {
         self.tx.execute(
             "INSERT OR IGNORE INTO sent_hidden (user_id, message_id)
-             SELECT ?1, other.id FROM messages m JOIN messages other ON other.raw = m.raw
+             SELECT ?1, other.id FROM messages m JOIN messages other
+                 ON other.origin = m.origin
+                AND COALESCE(other.msgid, '') = COALESCE(m.msgid, '')
+                AND length(other.raw) = length(m.raw)
+                AND other.raw = m.raw
              WHERE m.id = ?2",
             params![user_id, message_id],
         )?;
