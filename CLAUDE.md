@@ -144,7 +144,8 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
   is tested on Linux in `unshare -rn`. Checked against stock JNOS 2.0r-rc
   (the station's own binary) in an isolated pair on one WSL host, each in a
   network namespace with no route out: raw AXIP, NODES, NET/ROM circuits, and
-  B1 forwarding both ways. The harness is private, outside the repo.
+  B1 forwarding both ways. LinBPQ 6.0.26.1 joined as a third station: B1
+  both ways with it too. The harness is private, outside the repo.
   **Unverified on the air.**
 - **Since M9:**
   - `convert-jnos-config` (autoexec.nos to ferrite.toml)

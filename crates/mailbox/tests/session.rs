@@ -354,6 +354,35 @@ async fn sysop_lists_and_reads_the_forward_queue() {
     assert!(out.contains("Unknown command LF") && out.contains("Unknown command RF"), "{out}");
 }
 
+/// A forwarding partner (the `bbs` role) gets the SID and a bare prompt,
+/// as JNOS gives one: no greeting, area, or command menu. A person still
+/// gets them.
+#[tokio::test]
+async fn a_partner_gets_only_the_sid_and_a_prompt() {
+    let (cx, store) = context(vec![]);
+    store
+        .call(|s| {
+            s.transaction(|tx| {
+                let id = tx.upsert_user(&UserRecord {
+                    login: "Q2XYZ".into(),
+                    callsign: Some("Q2XYZ".into()),
+                    ..Default::default()
+                })?;
+                tx.set_roles(id, "user,bbs")
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let (ended, out) = session_as(&cx, radio("Q2XYZ"), &["[JNOS-2.0-B1FHIM$]"]).await;
+    assert!(matches!(ended, Ended::Forwarding { .. }), "{ended:?}");
+    let after_sid = out.split_once("$]\n").map(|(_, rest)| rest).unwrap_or(&out);
+    assert_eq!(after_sid, ">\n", "the whole session after the SID:\n{out}");
+    let (_, out) = session_as(&cx, radio("Q3DEF"), &["B"]).await;
+    // (Test users are in expert mode: the prompt is the area name.)
+    assert!(out.contains("Hello Pat") && out.contains("q3def> "), "{out}");
+}
+
 #[tokio::test]
 async fn a_forwarding_sid_hands_over() {
     let (cx, _) = context(vec![]);

@@ -410,23 +410,10 @@ impl<'a> Session<'a> {
     async fn run<T: Terminal>(mut self, t: &mut T) -> io::Result<Ended> {
         t.write_text(&format!("{}\n", if t.binary() { SID_B1 } else { SID })).await?;
         self.select_area(&self.area.clone()).await?;
-        let mine = self.unread_in_mailbox().await?;
-        let mut hello = format!("Hello {}", self.user.name.as_deref().unwrap_or(&self.user.login));
-        if mine > 0 {
-            let _ =
-                write!(hello, ", you have {mine} new message{}", if mine == 1 { "" } else { "s" });
-        }
-        t.write_text(&format!("{hello}.\n")).await?;
-        if self.via == Via::Radio && self.holds_sysop {
-            t.write_text(
-                "Sysop commands are locked over radio: SYSOP and a one-time code unlock them.\n",
-            )
-            .await?;
-        }
-        // Not for a BBS logging in to forward: it's no one to register.
-        if !self.user.has_role("bbs") && (self.user.name.is_none() || self.user.home_bbs.is_none())
-        {
-            t.write_text("Please register: N <your name>, then NH <your home BBS>.\n").await?;
+        // A BBS logging in to forward gets the SID and a bare prompt, as JNOS
+        // gives one (seen with JNOS 2.0r-rc): no greeting, area, or menu.
+        if !self.partner() {
+            self.greet(t).await?;
         }
 
         loop {
@@ -506,7 +493,36 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// A forwarding partner's account (the `bbs` role).
+    fn partner(&self) -> bool {
+        self.user.has_role("bbs")
+    }
+
+    /// The greeting a person gets after login.
+    async fn greet<T: Terminal>(&mut self, t: &mut T) -> io::Result<()> {
+        let mine = self.unread_in_mailbox().await?;
+        let mut hello = format!("Hello {}", self.user.name.as_deref().unwrap_or(&self.user.login));
+        if mine > 0 {
+            let _ =
+                write!(hello, ", you have {mine} new message{}", if mine == 1 { "" } else { "s" });
+        }
+        t.write_text(&format!("{hello}.\n")).await?;
+        if self.via == Via::Radio && self.holds_sysop {
+            t.write_text(
+                "Sysop commands are locked over radio: SYSOP and a one-time code unlock them.\n",
+            )
+            .await?;
+        }
+        if self.user.name.is_none() || self.user.home_bbs.is_none() {
+            t.write_text("Please register: N <your name>, then NH <your home BBS>.\n").await?;
+        }
+        Ok(())
+    }
+
     async fn prompt<T: Terminal>(&self, t: &mut T) -> io::Result<()> {
+        if self.partner() {
+            return t.write_text(">\n").await;
+        }
         if self.user.expert {
             t.write_text(&format!("{}> ", self.area)).await
         } else {
