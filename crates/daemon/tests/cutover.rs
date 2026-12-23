@@ -1,6 +1,6 @@
-//! The cutover guide's steps as the CLI supports them (review 15): a relay
-//! account that can't land on the operator's own, and `check-config` saying
-//! how each partner is reached. Fake calls throughout.
+//! Setting up partners as the CLI supports it (review 15): a relay account
+//! that can't land on the operator's own, and `check-config` saying how each
+//! partner is reached. Fake calls throughout.
 
 use std::path::Path;
 use std::process::{Command, Output};

@@ -80,10 +80,10 @@ access changes at once, and says what else needs a restart.
 `packaging/install.sh` installs, upgrades, and rolls back on a systemd host,
 running as an unprivileged user with only `CAP_NET_BIND_SERVICE` and
 `CAP_NET_RAW`. It backs up the database before every upgrade and puts
-everything back if the new version won't start. `docs/cutover.md` is the
-full runbook: installing, configuring, upgrading, and backups, and for a
-station already running JNOS, moving it over in two stages with rollback at
-each step.
+everything back if the new version won't start.
+[docs/operations.md](docs/operations.md) is the operator's guide: building,
+installing, configuring, network addresses, a test server, importing from
+JNOS, upgrades, configuration changes, and backups.
 
 ## Development
 

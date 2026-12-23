@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs, upgrades, or rolls back ferrite-bbs on a systemd Linux host.
-# Written for Fedora; see docs/cutover.md.
+# Written for Fedora; see docs/operations.md.
 #
 #   cargo build --release --locked
 #   sudo packaging/install.sh [BINARY]          install or upgrade

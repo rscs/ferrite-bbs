@@ -93,7 +93,7 @@ guest_login = true
 # a `source` like this ([forward], [convers], [aprs], and each partner in
 # routes.toml). A connection that can't be made from it fails; it never goes
 # out from another address. Keeping 44Net traffic off the internet when the
-# tunnel is down is the routing table's job: see docs/cutover.md.
+# tunnel is down is the routing table's job: see docs/operations.md.
 # source = "192.0.2.130"
 
 [pop3]

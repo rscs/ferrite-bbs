@@ -46,7 +46,7 @@ Protocol logic is sans-IO where it can be (AX.25, NET/ROM), so it's tested
 without sockets or timers.
 
 `packaging/` has the example configs, the systemd unit, and the installer
-with its tests. `docs/cutover.md` is the operator's runbook.
+with its tests. `docs/operations.md` is the operator's guide.
 
 ## Checking a change
 
