@@ -90,7 +90,8 @@ cargo run -p ferrite-daemon -- --config packaging/ferrite.toml.example check-con
   - `Q3DEF`, `Q4GHI`, `Q5JKL` are other stations
   - `QNODE` is a letters-only NET/ROM alias
 
-  Use `example.org` for hostnames.
+  Use `example.org` for hostnames. The one exception is the author's own
+  credit, `Ryan T. Smith, N2RTS`, in `NOTICE` and at the top of `README.md`.
 - **Private data stays out.** Real messages, captures (`*.pcap`), user files, and
   station configs never go in the repo, and `.gitignore` blocks the obvious ones.
   Public test fixtures are synthetic, with calls mapped to `Q#XXX`.

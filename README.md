@@ -1,6 +1,7 @@
 # ferrite-bbs
 
-A modernized packet radio BBS and NET/ROM node, written in Rust.
+A modernized packet radio BBS and NET/ROM node, written in Rust by
+Ryan T. Smith, N2RTS.
 
 One daemon, `ferrite-bbs`, runs the mailbox and the node, and offers the same
 mail and chat over the protocols people already use: telnet, SSH, SMTP,
@@ -124,7 +125,8 @@ Third-party components remain subject to their respective licenses.
 
 ## License
 
-[Apache License 2.0](LICENSE), as described above. Dependencies are
+[Apache License 2.0](LICENSE), as described above; see also
+[NOTICE](NOTICE). Dependencies are
 permissively licensed, which `deny.toml` enforces. A release binary comes
 with `THIRD-PARTY-LICENSES.txt`, listing every crate compiled into it with
 its license text (`about.toml`; CI generates it). Contributions submitted

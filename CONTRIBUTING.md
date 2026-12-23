@@ -83,7 +83,8 @@ input, and fail if it's missing. Leave them alone unless you have that data.
   - `QNODE` is a letters-only NET/ROM alias
 
   Use `example.org` for hostnames and the documentation ranges
-  (`192.0.2.0/24`, `198.51.100.0/24`) for addresses.
+  (`192.0.2.0/24`, `198.51.100.0/24`) for addresses. The only real call in
+  the repo is the author's credit, in `NOTICE` and the README.
 - **Private data stays out.** Real messages, captures (`*.pcap`), user
   files, and station configs never go in the repo; `.gitignore` blocks the
   obvious ones. Test fixtures are synthetic.
